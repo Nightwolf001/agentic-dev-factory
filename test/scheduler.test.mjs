@@ -491,6 +491,69 @@ test('a pass that ended with "tick: aborted" discards the frontier it was about 
 	assert.equal(typeof runs.at(-1).wallMs, 'number');
 });
 
+// ---- the Claude usage limit ----
+
+test('a pass refused by the usage limit leaves a marker; the next pass skips before the doctor, and an expired one is removed', () => {
+	const f = passFixture({
+		type: 'result',
+		subtype: 'success',
+		is_error: true,
+		api_error_status: 429,
+		num_turns: 1,
+		total_cost_usd: 0,
+		result: "You've hit your 5-hour limit · resets 8pm (Africa/Johannesburg) · out of usage credits",
+	});
+	const marker = path.join(f.state, 'usage-limit.json');
+	const argsFile = path.join(f.home, 'claude-args');
+	f.tick();
+	assert.ok(fs.existsSync(marker), fs.readFileSync(f.env.DF_LOG, 'utf8'));
+	const until = JSON.parse(fs.readFileSync(marker, 'utf8')).until;
+	assert.ok(Date.parse(until) > Date.now() && Date.parse(until) <= Date.now() + 24 * 3600_000, until);
+	const run = JSON.parse(
+		fs
+			.readFileSync(path.join(f.state, 'runs', 'runs.jsonl'), 'utf8')
+			.trim()
+			.split('\n')
+			.at(-1),
+	);
+	assert.equal(run.apiErrorStatus, 429);
+	assert.match(run.error, /hit your 5-hour limit/);
+
+	fs.rmSync(argsFile);
+	fs.writeFileSync(f.env.DF_LOG, '');
+	const r = f.tick();
+	assert.equal(r.status, 0, r.stderr);
+	const log = fs.readFileSync(f.env.DF_LOG, 'utf8');
+	assert.match(log, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ pass skipped: usage limit until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/m);
+	assert.doesNotMatch(log, /pass start/, 'no doctor, fetch or session while the limit holds');
+	assert.equal(fs.existsSync(argsFile), false, 'claude was not started');
+
+	for (const [script, args] of [
+		['improve', []],
+		['tick', []],
+	]) {
+		fs.writeFileSync(f.env.DF_LOG, '');
+		spawnSync('bash', [path.join(ROOT, 'scripts', `${script}.sh`), ...args], { encoding: 'utf8', env: f.env, cwd: f.repo, timeout: 90000 });
+		assert.match(fs.readFileSync(f.env.DF_LOG, 'utf8'), new RegExp(`${script === 'tick' ? 'pass' : 'improve'} skipped: usage limit until`));
+	}
+
+	// a dry run of improve is a person's request: it goes ahead
+	fs.writeFileSync(f.env.DF_LOG, '');
+	spawnSync('bash', [path.join(ROOT, 'scripts/improve.sh'), '--dry-run'], { encoding: 'utf8', env: f.env, cwd: f.repo, timeout: 90000 });
+	assert.doesNotMatch(fs.readFileSync(f.env.DF_LOG, 'utf8'), /skipped: usage limit/);
+	assert.ok(fs.existsSync(argsFile), 'the dry run started claude');
+
+	// once the time has passed the marker goes and the pass runs
+	fs.writeFileSync(marker, JSON.stringify({ until: new Date(Date.now() - 60_000).toISOString() }));
+	fs.writeFileSync(f.env.DF_LOG, '');
+	fs.writeFileSync(path.join(f.home, 'claude-result.json'), JSON.stringify({ result: 'tick: claimed=0', is_error: false, subtype: 'success' }));
+	f.tick();
+	const after = fs.readFileSync(f.env.DF_LOG, 'utf8');
+	assert.match(after, /pass start/);
+	assert.doesNotMatch(after, /skipped: usage limit/);
+	assert.equal(fs.existsSync(marker), false);
+});
+
 // ---- the pass starts from the generated MCP config ----
 
 const RESULT = { result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' };
