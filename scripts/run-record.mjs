@@ -10,6 +10,8 @@ import path from 'node:path';
 import { listRecords } from './debug-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { learningRequired, parseLearnings, preload } from './learnings-lib.mjs';
+import { redactText } from './scrub-lib.mjs';
+import { isUsageLimit, resetAt } from './usage-limit.mjs';
 
 export const learningsIndex = () => path.join(path.dirname(path.dirname(runsFile())), 'learnings.jsonl');
 export const runsFile = () => path.join(process.env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'), 'runs', 'runs.jsonl');
@@ -65,9 +67,11 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 
 // One scheduled pass. `duration_ms` in claude's result covers only the last session, so a pass that resumed or ran several
 // looked short: `wallMs` is the clock time from the start of the pass to its end. `subtype` says how it ended (success,
-// error_max_turns, error_during_execution, ...).
+// error_max_turns, error_during_execution, ...), but a session refused on its first request (the usage limit, HTTP 429) still
+// ends as `success`: `isError`, `apiErrorStatus` and `error`, the first 200 characters of what it said (scrubbed), keep the cause.
 export function passRecord(res, { started = null, exit = 0, now = new Date() } = {}) {
 	const t0 = Date.parse(started ?? '');
+	const text = String(res.result ?? '');
 	return {
 		type: 'pass',
 		at: now.toISOString(),
@@ -78,8 +82,11 @@ export function passRecord(res, { started = null, exit = 0, now = new Date() } =
 		wallMs: Number.isFinite(t0) ? Math.max(0, now.getTime() - t0) : null,
 		subtype: res.subtype ?? null,
 		turns: res.num_turns ?? null,
+		isError: typeof res.is_error === 'boolean' ? res.is_error : null,
+		apiErrorStatus: res.api_error_status ?? null,
+		error: res.is_error === true && text.trim() ? redactText(text.slice(0, 2000)).text.replace(/\s+/g, ' ').trim().slice(0, 200) : null,
 		result:
-			String(res.result ?? '')
+			text
 				.split('\n')
 				.filter((l) => l.startsWith('tick:'))
 				.pop() ?? null,
@@ -130,7 +137,8 @@ export function readRuns(file = runsFile(), since = null) {
 const norm = (s) => s.toLowerCase().replace(/\d+/g, 'N').replace(/\s+/g, ' ').trim().slice(0, 120);
 
 // Causes that recur across different tickets: same debug fingerprint, same blocked reason, same
-// outcome of a repeated review High, or a repeated environment failure.
+// outcome of a repeated review High, or a repeated environment failure. Passes refused by the Claude usage limit have no
+// ticket: they count by distinct limit window (the reset time their message names, else the hour they ended in).
 export function clusters(records, min = 2) {
 	const groups = new Map();
 	const add = (kind, key, r, sample) => {
@@ -146,10 +154,27 @@ export function clusters(records, min = 2) {
 			add('review-high', (r.reviewAxes ?? []).sort().join('+') || 'review', r, 'review rounds with Critical or High findings');
 		if ((r.qaAttempts ?? 0) > 2) add('qa-retries', r.kind ?? 'any', r, 'more than two QA attempts');
 	}
-	return [...groups.values()]
+	const out = [...groups.values()]
 		.filter((g) => g.tickets.size >= min)
-		.map((g) => ({ kind: g.kind, key: g.key, count: g.tickets.size, tickets: [...g.tickets], sample: g.sample }))
-		.sort((a, b) => b.count - a.count);
+		.map((g) => ({ kind: g.kind, key: g.key, count: g.tickets.size, tickets: [...g.tickets], sample: g.sample }));
+	const limited = records.filter((x) => x.type === 'pass' && isUsageLimit({ apiErrorStatus: x.apiErrorStatus, text: x.error }));
+	const windows = new Set();
+	for (const p of limited) {
+		const at = new Date(p.at);
+		const reset = Number.isFinite(at.getTime()) ? resetAt(p.error ?? '', at) : null;
+		windows.add(reset ? reset.toISOString() : `ended ${String(p.at).slice(0, 13)}h`);
+	}
+	if (windows.size >= min)
+		out.push({
+			kind: 'usage-limit',
+			key: 'usage-limit',
+			count: windows.size,
+			tickets: [],
+			windows: [...windows].sort(),
+			passes: limited.length,
+			sample: 'passes refused by the Claude usage limit (HTTP 429)',
+		});
+	return out.sort((a, b) => b.count - a.count);
 }
 
 function parseArgs(argv) {

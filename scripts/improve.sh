@@ -19,6 +19,11 @@ df_load_env
 if [ "$DF_DRY_RUN" = 0 ] && [ "${DF_SCHEDULED:-}" = 1 ] && df_job_paused "$REPO" improve; then
   mkdir -p "$(dirname "$LOG")"; echo "$(date -u +%FT%TZ) paused (dev-factory scheduler on resumes)" >> "$LOG"; exit 0
 fi
+# the Claude usage limit a refused tick recorded (see tick.sh); a dry run is a person's request and goes ahead
+if [ "$DF_DRY_RUN" = 0 ]; then
+  limit_line="$(node "$DIR/scripts/usage-limit.mjs" check --state "$STATE" --label improve 2>> "$LOG")"
+  if [ $? -eq 10 ]; then echo "$limit_line" >> "$LOG"; exit 0; fi
+fi
 export DF_ACTIVE=1
 export DF_OWNER_PID=$$
 

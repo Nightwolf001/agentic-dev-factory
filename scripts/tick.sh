@@ -20,6 +20,10 @@ df_load_env
 if [ "${DF_SCHEDULED:-}" = 1 ] && df_job_paused "$REPO" tick; then
   mkdir -p "$(dirname "$LOG")"; echo "$(date -u +%FT%TZ) paused (dev-factory scheduler on resumes)" >> "$LOG"; exit 0
 fi
+# the Claude usage limit: a pass refused for it left the time passes may run again, and until then a pass would fail on its
+# first request after the doctor, the fetch and MCP start-up (usage-limit.mjs removes a marker that has expired)
+limit_line="$(node "$DIR/scripts/usage-limit.mjs" check --state "$STATE" --label pass 2>> "$LOG")"
+if [ $? -eq 10 ]; then echo "$limit_line" >> "$LOG"; exit 0; fi
 export DF_ACTIVE=1
 export DF_OWNER_PID=$$
 
@@ -87,5 +91,7 @@ else
   node "$DIR/scripts/frontier.mjs" discard >> "$LOG" 2>&1 || true
 fi
 node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" >> "$LOG" 2>&1 || true
+# refused by the usage limit: the passes wait until it resets (the time in the message, else an hour)
+node "$DIR/scripts/usage-limit.mjs" record --result-file "$STATE/last-pass.json" --state "$STATE" >> "$LOG" 2>&1 || true
 echo "$(date -u +%FT%TZ) pass end rc=$rc" >> "$LOG"
 exit $rc
