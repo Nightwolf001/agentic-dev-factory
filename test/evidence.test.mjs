@@ -9,6 +9,7 @@ import { done, record, start } from '../bin/qa.mjs';
 import { KEY_HUNK_SKIP, diffDigest, listEvidence, summaryText, uploadName } from '../scripts/evidence-lib.mjs';
 import { plan } from '../scripts/evidence.mjs';
 import { load, merge, validate } from '../scripts/config.mjs';
+import { scrubSections, updateStatus } from '../scripts/status-lib.mjs';
 
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();
 
@@ -291,4 +292,31 @@ test('key hunks skip a lockfile and a snapshot that are bigger than the code cha
 		'**/*.map',
 	])
 		assert.ok(KEY_HUNK_SKIP.includes(glob), glob);
+});
+
+test('the summary and evidence sections the tick writes from a plan pass the status scrub rule and fit the bound', () => {
+	const f = finished();
+	process.env.QA_ACCT_PASSWORD = 'Tr0ub4dor&3xyz';
+	fs.writeFileSync(path.join(f.root, '.dev-factory/env.json'), JSON.stringify({ secretEnv: ['QA_ACCT_PASSWORD'] }));
+	try {
+		const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+		const sections = {
+			summary: `PR https://github.com/o/r/pull/7: QA run ${f.run}, ${p.verdict}\n${fs.readFileSync(path.join(f.root, p.summary), 'utf8')}`,
+			evidence: p.attach.map((a) => `- ${a.upload}: ${a.shows}`).join('\n'),
+		};
+		assert.doesNotThrow(() => scrubSections(sections));
+		const next = updateStatus([], { key: 'APP-1', runId: '9', phase: 'ship done head=abc1234', sections, maxBody: 32767 });
+		assert.ok(next.body.length <= 32767);
+		assert.match(next.body, /APP-1-run-1-login-1\.png: login: the login screen shows/);
+		// an assertion that carried a secret is redacted in the shows line, so the section still passes
+		const m = JSON.parse(fs.readFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), 'utf8'));
+		m.cases[0].assertion = 'logged in with Tr0ub4dor&3xyz as jane.doe@example.com';
+		fs.writeFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), JSON.stringify(m));
+		const leaky = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+		const ev = leaky.attach.map((a) => `- ${a.upload}: ${a.shows}`).join('\n');
+		assert.doesNotMatch(ev, /Tr0ub4dor|jane\.doe/);
+		assert.doesNotThrow(() => scrubSections({ evidence: ev }));
+	} finally {
+		delete process.env.QA_ACCT_PASSWORD;
+	}
 });
