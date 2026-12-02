@@ -896,3 +896,185 @@ test('setIn refuses to write into a settings file that is not a JSON object and 
 		assert.equal(fs.readFileSync(userFile, 'utf8'), text, `${what}: bytes unchanged`);
 	}
 });
+
+// ---- model and effort values ----
+
+const CONFIG_MJS = new URL('../scripts/config.mjs', import.meta.url).pathname;
+const withModels = (models) => merge(load(), { models });
+const problemsFor = (models, env = {}) => validate(withModels(models), { env });
+
+test('the allowed models and efforts are the ones Claude Code takes on each path', async () => {
+	const { AGENT_MODELS, EFFORTS, isSessionModel } = await import('../scripts/config.mjs');
+	assert.deepEqual(AGENT_MODELS, ['sonnet', 'opus', 'haiku', 'fable']);
+	assert.deepEqual(EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max']);
+	for (const m of [
+		'sonnet',
+		'opus',
+		'haiku',
+		'fable',
+		'best',
+		'opusplan',
+		'opus[1m]',
+		'sonnet[1m]',
+		'fable[1m]',
+		'claude-opus-5-5',
+		'claude-sonnet-4-6[1m]',
+	])
+		assert.equal(isSessionModel(m), true, m);
+	for (const m of ['fabel', '', 'Opus', 'claude-', 'claude_opus', 'gpt-5', 'opus[2m]', 'haiku[1m]', 'opus ', 5, null])
+		assert.equal(isSessionModel(m), false, String(m));
+});
+
+test('validate refuses a model or effort no path accepts, and names the key and the value', () => {
+	const cases = [
+		[{ builder: 'fabel' }, /^models\.builder is "fabel": .*sonnet, opus, haiku, fable/],
+		[{ reviewer: '' }, /^models\.reviewer is "": /],
+		[{ debugger: 5 }, /^models\.debugger is 5: /],
+		[{ orchestrator: 'fabel' }, /^models\.orchestrator is "fabel": .*claude --model/],
+		[{ effort: 'ultra' }, /^models\.effort is "ultra": not an effort level \(low, medium, high, xhigh, max\)/],
+		[{ effort: 'med' }, /^models\.effort is "med": not an effort level/],
+		[{ efforts: { reviewer: 'med' } }, /^models\.efforts\.reviewer is "med": not an effort level/],
+		[{ efforts: { wizard: 'max' } }, /^models\.efforts\.wizard is not a role/],
+		[{ wizard: 'opus' }, /^models\.wizard is not a setting/],
+	];
+	for (const [models, re] of cases) {
+		const p = problemsFor(models);
+		assert.equal(p.length, 1, `${JSON.stringify(models)}: ${p.join(' | ')}`);
+		assert.match(p[0], re);
+	}
+	assert.deepEqual(problemsFor({ efforts: { orchestrator: 'low', builder: 'max', reviewer: 'xhigh' } }), [], 'every role may have an effort');
+});
+
+test('a full model id or a session alias is refused for a dispatched role and accepted for the scheduled pass', () => {
+	for (const m of ['claude-opus-5-5', 'opus[1m]', 'best', 'opusplan']) {
+		const p = problemsFor({ builder: m });
+		assert.equal(p.length, 1, m);
+		assert.match(p[0], /the Agent tool takes only sonnet, opus, haiku or fable/, m);
+		assert.deepEqual(problemsFor({ orchestrator: m }), [], `${m} is a claude --model value`);
+	}
+	assert.match(problemsFor({ promoter: 'claude-haiku-4-5' })[0], /^models\.promoter is "claude-haiku-4-5"/);
+});
+
+test('a null promoter is missing, not a silent fall back to the builder model', async () => {
+	const { agentSettings } = await import('../scripts/config.mjs');
+	assert.ok(problemsFor({ promoter: null }).includes('missing models.promoter'));
+	const cfg = withModels({ promoter: null, builder: 'opus' });
+	assert.throws(() => agentSettings('promoter', { config: cfg, env: {} }), /promoter: models\.promoter is not set/);
+});
+
+test('validate checks the DF_* model and effort variables and names the variable', () => {
+	const cases = [
+		[{ DF_MODEL: 'fabel' }, /^DF_MODEL=fabel \(models\.orchestrator\): /],
+		[{ DF_EFFORT: 'ultra' }, /^DF_EFFORT=ultra \(models\.effort\): not an effort level/],
+		[{ DF_BUILDER_MODEL: 'claude-opus-5-5' }, /^DF_BUILDER_MODEL=claude-opus-5-5 \(models\.builder\): .*Agent tool takes only/],
+		[{ DF_REVIEWER_MODEL: 'fabel' }, /^DF_REVIEWER_MODEL=fabel/],
+		[{ DF_DEBUGGER_MODEL: 'fabel' }, /^DF_DEBUGGER_MODEL=fabel/],
+	];
+	for (const [env, re] of cases) {
+		const p = validate(load(), { env });
+		assert.equal(p.length, 1, `${JSON.stringify(env)}: ${p.join(' | ')}`);
+		assert.match(p[0], re);
+	}
+	assert.deepEqual(validate(load(), { env: { DF_MODEL: '', DF_EFFORT: '' } }), [], 'an empty variable is unset');
+	assert.deepEqual(validate(load(), { env: { DF_MODEL: 'opus[1m]', DF_EFFORT: 'max', DF_BUILDER_MODEL: 'opus' } }), []);
+});
+
+test('validate of the layers names the layer a bad model or effort came from', () => {
+	const { repo, state, opts } = world();
+	put(state, 'config.json', { models: { effort: 'ultra' } });
+	put(repo, '.devfactory/config.json', { models: { builder: 'fabel' } });
+	const r = spawnSync('node', [CONFIG_MJS, 'validate'], { cwd: repo, env: childEnv(state), encoding: 'utf8' });
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /models\.effort is "ultra" \(user\): not an effort level/);
+	assert.match(r.stderr, /models\.builder is "fabel" \(project\): /);
+	const env = spawnSync('node', [CONFIG_MJS, 'validate'], {
+		cwd: opts.from,
+		env: childEnv(tmp('df-state-'), { DF_EFFORT: 'ultra' }),
+		encoding: 'utf8',
+	});
+	assert.equal(env.status, 1);
+	assert.match(env.stderr, /DF_EFFORT=ultra \(models\.effort\)/);
+});
+
+test('agent <role> refuses an invalid resolved model or effort and names the role; orchestrator and improve-scan resolve', async () => {
+	const { agentSettings } = await import('../scripts/config.mjs');
+	const cfg = load();
+	assert.deepEqual(agentSettings('orchestrator', { config: cfg, env: {} }), { model: 'sonnet', effort: 'high' });
+	assert.deepEqual(agentSettings('improve-scan', { config: cfg, env: {} }), { model: 'sonnet', effort: 'high' });
+	assert.deepEqual(agentSettings('orchestrator', { config: withModels({ orchestrator: 'opus[1m]', efforts: { orchestrator: 'max' } }), env: {} }), {
+		model: 'opus[1m]',
+		effort: 'max',
+	});
+	assert.equal(agentSettings('orchestrator', { config: cfg, env: { DF_MODEL: 'opus', DF_EFFORT: 'low' } }).effort, 'low');
+	assert.equal(
+		agentSettings('reviewer', { config: withModels({ efforts: { reviewer: 'xhigh' } }), env: {} }).effort,
+		'xhigh',
+		'the per-role effort still wins',
+	);
+	assert.throws(
+		() => agentSettings('builder', { config: withModels({ builder: 'fabel' }), env: {} }),
+		/^Error: builder: models\.builder is "fabel"/,
+	);
+	assert.throws(
+		() => agentSettings('builder', { config: cfg, env: { DF_EFFORT: 'ultra' } }),
+		/builder: DF_EFFORT=ultra \(models\.effort\): not an effort level/,
+	);
+	assert.throws(() => agentSettings('builder', { config: cfg, env: { DF_BUILDER_MODEL: 'opus[1m]' } }), /builder: DF_BUILDER_MODEL=opus\[1m\]/);
+	assert.throws(() => agentSettings('orchestrator', { config: cfg, env: { DF_MODEL: 'fabel' } }), /orchestrator: DF_MODEL=fabel/);
+	assert.throws(() => agentSettings('reviewer', { config: withModels({ reviewer: '' }), env: {} }), /reviewer: models\.reviewer is ""/);
+
+	const { repo, state } = world();
+	const ok = spawnSync('node', [CONFIG_MJS, 'agent', 'orchestrator'], { cwd: repo, env: childEnv(state), encoding: 'utf8' });
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.deepEqual(JSON.parse(ok.stdout), { model: 'sonnet', effort: 'high' });
+	put(repo, '.devfactory/config.json', { models: { builder: 'fabel' } });
+	const bad = spawnSync('node', [CONFIG_MJS, 'agent', 'builder'], { cwd: repo, env: childEnv(state), encoding: 'utf8' });
+	assert.equal(bad.status, 1);
+	assert.equal(bad.stdout, '', 'nothing a command could pass on');
+	assert.match(bad.stderr, /builder: models\.builder is "fabel" \(project\): /);
+});
+
+test('config.mjs models prints one row per operation with model, effort and where each came from', async () => {
+	const { modelRows } = await import('../scripts/config.mjs');
+	const { repo, state, opts } = world();
+	put(state, 'config.json', { models: { reviewer: 'opus' } });
+	put(repo, '.devfactory/config.json', { models: { efforts: { reviewer: 'xhigh' } } });
+	const rows = modelRows({ ...opts, env: { ...opts.env, DF_EFFORT: 'medium' } });
+	const by = Object.fromEntries(rows.map((r) => [r.operation, r]));
+	assert.deepEqual(
+		rows.map((r) => r.operation),
+		['scheduled pass', 'improve scan', 'builder', 'reviewer', 'debugger', 'researcher', 'blocked-task decision', 'improver', 'promoter'],
+	);
+	assert.deepEqual(
+		[by.reviewer.model, by.reviewer.modelSource, by.reviewer.effort, by.reviewer.effortSource],
+		['opus', 'user', 'xhigh', 'project'],
+	);
+	assert.deepEqual(
+		[by.builder.model, by.builder.modelSource, by.builder.effort, by.builder.effortSource],
+		['sonnet', 'default', 'medium', 'DF_EFFORT'],
+	);
+	assert.equal(by.researcher.effortSource, 'default', 'the shipped per-role effort wins over DF_EFFORT');
+	assert.deepEqual(
+		[by['blocked-task decision'].model, by['blocked-task decision'].effort],
+		['sonnet', 'low'],
+		'researcher agent on the builder model',
+	);
+	assert.equal(
+		rows.every((r) => r.problem === null),
+		true,
+	);
+	assert.ok(by.reviewer.warning && /xhigh/.test(by.reviewer.warning), 'xhigh may be lowered by Claude Code');
+	assert.equal(by.builder.warning, null);
+
+	const out = spawnSync('node', [CONFIG_MJS, 'models'], { cwd: repo, env: childEnv(state), encoding: 'utf8' });
+	assert.equal(out.status, 0, out.stderr);
+	assert.match(out.stdout, /^operation\s+role\s+model\s+source\s+effort\s+source/m);
+	assert.match(out.stdout, /^reviewer\s+reviewer\s+opus\s+user\s+xhigh\s+project/m);
+	assert.match(out.stdout, /^scheduled pass\s+orchestrator\s+sonnet\s+default\s+high\s+default/m);
+	assert.match(out.stdout, /interactive commands/);
+	put(repo, '.devfactory/config.json', { models: { builder: 'fabel' } });
+	const bad = spawnSync('node', [CONFIG_MJS, 'models', '--doctor'], { cwd: repo, env: childEnv(state), encoding: 'utf8' });
+	assert.equal(bad.status, 1);
+	assert.match(bad.stdout, /^FAIL builder: models\.builder is "fabel" \(project\)/m);
+	assert.match(bad.stdout, /^ok   scheduled pass: model sonnet \(default\), effort high \(default\)/m);
+});
