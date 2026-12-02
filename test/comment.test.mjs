@@ -49,6 +49,7 @@ test('a comment is a tag line, one short paragraph and a marker line that is alw
 	);
 	assert.equal(markerLine('factory'), '[dev-factory] blocked: factory');
 	assert.equal(markerLine('evidence', 'run-2'), '[dev-factory] evidence: run-2');
+	assert.equal(markerLine('report'), '[dev-factory] report');
 	assert.throws(() => compose({ kind: 'nope', text: 'x' }), /kind must be one of/);
 	assert.throws(() => compose({ kind: 'summary', text: '  \n ' }), /needs some text/);
 });

@@ -20,7 +20,7 @@
 // The marker line is how the factory finds its own comments again (a person's answer is a comment with no marker line after the
 // question's), so text that came from outside is defanged: a task title or a person's words cannot forge one.
 export const MARK = '[dev-factory]';
-export const KINDS = ['phase', 'question', 'factory', 'decision', 'summary', 'coverage', 'evidence'];
+export const KINDS = ['phase', 'question', 'factory', 'decision', 'summary', 'coverage', 'evidence', 'report'];
 export const MAX_PARAGRAPH = 280;
 
 // kind -> the words after `[dev-factory] ` on the marker line
@@ -32,6 +32,7 @@ const MARKER = {
 	summary: 'summary',
 	coverage: 'coverage',
 	evidence: 'evidence',
+	report: 'report', // the QA report's PR comment (scripts/report-lib.mjs), found again by this marker to be edited
 };
 
 // Any spelling of the marker inside untrusted text becomes a look-alike that no parser reads
