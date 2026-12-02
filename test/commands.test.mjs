@@ -618,3 +618,25 @@ test('tick passes decisions to the spec reviewer, the fix step and the ship disp
 	assert.doesNotMatch(settle, /COMMENT `\[dev-factory\] decision:/, 'the old one-line form is no longer written');
 	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions/);
 });
+
+test('tick posts summary, coverage and evidence as status sections after verify', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const at = (re) => post.search(re);
+	assert.ok(at(/qa\.mjs" verify/) >= 0, 'verify first');
+	assert.ok(at(/evidence\.mjs" plan --worktree <worktree> --run <N>/) > at(/qa\.mjs" verify/), 'the plan after verify, for every source');
+	assert.match(post, /for every source, not only jira/i);
+	assert.match(post, /coverage\.mjs" report --worktree <worktree>/);
+	assert.match(post, /`upload` and `shows`/);
+	assert.match(
+		post,
+		/STATUS `ship done head=<sha>` with `--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>`/,
+	);
+	assert.ok(at(/STATUS `ship done head=<sha>`/) > at(/LINK the task/), 'the sections are written after LINK');
+	assert.match(post, /not.applicable[^.]*one line/i, 'a not-applicable record gives a one-line summary');
+	assert.doesNotMatch(post, /COMMENT on the task: PR URL, QA verdict and run, evidence list/);
+	// the ship phase's STATUS moved here, so the phase is written once
+	const ship = tick.split('\n').find((l) => l.trimStart().startsWith('7. Ship:')) ?? '';
+	assert.doesNotMatch(ship, /STATUS `ship done`\.?$/);
+	assert.match(read('../skills/task-source/SKILL.md'), /STATUS[^\n]*Summary, Coverage and Evidence/);
+});

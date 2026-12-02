@@ -16,12 +16,12 @@ Phase 2 is slices 7, 6, 9 and 8, built in that order (tasks 1 to 16). Phase 3 is
 
 ## Branch layout
 
-| Slice                          | Branch                           | Version | State                               |
-| ------------------------------ | -------------------------------- | ------- | ----------------------------------- |
-| 7 (one status comment per run) | `feat/status-comment` (off main) | 0.34.0  | Done, local, unreviewed (tasks 1-5) |
-| 6 (comment kinds, decisions)   | not started                      | 0.35.0  | Not started (tasks 6-10)            |
-| 9 (coverage and Notion)        | not started                      | 0.36.0  | Not started (tasks 11-12)           |
-| 8 (QA report and TL;DR)        | not started                      | 0.37.0  | Not started (tasks 13-16)           |
+| Slice                          | Branch                            | Version | State                                |
+| ------------------------------ | --------------------------------- | ------- | ------------------------------------ |
+| 7 (one status comment per run) | `feat/status-comment` (off main)  | 0.34.0  | Done, local, unreviewed (tasks 1-5)  |
+| 6 (comment kinds, decisions)   | `feat/decisions-evidence` (off 7) | 0.35.0  | Done, local, unreviewed (tasks 6-10) |
+| 9 (coverage and Notion)        | not started                       | 0.36.0  | Not started (tasks 11-12)            |
+| 8 (QA report and TL;DR)        | not started                       | 0.37.0  | Not started (tasks 13-16)            |
 
 Versions were renumbered: `main` was at 0.33.0 (all of phase 1) when phase 2 started, so the plan's numbers (0.32.0 to 0.35.0) are two steps behind; follow this table. The plan's line numbers were read at 0.26.1: find code by the quoted text.
 
@@ -39,6 +39,21 @@ Versions were renumbered: `main` was at 0.33.0 (all of phase 1) when phase 2 sta
 -   Jira through the Atlassian MCP server (not the token server): whether its comment reads carry an id usable as `editId`, and whether it has an edit tool, is unknown; the skill says to create when there is none.
 -   That the scheduler, an agent reading prose, writes the comments file with `editId` for Jira and runs `comment.mjs phases` everywhere it used to read phase comments by eye. Only the wording is tested (`test/commands.test.mjs`).
 -   `tasks.mjs unblock` is still not in the guard's list of tracker writes refused to agents; it was left as it was (out of this slice's scope).
+
+## Slice 6: what was built
+
+-   Task 6: `compose({ kind: 'decision', decision: { option, why, followup } })` writes `Chose:`, `Why:` and `Follow-up:` lines (an empty why or follow-up line is left out) and the marker `[dev-factory] decision: <option, cut at 120>`; `composeHtml` and `composeAdf` take it too (beyond the plan). `parseDecisions` reads the typed form and the old one-line form. `comment.mjs compose --kind decision` takes `--option/--why/--followup` or `--decision-file F` (JSON, beyond the plan, so an agent's words stay out of the command line, like `--ask-file`); `comment.mjs decisions --file`. `run-context.mjs write` had no field whitelist; it now checks `decisions` (a list of `{option, why, followup}`, strings of at most 500, option not empty, no other fields) and takes `--json-file`. A write replaces the whole list, so the tick writes the earlier decisions with the new one.
+-   Task 7: `autoMerge.allowDecisions` (default `false`) in the four settings places. `decide` refuses `carries decisions made without a person (autoMerge.allowDecisions is off)` for a body section or `decisions > 0`, drafts included; with it on, the old note. `automerge.mjs` counts `decisions` in `<worktree>/.dev-factory/run.json`; a missing or unreadable file is 0 (the body is still read).
+-   Task 8: `tick.md` counts decisions with `comment.mjs decisions`, composes with `--kind decision --decision-file`, and records role and decisions in one `run-context.mjs write --json-file`; the spec reviewer, the fix step and the ship dispatch get run.json `decisions`. `skills/ship` writes the section from run.json; `agents/factory-reviewer.md` and `skills/review` make a decision a criterion and one outside the ticket's scope a High finding.
+-   Task 9: `uploadName`, `KEY_HUNK_SKIP`, `listEvidence` items gain `upload`, `step`, `shows`; the summary has a `Files` list; the Jira token server attaches under the upload name. Deviations: past 120 characters the case part is cut and a 6-hex hash of the on-disk name added, so two long cases sharing a start do not collide; a name outside `[A-Za-z0-9._-]` (a case file with a space) is not attached and named in `problems`, where before it was. The ship skill's alt text is built from the QA record (`<case>: <assertion>`), since a builder does not run `evidence.mjs plan` (it writes under `.dev-factory/evidence/`).
+-   Task 10: `tick.md` section 5 runs `evidence.mjs plan` for every source, `coverage.mjs report`, and writes STATUS `ship done head=<sha>` with summary, coverage and evidence sections after LINK; a not-applicable record gives a one-line summary and no evidence. The STATUS `ship done` at the end of section 4 step 7 moved there, so the phase is written once.
+
+## Slice 6: not verified
+
+-   The plan's Task 8 step (one ship dispatch with a decision missing from the prompt, on the test repository) was not run: no network or test repository here. Whether a builder dropped the section before is unknown; the skill now reads run.json either way.
+-   That the scheduler writes the decision JSON files and the section files as worded; only the wording is tested.
+-   Jira's handling of the new attachment names (length, characters) was not observed; the names stay within the tool's existing 120-character bare-name rule.
+-   Other sources (local `LINK`, Notion uploads) still use the on-disk names; only the Jira token server uses upload names.
 
 ## Known gaps for the owner's review
 
