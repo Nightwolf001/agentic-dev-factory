@@ -207,6 +207,29 @@ test('a block the stop gate wrote and a spent QA fix budget are factory blocks, 
 	}
 });
 
+// A task with no acceptance criteria waits for a person, not for the factory: it is a question, so it carries the question label
+// (not counted by the breaker) and a reply wakes it once the description is edited.
+test('a task without acceptance criteria is blocked as a question that asks for the description to be edited and a reply', () => {
+	const tick = read('tick.md');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	const line = claim.split('\n').find((l) => l.includes('needs acceptance criteria'));
+	assert.ok(line, 'the readiness check blocks with needs acceptance criteria');
+	assert.match(line, /--kind question/);
+	assert.match(line, /tasks\.questionLabel/);
+	assert.match(line, /edit the (task )?description/i);
+	assert.match(line, /reply/i);
+});
+
+// The ask is the part a person answers, so the blocked path hands it over whole and with what the run got done.
+test('the blocked path passes the decision as --ask and the progress lines as --progress-file', () => {
+	const tick = read('tick.md');
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.doesNotMatch(section6, /Decision needed: <decision>/, 'the decision is not glued onto the headline, where it would be cut');
+	assert.match(section6, /--text "<reason>" --ask "<decision>"/);
+	assert.match(section6, /progress-lib\.mjs" --worktree <worktree> --base origin\/<base>/);
+	assert.match(section6, /--progress-file <progress file>/);
+});
+
 // The stop gate judges an agent by the role run.json names, and lets go an agent of any other role: a dispatch that leaves the
 // previous role in place would leave the agent with no finish line at all. So each dispatch writes the role of the agent it sends.
 test('the ship-phase dispatch of an interactive build or quick change writes role builder with until ship', () => {
