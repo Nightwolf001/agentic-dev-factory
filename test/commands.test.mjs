@@ -453,5 +453,17 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 	);
 	assert.doesNotMatch(tick, /A resume counts against the same `DF_MAX_CONCURRENT` slots as a claim/);
 	assert.match(tick, /resume counts against the same slots as a claim/);
+	assert.match(tick, /cannot be read[^\n]*exits non-zero[^\n]*not JSON[^\n]*integer `slots`/, 'what counts as an unreadable gate');
+	assert.match(tick, /`DF_USAGE_SLOTS` minus the tasks you have already claimed or resumed in this pass/, 'the fallback counts down');
+	assert.match(tick, /unset or not a number, use 1 minus those tasks/);
+	assert.match(tick, /never below 0/i);
+	assert.match(tick, /missing or unreadable[^\n]*not reached/, 'a missing pass-spend.json is not a stop');
+	assert.match(tick, /both[^\n]*\(budget\)/, 'budget wins on the result line when both stop reasons hold');
+	const frontier = tick.slice(tick.indexOf('## 2. Frontier'), tick.indexOf('## 3. Claim'));
+	assert.match(
+		frontier,
+		/re-read `\$DF_STATE_DIR\/pass-spend\.json`[^\n]*before each claim/,
+		'the claim step re-reads the pass spend before each claim',
+	);
 	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
 });
