@@ -21,6 +21,8 @@ import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 
 export const PORTS_MODES = ['auto', 'canonical', 'direct', 'none'];
+// the shipped environment.directHost (config.json): OrbStack's own naming
+const ORBSTACK_HOST = '{service}.{project}.orb.local';
 
 // OrbStack gives every container a name this machine resolves; Docker Desktop and the others do not. The Docker client's current
 // context says which engine it talks to, read from its config file (DOCKER_CONTEXT, else currentContext in $DOCKER_CONFIG/config.json),
@@ -41,7 +43,8 @@ export function engineNamesContainers(run = spawnSync, env = process.env, read =
 
 // The mode, and a warning when direct was picked only because caps.maxConcurrent is above 1 on an engine that does not name
 // containers (environment.ports `auto`): the address environment.directHost makes may then not resolve, and a web task waits out
-// environment.readyTimeout. A person who set environment.ports to direct chose it, so that gets no warning. -> { mode, warning }
+// environment.readyTimeout. A person who set environment.ports to direct chose it, and one who set environment.directHost to
+// something other than the OrbStack naming chose an address for this engine, so neither gets a warning. -> { mode, warning }
 export function portsReport({ cfg, device = false, namesContainers = () => engineNamesContainers() } = {}) {
 	const at = (k) => get(k, { config: cfg });
 	const set = String(at('environment.ports') ?? 'auto');
@@ -52,7 +55,8 @@ export function portsReport({ cfg, device = false, namesContainers = () => engin
 	const web = at('environment.webBaseUrl');
 	if (web && namesContainers()) return plain('direct');
 	if (web && max > 1) {
-		const host = at('environment.directHost') ?? '{service}.{project}.orb.local';
+		const host = at('environment.directHost') ?? ORBSTACK_HOST;
+		if (host !== ORBSTACK_HOST) return plain('direct');
 		return {
 			mode: 'direct',
 			warning:

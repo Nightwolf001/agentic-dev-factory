@@ -1,17 +1,20 @@
 // One JSON line per ticket pass in ~/.dev-factory/runs/runs.jsonl, the input of /dev-factory:improve.
 //   run-record.mjs ticket --worktree W [--env E] [--cost USD] [--duration S] [--outcome O]
-//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O]
+//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O] [--in-flight N]
 //       (session cost from the claude result JSON; the usage snapshots are what `usage.mjs read` prints, taken at the start and the end of the pass)
 //   run-record.mjs learnings --worktree W --key K       index the ticket's short learnings for later builds
 //   run-record.mjs preload --text-file F                the few learnings that match the paths a ticket mentions
 //   run-record.mjs clusters [--since ISO] [--min N]                recurring causes, as JSON
-//   run-record.mjs budget-stop --at ISO                 true when the pass running at that time was stopped by its budget
+//   run-record.mjs budget-stop --at ISO                 how the pass running at that time ended: shared (its budget stopped it
+//                                                       with more than one task in flight), own (its budget, one task or unknown), none
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { get, load } from './config.mjs';
 import { listRecords } from './debug-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { learningRequired, parseLearnings, preload } from './learnings-lib.mjs';
+import { liveWorktrees } from './run-context.mjs';
 
 export const learningsIndex = () => path.join(path.dirname(path.dirname(runsFile())), 'learnings.jsonl');
 export const runsFile = () => path.join(process.env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'), 'runs', 'runs.jsonl');
@@ -105,8 +108,12 @@ function windowFields(snap, side) {
 	return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
 }
 
-// `usageStart` / `usageEnd` are the snapshots at the start and the end of the pass; `outcome` is 'deferred' for a pass the usage gate held back.
-export function passRecord(res, { started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null } = {}) {
+// `usageStart` / `usageEnd` are the snapshots at the start and the end of the pass; `outcome` is 'deferred' for a pass the usage gate held back;
+// `inFlight` is how many tasks had an agent running when the pass ended (liveTaskCount), left out when that is not known.
+export function passRecord(
+	res,
+	{ started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null, inFlight = null } = {},
+) {
 	const t0 = Date.parse(started ?? '');
 	return {
 		type: 'pass',
@@ -126,23 +133,40 @@ export function passRecord(res, { started = null, exit = 0, now = new Date(), us
 		...windowFields(usageStart, 'Start'),
 		...windowFields(usageEnd, 'End'),
 		...(outcome ? { outcome } : {}),
+		...(Number.isInteger(inFlight) && inFlight >= 0 ? { inFlight } : {}),
 	};
 }
 
 // The subtype claude's result gives a session that --max-budget-usd stopped.
 export const BUDGET_STOP = 'error_max_budget_usd';
 
-// Whether a pass record says its session was stopped by the pass budget. One budget covers every task of the pass, so the tasks it
-// left in flight were not stalled by anything of their own: resuming them is not charged against caps.maxResumes.
+// Whether a pass record says its session was stopped by the pass budget.
 export const endedOnBudget = (record) => record?.type === 'pass' && record.subtype === BUDGET_STOP;
 
-// Whether the pass that was running at `at` (a stray's last update) ended on the budget. A time outside every recorded pass, or one
-// that is not a time, is not a budget stop.
+// How the pass that was running at `at` (a stray's last update) ended: `budget` when its budget stopped it, `shared` when, besides,
+// more than one task had an agent running when it ended (the pass record's `inFlight`). One budget covers every task of a pass,
+// so with several in flight none of them was stopped by anything of its own, and resuming them is not charged against
+// caps.maxResumes. With one task in flight the budget was that task's spending: the stop was its own and counts, and so does a
+// record that says nothing usable about the tasks. A time outside every recorded pass, or one that is not a time, is no budget stop.
+// -> { budget, shared }
 export function budgetStopAt(records, at) {
 	const t = Date.parse(at ?? '');
-	if (!Number.isFinite(t)) return false;
-	const pass = records.find((r) => r?.type === 'pass' && Date.parse(r.startedAt ?? '') <= t && t <= Date.parse(r.at ?? ''));
-	return endedOnBudget(pass);
+	const pass = Number.isFinite(t)
+		? records.find((r) => r?.type === 'pass' && Date.parse(r.startedAt ?? '') <= t && t <= Date.parse(r.at ?? ''))
+		: null;
+	const budget = endedOnBudget(pass);
+	return { budget, shared: budget && Number.isInteger(pass.inFlight) && pass.inFlight > 1 };
+}
+
+// The tasks of this state folder with an agent running now (live agent bindings active within caps.stallMinutes), or null when
+// that cannot be read. Read as a pass ends: a budget stop leaves its agents' bindings in place.
+export function liveTaskCount(env = process.env, now = Date.now()) {
+	try {
+		const minutes = Number(get('caps.stallMinutes', { config: load(), env }));
+		return liveWorktrees(env, now, { activeMs: minutes > 0 ? minutes * 60000 : undefined }).length;
+	} catch {
+		return null;
+	}
 }
 
 export function append(record, file = runsFile()) {
@@ -251,6 +275,7 @@ if (isMain(import.meta.url)) {
 						usageStart: snap(a['usage-start']),
 						usageEnd: snap(a['usage-end']),
 						outcome: a.outcome,
+						inFlight: a['in-flight'] !== undefined ? Number(a['in-flight']) : liveTaskCount(),
 					}),
 				),
 			),
@@ -281,7 +306,8 @@ if (isMain(import.meta.url)) {
 	} else if (cmd === 'clusters') {
 		console.log(JSON.stringify(clusters(readRuns(runsFile(), a.since), Number(a.min ?? 2)), null, 2));
 	} else if (cmd === 'budget-stop') {
-		console.log(String(budgetStopAt(readRuns(), a.at)));
+		const stop = budgetStopAt(readRuns(), a.at);
+		console.log(stop.shared ? 'shared' : stop.budget ? 'own' : 'none');
 	} else {
 		console.error('usage: run-record.mjs ticket|pass|learnings|preload|clusters|budget-stop');
 		process.exit(3);

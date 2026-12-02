@@ -316,18 +316,56 @@ test('endedOnBudget is true only for the budget-stop subtype', async () => {
 	assert.equal(endedOnBudget(undefined), false);
 });
 
-test('budgetStopAt names the pass that was running at a time, and whether it ended on the budget', async () => {
+test('a pass record holds how many tasks had an agent running when the pass ended, when that is known', async () => {
+	const { passRecord } = await import('../scripts/run-record.mjs');
+	assert.equal(passRecord({ subtype: 'error_max_budget_usd' }, { inFlight: 3 }).inFlight, 3);
+	assert.equal(passRecord({ subtype: 'error_max_budget_usd' }, { inFlight: 0 }).inFlight, 0);
+	assert.equal('inFlight' in passRecord({}), false, 'unknown: no field');
+	assert.equal('inFlight' in passRecord({}, { inFlight: 'x' }), false);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-runs-'));
+	const result = path.join(dir, 'result.json');
+	fs.writeFileSync(result, JSON.stringify({ subtype: 'error_max_budget_usd' }));
+	const cli = (...extra) =>
+		JSON.parse(
+			execFileSync(
+				process.execPath,
+				[
+					new URL('../scripts/run-record.mjs', import.meta.url).pathname,
+					'pass',
+					'--result-file',
+					result,
+					'--started',
+					'2026-10-15T00:00:00Z',
+					...extra,
+				],
+				{ env: { ...process.env, DF_STATE_DIR: dir }, encoding: 'utf8' },
+			),
+		);
+	assert.equal(cli('--in-flight', '2').inFlight, 2);
+	assert.equal(cli().inFlight, 0, 'counted from the live agent bindings of the state folder: none here');
+});
+
+test('budgetStopAt names the pass that was running at a time, whether it ended on the budget, and whether that stop was shared', async () => {
 	const { budgetStopAt } = await import('../scripts/run-record.mjs');
 	const runs = [
-		{ type: 'pass', startedAt: '2026-10-15T00:00:00Z', at: '2026-10-15T01:00:00Z', subtype: 'error_max_budget_usd' },
+		{ type: 'pass', startedAt: '2026-10-15T00:00:00Z', at: '2026-10-15T01:00:00Z', subtype: 'error_max_budget_usd', inFlight: 3 },
 		{ type: 'ticket', at: '2026-10-15T01:30:00Z', key: 'APP-1' },
-		{ type: 'pass', startedAt: '2026-10-15T02:00:00Z', at: '2026-10-15T03:00:00Z', subtype: 'success' },
+		{ type: 'pass', startedAt: '2026-10-15T02:00:00Z', at: '2026-10-15T03:00:00Z', subtype: 'success', inFlight: 3 },
+		{ type: 'pass', startedAt: '2026-10-15T04:00:00Z', at: '2026-10-15T05:00:00Z', subtype: 'error_max_budget_usd', inFlight: 1 },
+		{ type: 'pass', startedAt: '2026-10-15T06:00:00Z', at: '2026-10-15T07:00:00Z', subtype: 'error_max_budget_usd' },
 	];
-	assert.equal(budgetStopAt(runs, '2026-10-15T00:30:00Z'), true, 'left by a pass that hit the budget');
-	assert.equal(budgetStopAt(runs, '2026-10-15T02:30:00Z'), false, 'left by a pass that ended otherwise');
-	assert.equal(budgetStopAt(runs, '2026-10-15T01:30:00Z'), false, 'between passes: no pass was stopped on it');
-	assert.equal(budgetStopAt(runs, 'garbage'), false);
-	assert.equal(budgetStopAt([], '2026-10-15T00:30:00Z'), false);
+	const none = { budget: false, shared: false };
+	assert.deepEqual(
+		budgetStopAt(runs, '2026-10-15T00:30:00Z'),
+		{ budget: true, shared: true },
+		'three tasks in flight: the stop was the pass budget',
+	);
+	assert.deepEqual(budgetStopAt(runs, '2026-10-15T04:30:00Z'), { budget: true, shared: false }, 'one task in flight: the stop was its own');
+	assert.deepEqual(budgetStopAt(runs, '2026-10-15T06:30:00Z'), { budget: true, shared: false }, 'nothing recorded about tasks: it counts');
+	assert.deepEqual(budgetStopAt(runs, '2026-10-15T02:30:00Z'), none, 'left by a pass that ended otherwise');
+	assert.deepEqual(budgetStopAt(runs, '2026-10-15T01:30:00Z'), none, 'between passes: no pass was stopped on it');
+	assert.deepEqual(budgetStopAt(runs, 'garbage'), none);
+	assert.deepEqual(budgetStopAt([], '2026-10-15T00:30:00Z'), none);
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-runs-'));
 	const file = path.join(dir, 'runs', 'runs.jsonl');
 	for (const r of runs) append(r, file);
@@ -336,8 +374,10 @@ test('budgetStopAt names the pass that was running at a time, and whether it end
 			env: { ...process.env, DF_STATE_DIR: dir },
 			encoding: 'utf8',
 		}).trim();
-	assert.equal(cli('2026-10-15T00:30:00Z'), 'true');
-	assert.equal(cli('2026-10-15T02:30:00Z'), 'false');
+	assert.equal(cli('2026-10-15T00:30:00Z'), 'shared');
+	assert.equal(cli('2026-10-15T04:30:00Z'), 'own');
+	assert.equal(cli('2026-10-15T06:30:00Z'), 'own');
+	assert.equal(cli('2026-10-15T02:30:00Z'), 'none');
 });
 
 test('one damaged line in runs.jsonl does not stop the readings that follow, and indexing learnings twice adds them once', () => {

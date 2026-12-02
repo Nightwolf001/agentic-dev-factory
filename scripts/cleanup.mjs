@@ -8,8 +8,8 @@
 //                                         <state>/takeover-stopped.json; processes cannot be restarted and are only listed
 //
 // Default scope (always): the compose project and Metro of the worktree (through e2e-env.sh and mobile-env.sh), a simulator
-//   the factory booted, stale locks (the ports lock, and the walk lock of scripts/walk-lock.mjs when its owner is gone) and
-//   orphaned stacks. Nothing here belongs to anyone else.
+//   the factory booted, stale locks (the ports lock, and the walk lock of scripts/walk-lock.mjs when its owner is gone or the
+//   worktree's run.json key holds it) and orphaned stacks. Nothing here belongs to anyone else.
 // Takeover scope: the above, plus
 //   - the listener on each port the run publishes or serves on (a container is stopped, any other process gets TERM and
 //     then KILL), the ports being those of the compose file, mobile.metroPort, the web address, and cleanup.ports. A run
@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
-import { clearStale, readOwner, walkLockDir } from './walk-lock.mjs';
+import { aliveVia, clearStale, staleness, startOf, walkLockDir } from './walk-lock.mjs';
 
 const SELF = path.dirname(fileURLToPath(import.meta.url));
 
@@ -139,7 +139,8 @@ export function portsFor({ cfg, worktree, extra = [], run = defaultRun, recorded
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isAlive = (pid) => defaultRun('kill', ['-0', String(pid)]).status === 0;
+// kill -0 succeeding, or refused with EPERM (a process of another user), is a running process: the same reading as walk-lock.mjs
+const isAlive = aliveVia(defaultRun);
 
 // TERM, wait up to `wait` ms for the process to go, then KILL.
 export async function stopProcess(pid, { run = defaultRun, wait = 3000, alive = isAlive } = {}) {
@@ -366,24 +367,37 @@ export async function cleanup({
 		} catch {
 			/* no owner file */
 		}
-		const dead = !owner || run('kill', ['-0', String(owner)]).status !== 0;
+		const dead = !aliveVia(run)(owner);
 		if (dead || takeover) act('ports lock released', lock, () => (fs.rmSync(lock, { recursive: true, force: true }), 'released'));
 		else left.push({ what: 'ports lock', target: lock, why: `held by running pid ${owner}` });
 	}
-	// the walk lock of the shared browser: gone with a dead owner; a running owner keeps it even under takeover, since its walk is
-	// still driving the browser and a second walk would land on its page
+	// the walk lock of the shared browser: gone with a dead owner (or one whose pid now has another start time, or a lock over two
+	// hours old), and gone when it is held by this run's own key, whatever the pid: the owner pid is often the pass, which outlives
+	// a builder that died mid-walk, and this run is being cleaned up, so no walk of its is going on. Another key's lock with a
+	// running owner stays, even under takeover, since its walk is still driving the browser and a second walk would land on its page.
 	const walkLock = walkLockDir({ ...env, DF_STATE_DIR: state });
 	if (fs.existsSync(walkLock)) {
-		const alive = (pid) => pid > 1 && run('kill', ['-0', String(pid)]).status === 0;
+		let key;
+		try {
+			key = worktree ? JSON.parse(fs.readFileSync(path.join(worktree, '.dev-factory', 'run.json'), 'utf8')).key : undefined;
+		} catch {
+			/* no run record: only an abandoned lock goes */
+		}
+		const opts = {
+			dir: walkLock,
+			key: typeof key === 'string' && key ? key : undefined,
+			alive: aliveVia(run),
+			startOf: (pid) => startOf(pid, run),
+		};
+		const heldBy = (h) => (h ? `held by running pid ${h.pid} (${h.key})` : 'being taken by another walk');
 		if (dryRun) {
-			const holder = readOwner(walkLock);
-			if (!holder || !alive(holder.pid)) done.push({ what: 'walk lock released', target: walkLock, result: 'would run' });
-			else left.push({ what: 'walk lock', target: walkLock, why: `held by running pid ${holder.pid} (${holder.key})` });
+			const s = staleness(opts);
+			if (s.stale) done.push({ what: 'walk lock released', target: walkLock, result: 'would run' });
+			else left.push({ what: 'walk lock', target: walkLock, why: heldBy(s.holder) });
 		} else {
-			const r = clearStale({ dir: walkLock, alive });
+			const r = clearStale(opts);
 			if (r.cleared) done.push({ what: 'walk lock released', target: walkLock, result: 'released' });
-			else if (r.holder && alive(r.holder.pid))
-				left.push({ what: 'walk lock', target: walkLock, why: `held by running pid ${r.holder.pid} (${r.holder.key})` });
+			else if (fs.existsSync(walkLock)) left.push({ what: 'walk lock', target: walkLock, why: heldBy(r.holder) });
 		}
 	}
 	return { takeover, done, left };

@@ -50,6 +50,17 @@ test('direct picked only because caps.maxConcurrent is above 1, on an engine tha
 	}
 });
 
+test('no warning once environment.directHost is set to something other than the OrbStack naming', () => {
+	const web = { webBaseUrl: 'http://localhost:3000' };
+	const set = portsReport({ cfg: cfg({ ...web, directHost: '{service}.{project}.test' }, { maxConcurrent: 3 }), namesContainers: () => false });
+	assert.deepEqual(set, { mode: 'direct', warning: null });
+	const dflt = portsReport({
+		cfg: cfg({ ...web, directHost: '{service}.{project}.orb.local' }, { maxConcurrent: 3 }),
+		namesContainers: () => false,
+	});
+	assert.match(dflt.warning, /environment\.directHost/, 'the shipped default is not a choice');
+});
+
 test('OrbStack carries none, nor does direct set by hand or any other mode', () => {
 	const web = { webBaseUrl: 'http://localhost:3000' };
 	assert.deepEqual(portsReport({ cfg: cfg(web, { maxConcurrent: 3 }), namesContainers: () => true }), { mode: 'direct', warning: null });

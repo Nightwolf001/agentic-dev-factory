@@ -552,12 +552,33 @@ test('improve.md says a dry run prints the final answer on the terminal', () => 
 	assert.match(improve, /prints the scan's final answer on the terminal/);
 });
 
-// One pass budget covers every task, so a pass stopped by it leaves innocent tasks behind: resuming them is not their stall.
-test('a stray left by a pass that hit its budget is resumed without counting toward caps.maxResumes, and the comment says budget', () => {
+// One pass budget covers every task, so a pass stopped by it with several tasks in flight leaves innocent tasks behind: resuming
+// them is not their stall. With one task in flight the stop was that task's own, and it counts.
+test('a stray left by a shared budget stop is resumed without counting toward caps.maxResumes, and the comment says budget', () => {
 	const tick = read('tick.md');
 	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
 	assert.match(strays, /run-record\.mjs" budget-stop --at </, 'the tick asks how the pass that left the stray ended');
+	assert.match(strays, /prints `shared`/, 'only a shared budget stop is exempt');
+	assert.match(strays, /`own`[^\n]*ordinary resume/, "a budget stop with one task in flight is the task's own and counts");
 	assert.match(strays, /phase: resume started \(budget\)/, 'the resume comment says budget');
 	assert.match(strays, /without `\(budget\)`/, 'only the other resume comments are counted');
 	assert.match(strays, /does not count toward `caps\.maxResumes`/, 'a budget resume is not counted');
+});
+
+test('a task cannot be resumed forever: every resume, (budget) ones included, counts toward a second limit', () => {
+	const tick = read('tick.md');
+	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
+	assert.match(strays, /twice `caps\.maxResumes`/);
+	assert.match(strays, /`\(budget\)` ones included/);
+});
+
+// The walk lock's CLI waits about 90 s, inside the Bash tool's limits; the skill calls it again on 75 up to a stated total, and at
+// caps.maxConcurrent 1 takes no lock at all (behaviour exactly as before the lock existed).
+test('the QA skill retries the walk lock on 75 within a stated budget, and takes no lock at caps.maxConcurrent 1', () => {
+	const qa = read('../skills/qa/SKILL.md');
+	assert.match(qa, /config\.mjs" get caps\.maxConcurrent/, 'it asks the setting');
+	assert.match(qa, /prints `1`[^\n]*skip/i, 'at 1 no acquire and no release');
+	assert.match(qa, /about 90 seconds/);
+	assert.match(qa, /Exit 75[^\n]*again[^\n]*15 minutes/, 'retried until a total budget, which it names');
+	assert.doesNotMatch(qa, /up to 15 minutes\)/, 'no single call waits 15 minutes');
 });
