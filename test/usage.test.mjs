@@ -44,6 +44,21 @@ test('parseGetUsage maps weekly_scoped limits into scoped', () => {
 	assert.deepEqual(snap.scoped, [{ kind: 'weekly_scoped', label: 'Opus', pct: 30, resetsAt: '2026-12-07T04:00:00.000Z' }]);
 });
 
+test("parseGetUsage skips a scoped row it cannot read instead of failing, and keeps a row's model", () => {
+	const r = response();
+	r.limits.push(
+		{ kind: 'weekly_scoped', label: 'Broken', percent: 10, resets_at: 'not a date', is_active: false },
+		{ kind: 'weekly_scoped', label: 'Nope', percent: 'x', resets_at: '2026-12-07T04:00:00Z' },
+		{ kind: 'weekly_scoped', label: 'Missing' },
+		{ kind: 'weekly_scoped', label: 'Sonnet only', model: 'claude-sonnet-5-5', percent: 12, resets_at: '2026-12-07T04:00:00Z' },
+	);
+	const snap = parseGetUsage(r, NOW);
+	assert.deepEqual(snap.scoped, [
+		{ kind: 'weekly_scoped', label: 'Sonnet only', model: 'claude-sonnet-5-5', pct: 12, resetsAt: '2026-12-07T04:00:00.000Z' },
+	]);
+	assert.equal(snap.fiveHour.pct, 11, 'the rest of the snapshot is read as usual');
+});
+
 test('parseGetUsage without rate limits gives an unknown snapshot', () => {
 	const snap = parseGetUsage({ subscription_type: 'pro', rate_limits_available: false }, NOW);
 	assert.equal(snap.fiveHour, null);
@@ -178,7 +193,7 @@ test('gateDecision in even mode at the start of the week is held back by pace', 
 });
 
 test('gateDecision counts a model-scoped weekly limit', () => {
-	const b = base({ inFlightMachine: 0 });
+	const b = base({ inFlightMachine: 1 });
 	b.snap.scoped = [{ kind: 'weekly_scoped', label: 'Opus', pct: 84, resetsAt: inFuture(10) }];
 	const d = gateDecision(b);
 	assert.equal(d.slots, 0);
@@ -194,7 +209,8 @@ test('gateDecision treats a window that has reset as empty', () => {
 
 const passes = (n, over = {}) =>
 	Array.from({ length: n }, () => ({ usage5hStart: 10, usage5hEnd: 18, usageWeekStart: 40, usageWeekEnd: 41, costUsd: 16, ...over }));
-const tickets = (n, cost = 16) => Array.from({ length: n }, () => ({ costUsd: cost }));
+// One task each: a usage record of `cost` per task key (estimatePerTask sums usage records per key; ticket records are ignored).
+const tickets = (n, cost = 16) => Array.from({ length: n }, (_, i) => ({ type: 'usage', key: `T-${i}`, role: 'builder', costEquivUsd: cost }));
 const defaults = { pct5h: 8, pctWeek: 1.5 };
 
 test('estimatePerTask returns the defaults with fewer than 5 samples', () => {
@@ -262,6 +278,66 @@ test('gateDecision treats a non-finite figure as unknown and never starts with N
 	const b = base({ inFlightMachine: 0 });
 	b.snap.week.pct = NaN;
 	assert.equal(gateDecision(b).state, 'unknown');
+});
+
+test("estimatePerTask sums each task's usage records across passes and ignores ticket costs", () => {
+	// two records of $8 per task (two passes, or two roles): a task costs $16, and 8 points over $16 a pass is 0.5 a dollar
+	const recs = [...tickets(6, 8), ...tickets(6, 8)];
+	const noise = [
+		{ type: 'ticket', key: 'T-0', costUsd: 1000 },
+		{ type: 'usage', key: null, role: 'orchestrator', costEquivUsd: 500 },
+		{ type: 'usage', key: null, role: 'unattributed', costEquivUsd: 500 },
+	];
+	const e = estimatePerTask(passes(6), [...recs, ...noise], { pct5h: 3, pctWeek: 3 });
+	assert.equal(e.learned, true);
+	assert.equal(e.perTask5h, 8);
+	assert.equal(e.perTaskWeek, 1);
+	// the same key in two repositories is two tasks
+	const twoRepos = [...tickets(6, 16).map((r) => ({ ...r, repo: 'a' })), ...tickets(6, 16).map((r) => ({ ...r, repo: 'b' }))];
+	assert.equal(estimatePerTask(passes(6), twoRepos, { pct5h: 3, pctWeek: 3 }).perTask5h, 8);
+});
+
+test('estimatePerTask takes reset times within 5 minutes of each other as one window', () => {
+	const at = (min) => new Date(Date.parse('2026-12-02T12:00:00.000Z') + min * 60000).toISOString();
+	const close = { usage5hResetsAtStart: at(0), usage5hResetsAtEnd: at(2) };
+	const far = { usage5hResetsAtStart: at(0), usage5hResetsAtEnd: at(10) };
+	assert.equal(estimatePerTask(passes(6, close), tickets(6), defaults).samples, 6);
+	assert.equal(estimatePerTask(passes(6, far), tickets(6), defaults).samples, 0);
+});
+
+test('estimatePerTask holds a learned figure to at most the share and three times the starting estimate', () => {
+	// 70 points of the 5-hour window and 30 of the week for one $16 task: far above the starting 8 and 1.5
+	const big = passes(6, { usage5hStart: 10, usage5hEnd: 80, usageWeekStart: 40, usageWeekEnd: 70 });
+	const e = estimatePerTask(big, tickets(6), { ...defaults, share: 85 });
+	assert.equal(e.learned, true);
+	assert.equal(e.perTask5h, 24, '3 x 8');
+	assert.equal(e.perTaskWeek, 4.5, '3 x 1.5');
+	assert.equal(estimatePerTask(big, tickets(6), { pct5h: 8, pctWeek: 10, share: 20 }).perTask5h, 20, 'never above the share');
+	assert.equal(estimatePerTask(big, tickets(6), { pct5h: 8, pctWeek: 10, share: 20 }).perTaskWeek, 20);
+});
+
+test('gateDecision trickles one task when the estimate is larger than the headroom and nothing runs', () => {
+	const b = base({ inFlightMachine: 0 });
+	b.snap.fiveHour.pct = 80; // 5 points left, a task is estimated at 8
+	const d = gateDecision(b);
+	assert.equal(d.start, true);
+	assert.equal(d.slots, 1);
+	assert.equal(d.reason, 'usage: trickle (estimate exceeds headroom)');
+	// not while anything runs on the machine, not over the cap, not with the repository full, not when the pace line is passed
+	assert.equal(gateDecision({ ...b, inFlightMachine: 1 }).slots, 0);
+	const over = base({ inFlightMachine: 0 });
+	over.snap.fiveHour.pct = 86;
+	assert.equal(gateDecision(over).slots, 0);
+	assert.equal(gateDecision({ ...b, inFlightRepo: 4 }).slots, 0);
+	assert.equal(gateDecision(base({ inFlightMachine: 0, caps: { cap5h: 85, capWeek: 40 } })).slots, 0, 'week 45% over a 40% pace line');
+	const scoped = base({ inFlightMachine: 0 });
+	scoped.snap.scoped = [{ kind: 'weekly_scoped', label: 'Sonnet', pct: 84, resetsAt: inFuture(10) }];
+	assert.equal(gateDecision(scoped).slots, 1, 'a scoped limit below its cap trickles too');
+	const throttled = base({ inFlightMachine: 0 });
+	throttled.snap.fiveHour.pct = 80;
+	throttled.snap.throttle = { status: 'rejected', resetsAt: inFuture(1), at: NOW.toISOString() };
+	assert.equal(gateDecision(throttled).slots, 0, 'never under a throttle');
+	assert.equal(gateDecision({ ...b, trickle: false }).slots, 0, 'the improvement scan does not trickle');
 });
 
 test('estimatePerTask floors a learned figure at a quarter of the default, not at 0.1', () => {
@@ -624,7 +700,7 @@ test('gate with usage.enabled false allows caps.maxConcurrent without reading us
 	assert.deepEqual([d.start, d.slots, d.state], [true, 4, 'disabled']);
 });
 
-test('gate learns the per-task figure from the pass and ticket records of every repository', async () => {
+test('gate learns the per-task figure from the pass and usage records of every repository', async () => {
 	const dir = machine();
 	await writeSnap();
 	const runs = (slug, records) => {
@@ -633,8 +709,14 @@ test('gate learns the per-task figure from the pass and ticket records of every 
 		fs.appendFileSync(path.join(f, 'runs.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
 	};
 	const pass = { type: 'pass', usage5hStart: 10, usage5hEnd: 15, usageWeekStart: 40, usageWeekEnd: 41, costUsd: 10 };
-	runs('app-aaaa', [...Array(3).fill(pass), { type: 'ticket', costUsd: 10 }, { type: 'ticket', costUsd: 10 }]);
-	runs('web-bbbb', [...Array(3).fill(pass), { type: 'ticket', costUsd: 10 }]);
+	// a task's cost is its usage records summed: builder $6 and reviewer $4, in two passes; a ticket's own costUsd is not read
+	const task = (key) => [
+		{ type: 'usage', key, role: 'builder', costEquivUsd: 6 },
+		{ type: 'usage', key, role: 'reviewer', costEquivUsd: 4 },
+		{ type: 'ticket', key, costUsd: 1 },
+	];
+	runs('app-aaaa', [...Array(3).fill(pass), ...task('T-1'), ...task('T-2')]);
+	runs('web-bbbb', [...Array(3).fill(pass), ...task('T-1')]);
 	fs.writeFileSync(
 		path.join(dir, 'web-bbbb', 'runs', 'runs.jsonl'),
 		fs.readFileSync(path.join(dir, 'web-bbbb', 'runs', 'runs.jsonl'), 'utf8') + '{cut\n',
@@ -644,6 +726,35 @@ test('gate learns the per-task figure from the pass and ticket records of every 
 	assert.equal(d.perTask.samples, 6);
 	assert.equal(d.perTask.perTask5h, 5, '0.5 percent per dollar, $10 a task');
 	assert.equal(d.slots, 5, '25 points left at 5 each');
+});
+
+test('gate applies a scoped weekly limit only for a model the factory runs, and report shows the others', async () => {
+	const dir = machine();
+	const soon = new Date(Date.now() + 48 * 3600000).toISOString();
+	await writeSnap({
+		scoped: [
+			{ kind: 'weekly_scoped', label: 'Opus', pct: 84, resetsAt: soon },
+			{ kind: 'weekly_scoped', label: 'Weekly limit', model: 'claude-fable-5-2', pct: 84, resetsAt: soon },
+		],
+	});
+	const env = { DF_MAX_CONCURRENT: '5' };
+	// the defaults run sonnet and haiku: neither scoped row is theirs, so (85 - 60) / 8 = 3 tasks fit
+	let d = JSON.parse(cli(dir, ['gate'], env).stdout);
+	assert.equal(d.slots, 3, JSON.stringify(d));
+	const rep = JSON.parse(cli(dir, ['report', '--json'], env).stdout);
+	assert.deepEqual(
+		rep.ignoredScoped.map((x) => x.label),
+		['Opus', 'Weekly limit'],
+	);
+	assert.match(cli(dir, ['report'], env).stdout, /ignored: scoped limit Opus 84%/);
+	// a builder on opus makes the Opus row the factory's: 1 point left of the week share, less than a task
+	d = JSON.parse(cli(dir, ['gate'], { ...env, DF_BUILDER_MODEL: 'opus' }).stdout);
+	assert.equal(d.slots, 1, 'one task trickles: nothing runs and 84 is below 85');
+	assert.match(d.reason, /trickle/);
+	assert.deepEqual(
+		JSON.parse(cli(dir, ['report', '--json'], { ...env, DF_BUILDER_MODEL: 'opus' }).stdout).ignoredScoped.map((x) => x.label),
+		['Weekly limit'],
+	);
 });
 
 test('usage.mjs report prints JSON, and an unknown subcommand is a usage error with exit 2', async () => {

@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { get, load } from './config.mjs';
+import { ROLES, SESSION_ROLES, agentSettings, get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { liveWorktrees } from './run-context.mjs';
 import { readRuns } from './run-record.mjs';
@@ -370,21 +370,62 @@ function liveRoots(machine, now, stallMinutes) {
 	return out;
 }
 
-// The pass and ticket records of every repository's runs/runs.jsonl on the machine, oldest first by `at`.
+// The pass records (oldest first by `at`) and the usage records (each with its repository's folder name as `repo`, so the same key in two
+// repositories is two tasks) of every repository's runs/runs.jsonl on the machine.
 function readAllRuns(machine) {
-	const records = [];
-	for (const { dir } of stateFolders(machine)) records.push(...readRuns(path.join(dir, 'runs', 'runs.jsonl')));
-	const kept = records.filter((r) => r?.type === 'pass' || r?.type === 'ticket');
-	return {
-		passes: kept.filter((r) => r.type === 'pass').sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? ''))),
-		tasks: kept.filter((r) => r.type === 'ticket'),
-	};
+	const passes = [];
+	const usageRecs = [];
+	for (const { key, dir } of stateFolders(machine))
+		for (const r of readRuns(path.join(dir, 'runs', 'runs.jsonl'))) {
+			if (r?.type === 'pass') passes.push(r);
+			else if (r?.type === 'usage') usageRecs.push({ ...r, repo: key });
+		}
+	return { passes: passes.sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? ''))), usage: usageRecs };
 }
 
 // What one task costs the 5-hour window and the week: learned from the ledger of every repository, else the settings' starting estimates.
 export function perTaskEstimate({ machine = machineDir(), settings = usageSettings() } = {}) {
-	const { passes, tasks } = readAllRuns(machine);
-	return estimatePerTask(passes, tasks, { pct5h: settings.taskEstimatePct, pctWeek: settings.taskEstimateWeekPct });
+	const { passes, usage: records } = readAllRuns(machine);
+	return estimatePerTask(passes, records, {
+		pct5h: settings.taskEstimatePct,
+		pctWeek: settings.taskEstimateWeekPct,
+		share: settings.factoryShare,
+	});
+}
+
+const FAMILIES = ['opus', 'sonnet', 'haiku', 'fable'];
+const familyOf = (text) =>
+	FAMILIES.find((f) =>
+		String(text ?? '')
+			.toLowerCase()
+			.includes(f),
+	) ?? null;
+
+// The model families the factory runs on: every role's model and the two session models, as config.mjs resolves them (a model that is
+// not set or not valid gives nothing).
+export function factoryFamilies({ config, env = process.env } = {}) {
+	const out = new Set();
+	for (const role of [...ROLES, ...SESSION_ROLES]) {
+		try {
+			const fam = familyOf(agentSettings(role, { config, env }).model);
+			if (fam) out.add(fam);
+		} catch {
+			// an invalid setting: the doctor reports it
+		}
+	}
+	return out;
+}
+
+// The snapshot's model-scoped weekly limits split into the ones the gate applies (a row whose label or model names a family the factory
+// runs, case-insensitively) and the others, which are some other model's and only shown in the report.
+export function splitScoped(snap, families) {
+	const applied = [];
+	const ignored = [];
+	for (const row of Array.isArray(snap?.scoped) ? snap.scoped : []) {
+		const fam = familyOf(`${row?.label ?? ''} ${row?.model ?? ''}`);
+		(fam && families.has(fam) ? applied : ignored).push(row);
+	}
+	return { applied, ignored };
 }
 
 // How many new tasks this pass may start now. `improve` is the improvement scan: it needs twice a task's headroom and takes one slot at
@@ -405,7 +446,8 @@ export function gate({ improve = false, now = new Date(), env = process.env, con
 			nextCheckAt: null,
 			inFlight: flight,
 		};
-	const snap = readSnapshot(env);
+	const raw = readSnapshot(env);
+	const snap = raw && { ...raw, scoped: splitScoped(raw, factoryFamilies({ config, env })).applied };
 	const state = snapshotState(snap, now, settings.pollMinutes);
 	const perTask = perTaskEstimate({ machine, settings });
 	const caps = factoryCaps({ share: settings.factoryShare, mode: settings.mode, week: snap?.week ?? null, now });
@@ -419,6 +461,7 @@ export function gate({ improve = false, now = new Date(), env = process.env, con
 		inFlightRepo: flight.repo,
 		maxConcurrent: settings.maxConcurrent,
 		now,
+		trickle: !improve,
 	});
 	if (improve && decision.slots > 1) Object.assign(decision, { slots: 1, reason: 'room for 1 new task' });
 	return { ...decision, perTask, inFlight: flight };
@@ -571,6 +614,7 @@ export function report({ now = new Date(), env = process.env, config, repoState 
 	const repos = readRepoRecords(machine);
 	return {
 		snapshot: snap,
+		ignoredScoped: splitScoped(snap, factoryFamilies({ config, env })).ignored,
 		state: snapshotState(snap, now, settings.pollMinutes),
 		caps,
 		mode: settings.mode,
@@ -672,6 +716,8 @@ export function formatReport(rep, now = new Date()) {
 			]),
 		);
 	}
+	for (const s of rep.ignoredScoped ?? [])
+		lines.push(`ignored: scoped limit ${s.label ?? s.model ?? 'unnamed'} ${pctText(s.pct)} (not a model the factory runs)`);
 	if (snap?.throttle?.status === 'rejected' && Date.parse(snap.throttle.resetsAt) > now.getTime())
 		lines.push(`Throttled until ${dayClock(snap.throttle.resetsAt)} (usage limit reached)`);
 	const per = rep.perTask;

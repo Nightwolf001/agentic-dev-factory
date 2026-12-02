@@ -6,6 +6,9 @@ const MIN_PER_TASK_PCT = 0.1;
 const MIN_SAMPLES = 5;
 const MAX_SAMPLES = 20;
 const LEARNED_FLOOR = 0.25;
+const LEARNED_CEILING = 3;
+const SAME_RESET_MS = 5 * 60000;
+export const TRICKLE_REASON = 'usage: trickle (estimate exceeds headroom)';
 
 export class UsageShapeError extends Error {
 	constructor(message) {
@@ -48,13 +51,17 @@ export function parseGetUsage(response, now) {
 	if (!rl || typeof rl !== 'object') throw new UsageShapeError('rate_limits is missing');
 	snap.fiveHour = parseWindow(rl.five_hour, 'rate_limits.five_hour');
 	if (rl.seven_day != null) snap.week = parseWindow(rl.seven_day, 'rate_limits.seven_day');
+	// a scoped row that does not parse (no percent, no reset date) is skipped: one odd row must not cost the whole snapshot
 	for (const l of limits) {
 		if (!l || l.kind !== 'weekly_scoped' || !isNum(l.percent)) continue;
+		const t = typeof l.resets_at === 'string' ? Date.parse(l.resets_at) : NaN;
+		if (!Number.isFinite(t)) continue;
 		snap.scoped.push({
 			kind: l.kind,
 			label: typeof l.label === 'string' ? l.label : null,
+			...(typeof l.model === 'string' ? { model: l.model } : {}),
 			pct: l.percent,
-			resetsAt: isoOf(l.resets_at, 'limits[]'),
+			resetsAt: new Date(t).toISOString(),
 		});
 	}
 	return snap;
@@ -92,8 +99,8 @@ const median = (values) => {
 };
 
 // A pass whose start and end sit in one window shows a rise; a fall means the window reset in between. A reset that the pass still ended
-// above its start is only seen in the window's reset time: when the record has both (`resetsKeys`), they must be equal. Old records
-// without them keep the `end >= start` rule.
+// above its start is only seen in the window's reset time: when the record has both (`resetsKeys`), they must be within 5 minutes of each
+// other (the account reports a window's reset time with some jitter). Old records without them keep the `end >= start` rule.
 function learnedRatio(passes, startKey, endKey, resetsKeys = null) {
 	const ratios = [];
 	for (const p of passes) {
@@ -101,22 +108,38 @@ function learnedRatio(passes, startKey, endKey, resetsKeys = null) {
 		const end = p?.[endKey];
 		if (!isNum(start) || !isNum(end) || end < start || !isNum(p.costUsd) || p.costUsd <= 0) continue;
 		const [r0, r1] = resetsKeys ? [p[resetsKeys[0]], p[resetsKeys[1]]] : [];
-		if (Number.isFinite(Date.parse(r0)) && Number.isFinite(Date.parse(r1)) && Date.parse(r0) !== Date.parse(r1)) continue;
+		if (Number.isFinite(Date.parse(r0)) && Number.isFinite(Date.parse(r1)) && Math.abs(Date.parse(r0) - Date.parse(r1)) > SAME_RESET_MS) continue;
 		ratios.push((end - start) / p.costUsd);
 	}
 	return ratios.slice(-MAX_SAMPLES);
 }
 
-// One task's use of each limit: the median percent per dollar of the last passes, times the median task cost.
-export function estimatePerTask(passes, tasks, defaults) {
-	const costs = (tasks || []).map((t) => t?.costUsd).filter((c) => isNum(c) && c > 0);
-	const ticketCost = median(costs);
+// What each task cost: its usage records summed per task (per repository and key), over every pass it ran in. The orchestrator and the
+// reconcile records carry no key. A ticket record's own costUsd is not read: it is written inside the pass, before that pass is ingested.
+function taskCosts(records) {
+	const by = new Map();
+	for (const r of records || []) {
+		if (r?.type !== 'usage' || !r.key || r.role === 'unattributed' || r.role === 'orchestrator' || !isNum(r.costEquivUsd)) continue;
+		const k = `${r.repo ?? ''}\0${r.key}`;
+		by.set(k, (by.get(k) ?? 0) + r.costEquivUsd);
+	}
+	return [...by.values()].filter((c) => c > 0);
+}
+
+// One task's use of each limit: the median percent per dollar of the last passes, times the median task cost (from the usage records).
+// A learned figure stays between a quarter of its starting estimate and the smaller of three times that estimate and the factory share
+// (`defaults.share`), so one odd run of passes can neither open unlimited slots nor shut the factory out for good.
+export function estimatePerTask(passes, usageRecords, defaults) {
+	const ticketCost = median(taskCosts(usageRecords));
 	const list = Array.isArray(passes) ? passes : [];
 	const r5h = learnedRatio(list, 'usage5hStart', 'usage5hEnd', ['usage5hResetsAtStart', 'usage5hResetsAtEnd']);
 	const rWeek = learnedRatio(list, 'usageWeekStart', 'usageWeekEnd');
 	// A learned figure is never below a quarter of its default: a run of cheap passes must not open unlimited slots.
+	const ceiling = (fallback) => Math.min(fallback * LEARNED_CEILING, isNum(defaults.share) && defaults.share > 0 ? defaults.share : Infinity);
 	const learn = (ratios, fallback) =>
-		ratios.length >= MIN_SAMPLES && ticketCost ? Math.max(median(ratios) * ticketCost, fallback * LEARNED_FLOOR) : fallback;
+		ratios.length >= MIN_SAMPLES && ticketCost
+			? Math.min(Math.max(median(ratios) * ticketCost, fallback * LEARNED_FLOOR), ceiling(fallback))
+			: fallback;
 	return {
 		perTask5h: learn(r5h, defaults.pct5h),
 		perTaskWeek: learn(rWeek, defaults.pctWeek),
@@ -130,7 +153,8 @@ const fmtTime = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-di
 const earliest = (isos) => isos.filter((i) => Number.isFinite(Date.parse(i))).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
 
 // How many new tasks this pass may start now. `inFlightMachine` and `inFlightRepo` are tasks with an agent running now.
-export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFlightRepo, maxConcurrent, now }) {
+// `trickle` false (the improvement scan, which needs twice a task's headroom) never takes the one-task trickle below.
+export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFlightRepo, maxConcurrent, now, trickle = true }) {
 	const repoRoom = Math.max(0, maxConcurrent - inFlightRepo);
 	const done = (start, slots, st, reason, nextCheckAt = null) => ({ start, slots, state: st, reason, nextCheckAt });
 	// Nothing usable to size from: one task on the whole machine, as long as this repository has room for it.
@@ -169,6 +193,9 @@ export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFl
 	if (!Number.isFinite(machineFit) || !windows.every((w) => [w.pct, w.cap, w.per, w.fit].every(Number.isFinite))) return blind('unknown');
 	if (machineFit <= 0) {
 		const limiting = windows.filter((w) => w.fit <= 0);
+		// The estimate is larger than what is left, but every window is still below its cap and nothing runs anywhere: one task, so the
+		// ledger keeps learning and an estimate that is too high cannot stop the factory for good. (A rejected throttle returned above.)
+		if (trickle && inFlightMachine === 0 && repoRoom > 0 && limiting.every((w) => w.remaining > 0)) return done(true, 1, state, TRICKLE_REASON);
 		const over = limiting.filter((w) => w.remaining <= 0);
 		const prefix = over.some((w) => w.pace) ? 'ahead of pace' : over.length ? 'factory share used' : 'less than one task of headroom';
 		const detail = limiting.map((w) => `${w.name} ${fmtPct(w.pct)}% / ${fmtPct(w.cap)}%`).join(', ');
