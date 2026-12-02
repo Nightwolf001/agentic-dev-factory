@@ -12,6 +12,10 @@ const BUILTIN = [
 	// (head=, sha256:, commit, fingerprint, run=) are the factory's own bookkeeping and stay allowed.
 	['long hex identifier', /(?<!\b(?:head|sha\d*|commit|fingerprint|run)[=:\s]\s*)\b(?![0-9a-fA-F]{40}\b)[0-9a-fA-F]{16,}\b/i],
 	['API key', /\b(sk|pk|xox[abp]|ghp|gho|ghs)[-_][A-Za-z0-9_-]{16,}\b/],
+	// a password written with its key: only the value matches, so a redaction keeps the key. The word alone, a value under four
+	// characters and the QA login's own selector names (qa-login-password) are not one; `pass` alone is not a key, since QA text
+	// reads `pass: login screen ...`.
+	['password', /(?<=\b(?:password|passwd|pwd|passphrase)["']?\s*[:=]\s*["']?)(?!qa-login-)[^\s"',]{4,}/i],
 ];
 
 // Returns [{rule, line, sample}] with the sample masked so the finding itself does not leak the value.
@@ -39,8 +43,8 @@ export function mask(s) {
 // wherever they appear, whatever they look like.
 //
 // It works line by line. What it cannot catch: a secret split across lines (a PEM private key's body, a value wrapped by a
-// log formatter) and a value that looks like nothing (a password in a JSON field: `"password": "hunter2"`). Keep such
-// output out of evidence, or pass the value in `secrets`.
+// log formatter) and a value that looks like nothing (a password in a field whose name says nothing). Keep such output out of
+// evidence, or pass the value in `secrets`.
 function spansOf(line, rules) {
 	const spans = [];
 	for (const [rule, re] of rules) {
@@ -84,7 +88,8 @@ export function redactText(text, { extraPatterns = [], secrets = [] } = {}) {
 			let res = '';
 			let pos = 0;
 			for (const m of mergeSpans(spans)) {
-				res += line.slice(pos, m.start) + `[redacted:${m.rules[0]}]`;
+				// a literal secret names itself whatever rule also found it
+				res += line.slice(pos, m.start) + `[redacted:${m.rules.includes('secret') ? 'secret' : m.rules[0]}]`;
 				pos = m.end;
 				count++;
 			}

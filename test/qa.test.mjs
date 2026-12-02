@@ -73,6 +73,40 @@ test('a full walk passes and verify accepts the recorded head', () => {
 	assert.equal(verify({ root, head: g(root, 'rev-parse', 'HEAD'), run: m.run }).ok, true);
 });
 
+test('two records of one case at different steps keep both assertions', () => {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'login screen shows the email field',
+		screenshot: png(root, 'a', 1),
+		step: 1,
+	});
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'home screen shows the arm button',
+		screenshot: png(root, 'b', 2),
+		step: 2,
+	});
+	const c = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory/qa', `run-${m.run}.json`), 'utf8')).cases.find((x) => x.slug === 'login');
+	assert.equal(c.assertions.length, 2);
+	assert.deepEqual(
+		c.assertions.map((x) => [x.step, x.assertion]),
+		[
+			[1, 'login screen shows the email field'],
+			[2, 'home screen shows the arm button'],
+		],
+	);
+	assert.ok(c.assertions.every((x) => typeof x.at === 'string'));
+	assert.equal(c.assertion, 'home screen shows the arm button', 'the newest stays where readers look');
+});
+
 // A walked run, and verify run as the scheduler runs it, from the repository, whose settings decide the review steps.
 function verifyCli(settings) {
 	const root = makeRepo();

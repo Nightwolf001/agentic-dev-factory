@@ -528,8 +528,11 @@ export function record({
 			throw new QaError('the probes for this case did not get the expected answer; a pass needs one that did');
 	}
 	c.status = status;
+	// one assertion per capture: a case walked in steps keeps what each step showed; `assertion` stays the newest for its readers
+	const at = new Date().toISOString();
+	c.assertions = [...(Array.isArray(c.assertions) ? c.assertions : []), { step, assertion: assertion.trim(), at }];
 	c.assertion = assertion.trim();
-	c.recordedAt = new Date().toISOString();
+	c.recordedAt = at;
 	writeJson(manifestPath(root, run), m);
 	return { case: c, evidence: added[0] ?? null, evidenceAdded: added.map((e) => ({ type: e.type, file: e.file })) };
 }
@@ -1011,7 +1014,7 @@ export function learningsCheck({ root, key, bodyFile }) {
 	return { ok: true, required: !!required };
 }
 
-export function promoteCheck({ root, base = baseFor(root), cap = 15 }) {
+export function promoteCheck({ root, base = baseFor(root), cap = 15, patterns = [] }) {
 	const names = git(root, 'diff', '--name-only', '--no-renames', `${base}...HEAD`).split('\n').filter(Boolean);
 	const files = names.map((p) => {
 		let before = '';
@@ -1023,6 +1026,15 @@ export function promoteCheck({ root, base = baseFor(root), cap = 15 }) {
 		return { path: p, before, after: fs.existsSync(path.join(root, p)) ? fs.readFileSync(path.join(root, p), 'utf8') : '' };
 	});
 	const problems = checkPromotion(files, { cap });
+	// a promoted rule is read by every later run and by whoever reads the repository: the lines it adds are scrubbed like a PR body
+	for (const f of files) {
+		const had = new Set(f.before.split('\n'));
+		const added = f.after
+			.split('\n')
+			.filter((l) => !had.has(l))
+			.join('\n');
+		for (const x of scrubFindings(added, patterns).slice(0, 10)) problems.push(`${f.path}: an added line holds a ${x.rule} (${x.sample})`);
+	}
 	if (problems.length) throw new QaError(`promote check failed: ${problems.join('; ')}`);
 	return { ok: true, files: names.length };
 }
@@ -1233,7 +1245,7 @@ async function main() {
 				break;
 			case 'promote':
 				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs promote check');
-				result = promoteCheck({ root, cap: cfg().improvement?.agentsRuleCap ?? 15 });
+				result = promoteCheck({ root, cap: cfg().improvement?.agentsRuleCap ?? 15, patterns: scrubPatterns() });
 				break;
 			case 'review': {
 				const specialistAxes = cfg().review?.specialistAxes;

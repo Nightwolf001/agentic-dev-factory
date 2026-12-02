@@ -238,9 +238,9 @@ test('literal secrets are removed wherever they appear, every time', () => {
 });
 
 test('what line-wise redaction cannot catch is stated, and the email rule no longer takes seconds on minified input', () => {
-	// a split key and a JSON password value are not found: that is why the README says to pass such values in `secrets`
+	// a split key is not found: that is why the README says to pass such values in `secrets`; a password with its key now is
 	assert.equal(redactText('-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----').redactions, 0);
-	assert.equal(redactText('{"password": "hunter2"}').redactions, 0);
+	assert.equal(redactText('{"password": "hunter2"}').text, '{"password": "[redacted:password]"}');
 	const minified = 'a'.repeat(64 * 1024);
 	for (const input of [minified, 'a.b'.repeat(22000), ('x%+-'.repeat(16000) + ' ').repeat(1)]) {
 		const t = Date.now();
