@@ -91,13 +91,17 @@ const median = (values) => {
 	return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 
-// A pass whose start and end sit in one window shows a rise; a fall means the window reset in between.
-function learnedRatio(passes, startKey, endKey) {
+// A pass whose start and end sit in one window shows a rise; a fall means the window reset in between. A reset that the pass still ended
+// above its start is only seen in the window's reset time: when the record has both (`resetsKeys`), they must be equal. Old records
+// without them keep the `end >= start` rule.
+function learnedRatio(passes, startKey, endKey, resetsKeys = null) {
 	const ratios = [];
 	for (const p of passes) {
 		const start = p?.[startKey];
 		const end = p?.[endKey];
 		if (!isNum(start) || !isNum(end) || end < start || !isNum(p.costUsd) || p.costUsd <= 0) continue;
+		const [r0, r1] = resetsKeys ? [p[resetsKeys[0]], p[resetsKeys[1]]] : [];
+		if (Number.isFinite(Date.parse(r0)) && Number.isFinite(Date.parse(r1)) && Date.parse(r0) !== Date.parse(r1)) continue;
 		ratios.push((end - start) / p.costUsd);
 	}
 	return ratios.slice(-MAX_SAMPLES);
@@ -108,7 +112,7 @@ export function estimatePerTask(passes, tasks, defaults) {
 	const costs = (tasks || []).map((t) => t?.costUsd).filter((c) => isNum(c) && c > 0);
 	const ticketCost = median(costs);
 	const list = Array.isArray(passes) ? passes : [];
-	const r5h = learnedRatio(list, 'usage5hStart', 'usage5hEnd');
+	const r5h = learnedRatio(list, 'usage5hStart', 'usage5hEnd', ['usage5hResetsAtStart', 'usage5hResetsAtEnd']);
 	const rWeek = learnedRatio(list, 'usageWeekStart', 'usageWeekEnd');
 	// A learned figure is never below a quarter of its default: a run of cheap passes must not open unlimited slots.
 	const learn = (ratios, fallback) =>

@@ -220,6 +220,19 @@ test('estimatePerTask skips passes that crossed a window reset or cost nothing',
 	assert.equal(e.samples, 4);
 });
 
+test('estimatePerTask skips a pass that rose across a window reset, and keeps old records without a reset time', () => {
+	const same = { usage5hResetsAtStart: '2026-12-02T12:00:00.000Z', usage5hResetsAtEnd: '2026-12-02T12:00:00.000Z' };
+	const across = {
+		usage5hStart: 80,
+		usage5hEnd: 85,
+		usage5hResetsAtStart: '2026-12-02T12:00:00.000Z',
+		usage5hResetsAtEnd: '2026-12-02T17:00:00.000Z',
+	};
+	const e = estimatePerTask([...passes(4, same), ...passes(3, across), ...passes(2)], tickets(6), defaults);
+	assert.equal(e.samples, 6, 'the 3 across a reset are skipped; the 4 in one window and the 2 old records count');
+	assert.equal(estimatePerTask(passes(6, across), tickets(6), defaults).samples, 0);
+});
+
 test('estimatePerTask uses the median and only the last 20 passes', () => {
 	const old = passes(10, { usage5hEnd: 90 });
 	const e = estimatePerTask([...old, ...passes(20)], tickets(3), defaults);
