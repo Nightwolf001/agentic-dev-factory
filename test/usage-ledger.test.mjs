@@ -143,15 +143,47 @@ test('ingest de-duplicates: a repeated line and a tool_result plus task_notifica
 	assert.ok(!mine[0].approx);
 });
 
-test('ingest clamps a negative per-model remainder to 0 and records the difference as unattributed', () => {
+const overClaim = (output) => {
 	const lines = fixtureLines();
-	// the builder reports more opus output than the whole session did
-	lines.find((l) => l.tool_use_result?.agentId === BUILDER).tool_use_result.usage.output_tokens = 4000;
-	const recs = ingest(setup(lines));
+	// the builder reports more opus output than the whole session did (3500)
+	lines.find((l) => l.tool_use_result?.agentId === BUILDER).tool_use_result.usage.output_tokens = output;
+	return lines;
+};
+
+test('an over-claim zeroes the orchestrator figure and is carried once, negative, by the reconcile record', () => {
+	const recs = ingest(setup(overClaim(5000)));
 	const o = byRole(recs, 'orchestrator')[0];
 	assert.equal(o.models['claude-opus-5-5'].output, 0);
-	assert.ok(byRole(recs, 'unattributed').some((u) => u.costEquivUsd > 0));
 	for (const m of Object.values(o.models)) for (const v of Object.values(m)) assert.ok(v >= 0);
+	assert.ok(!recs.some((r) => r.reason === 'clamped'), 'no separate clamped record');
+	const b = recs.find((r) => r.agentId === BUILDER);
+	near(b.costEquivUsd, 0.16); // 500*4 + 5000*20 + 40000*0.2 + 10000*5 per 1M
+	near(o.costEquivUsd, 0.0008 + 0.004 + 0.01 + (0.0312 * 500) / 30500); // opus 200 in, 20000 cache read, 2000 cache write; sonnet remainder
+	const u = byRole(recs, 'unattributed');
+	assert.equal(u.length, 1);
+	near(u[0].costEquivUsd, 0.176 - (b.costEquivUsd + o.costEquivUsd + recs.find((r) => r.agentId === REVIEWER).costEquivUsd), 1e-9);
+	near(u[0].costEquivUsd, -0.03, 0.002);
+	assert.equal(u[0].deltaUsd, u[0].costEquivUsd);
+	near(sum(recs), 0.176, 0.01);
+});
+
+test('a small over-claim (within $0.01 of the total) adds no record', () => {
+	const recs = ingest(setup(overClaim(3600)));
+	assert.equal(byRole(recs, 'unattributed').length, 0);
+	near(sum(recs), 0.176, 0.01);
+});
+
+test('the reconcile record is the signed difference: a total $0.05 over and $0.05 under both add up', () => {
+	for (const delta of [0.05, -0.05]) {
+		const lines = fixtureLines();
+		lines.at(-1).total_cost_usd = 0.176 + delta;
+		const recs = ingest(setup(lines));
+		const u = byRole(recs, 'unattributed');
+		assert.equal(u.length, 1, `delta ${delta}`);
+		near(u[0].costEquivUsd, delta, 0.001);
+		assert.equal(u[0].deltaUsd, u[0].costEquivUsd);
+		near(sum(recs), 0.176 + delta, 1e-9);
+	}
 });
 
 test('an unknown model gets no price and falls back to the modelUsage ratio', () => {
@@ -174,6 +206,24 @@ test('ingest appends the records to runs.jsonl', () => {
 		.map((l) => JSON.parse(l));
 	assert.equal(after.length - before, recs.length);
 	assert.deepEqual(after.slice(before), recs);
+});
+
+test('ingest appends to <stateDir>/runs/runs.jsonl when stateDir differs from DF_STATE_DIR', () => {
+	const ctx = setup();
+	const other = tmp('other-state');
+	bind(other, BUILDER, '/w/TASK-9', 'builder');
+	const recs = ingest({ ...ctx, stateDir: other });
+	const file = path.join(other, 'runs', 'runs.jsonl');
+	assert.deepEqual(
+		fs
+			.readFileSync(file, 'utf8')
+			.split('\n')
+			.filter(Boolean)
+			.map((l) => JSON.parse(l)),
+		recs,
+	);
+	assert.equal(recs.find((r) => r.agentId === BUILDER).key, 'TASK-9'); // the bindings of that state folder
+	assert.ok(!fs.existsSync(path.join(ctx.stateDir, 'runs', 'runs.jsonl')));
 });
 
 test('ingest with no result line still records the subagents and no orchestrator', () => {
@@ -348,4 +398,56 @@ test('watch waits for a stream file that does not exist yet', async () => {
 	);
 	await p;
 	assert.ok(fs.existsSync(path.join(stateDir, 'pass-spend.json')));
+});
+
+test('onThrottle is called and the failure logged when the snapshot cannot be written', async () => {
+	const ctx = watchCtx([rateEvent('rejected'), result()]);
+	// a machine folder under a plain file: the snapshot lock cannot be made
+	const blocker = path.join(tmp('blocker'), 'file');
+	fs.writeFileSync(blocker, 'x');
+	const env = { ...process.env, DF_STATE_DIR: path.join(blocker, 'state') };
+	const throttles = [];
+	const written = [];
+	const realWrite = process.stderr.write;
+	process.stderr.write = (chunk) => (written.push(String(chunk)), true);
+	try {
+		await watch({ ...ctx, budgetUsd: 10, env, onThrottle: (i) => throttles.push(i), ...FAST });
+	} finally {
+		process.stderr.write = realWrite;
+	}
+	assert.equal(throttles.length, 1);
+	assert.equal(throttles[0].status, 'rejected');
+	assert.ok(
+		written.some((w) => w.includes('usage snapshot')),
+		written.join(''),
+	);
+	assert.ok(fs.existsSync(path.join(ctx.stateDir, 'pass-spend.json')), 'the watch carried on');
+});
+
+test('a final result line with no trailing newline still ends watch', async () => {
+	const stateDir = tmp('nl-state');
+	process.env.DF_STATE_DIR = stateDir;
+	const streamFile = path.join(tmp('nl'), 'stream.jsonl');
+	const lines = fixtureLines();
+	fs.writeFileSync(streamFile, lines.map((l) => JSON.stringify(l)).join('\n')); // no newline after the last line
+	await Promise.race([
+		watch({ streamFile, stateDir, budgetUsd: 10, ...FAST }),
+		new Promise((_, rej) => setTimeout(() => rej(new Error('watch did not end')), 3000)),
+	]);
+	near(JSON.parse(fs.readFileSync(path.join(stateDir, 'pass-spend.json'), 'utf8')).costEquivUsd, 0.176, 0.0005);
+});
+
+test('a half-written last line is kept, not dropped, while the writer pauses', async () => {
+	const stateDir = tmp('half-state');
+	process.env.DF_STATE_DIR = stateDir;
+	const streamFile = path.join(tmp('half'), 'stream.jsonl');
+	const lines = fixtureLines();
+	const text = lines.map((l) => JSON.stringify(l)).join('\n');
+	const cut = text.length - 40;
+	fs.writeFileSync(streamFile, text.slice(0, cut));
+	const p = watch({ streamFile, stateDir, budgetUsd: 10, ...FAST });
+	await new Promise((r) => setTimeout(r, 250)); // longer than idleMs
+	fs.appendFileSync(streamFile, text.slice(cut));
+	await p;
+	near(JSON.parse(fs.readFileSync(path.join(stateDir, 'pass-spend.json'), 'utf8')).costEquivUsd, 0.176, 0.0005);
 });

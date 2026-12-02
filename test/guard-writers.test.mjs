@@ -73,6 +73,14 @@ const REFUSED = [
 	'cd /tmp && dev-factory mcp sync',
 	'x=$(dev-factory mcp enable github)',
 	`P=${PLUGIN_ROOT}; node $P/scripts/settings.mjs set x y`,
+	// usage-ledger: the pass ledger and the usage snapshot are written around the pass by the scheduler
+	`${own('usage-ledger.mjs')} watch --stream s.jsonl --state d --budget 5`,
+	`${own('usage-ledger.mjs')} ingest --stream s.jsonl --state d --pass p1`,
+	`node ${PLUGIN_ROOT}/scripts/usage-ledger.mjs watch --stream s.jsonl --state d --budget 5`,
+	`node '${PLUGIN_ROOT}/scripts/usage-ledger.mjs' ingest --stream s.jsonl --state d --pass p1`,
+	'node scripts/usage-ledger.mjs ingest --stream s.jsonl --state d --pass p1',
+	'node scripts/usage-ledger.mjs',
+	'dev-factory usage-ledger ingest --stream s.jsonl --state d --pass p1',
 	// the command word itself built at run time
 	'x=settings; dev-factory $x set a b',
 	'dev-factory $(echo settings) set a b',
@@ -102,6 +110,7 @@ const READS = [
 	'dev-factory plugins list',
 	`${own('plugins.mjs')} list`,
 	'cat scripts/settings.mjs',
+	'cat scripts/usage-ledger.mjs',
 	'git diff -- scripts/mcp.mjs',
 	'node --test test/settings.test.mjs',
 ];

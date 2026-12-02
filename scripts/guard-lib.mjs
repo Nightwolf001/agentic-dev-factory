@@ -1165,6 +1165,11 @@ const FACTORY_WRITERS = {
 		reads: (a) => ['read', 'gate', 'report'].includes(a[0]),
 		what: 'the usage snapshot is written by the scheduler and the doctor (usage refresh): a factory run only reads it (usage read, gate, report)',
 	},
+	'usage-ledger.mjs': {
+		cli: 'usage-ledger',
+		reads: () => false,
+		what: 'usage-ledger writes the pass ledger and the machine usage snapshot; tick.sh runs it around the pass, a factory run never does',
+	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
 	'install.sh': {
 		cli: 'install',

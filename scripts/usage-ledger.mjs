@@ -88,7 +88,7 @@ function scan(lines) {
 }
 
 // The ledger of one pass, from the parsed lines of its stream: one record per subagent, one for the orchestrator (the session total in
-// the result line minus the subagents, per model), and `unattributed` records for what could not be placed. Pure: no write.
+// the result line minus the subagents, per model), and one `unattributed` record when they do not add up to the session total (the signed difference). Pure: no write.
 // Subagent records:
 //   from a tool_result (foreground): the per-model split, priced from model-prices.json; a model with no price is priced by the modelUsage
 //     ratio (that model's costUSD over its tokens in the result line) and the record is marked approx;
@@ -178,7 +178,6 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 	}
 
 	const records = subs.map((x) => x.rec);
-	let deficit = 0; // the cost of what the subagents claim beyond the session total
 	if (mu) {
 		const models = {};
 		let cost = 0;
@@ -186,25 +185,16 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 			const mine = subs.filter((x) => x.muKey === k);
 			const rem = Object.fromEntries(CATS.map((c) => [c, muCats(mu[k])[c] - mine.reduce((n, x) => n + num(x.cats?.[c]), 0)]));
 			const price = priceFor(k);
-			const unit = (c) => (price ? price[c] / 1e6 : perToken(k));
-			for (const c of CATS)
-				if (rem[c] < 0) {
-					deficit += -rem[c] * unit(c);
-					rem[c] = 0;
-				}
+			// a subagent that claims more than the session total leaves nothing for the orchestrator; the reconcile record carries the excess
+			for (const c of CATS) rem[c] = Math.max(0, rem[c]);
 			const approx = mine.reduce((n, x) => n + num(x.approxTokens), 0);
 			const left = total(rem);
 			let scale = 1;
-			if (approx > 0) {
-				scale = approx >= left ? 0 : (left - approx) / left;
-				if (approx > left) deficit += (approx - left) * perToken(k);
-			}
+			if (approx > 0) scale = approx >= left ? 0 : (left - approx) / left;
 			const scaled = Object.fromEntries(CATS.map((c) => [c, rem[c] * scale]));
 			cost += price ? priced(price, scaled) : perToken(k) * total(scaled);
 			if (total(scaled) >= 0.5) models[k] = Object.fromEntries(CATS.map((c) => [c, Math.round(scaled[c])]));
 		}
-		// a subagent whose model the session total does not list was billed outside it: all of its cost is beyond the total
-		for (const x of subs) if (!x.muKey && x.rec.costEquivUsd > 0) deficit += x.rec.costEquivUsd;
 		records.push({
 			type: 'usage',
 			at,
@@ -222,12 +212,22 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 			durationMs: num(s.result.duration_ms),
 		});
 	}
-	const unattributed = (costEquivUsd, reason, extra = {}) =>
-		records.push({ type: 'usage', at, pass: passId, key: null, role: 'unattributed', agentId: null, models: {}, costEquivUsd, reason, ...extra });
-	if (deficit > 1e-9) unattributed(deficit, 'clamped');
+	// The one reconcile record makes the records add up to the session total: costEquivUsd is the signed difference between the result
+	// line's total_cost_usd and the other records (negative when the subagents claim more than the session paid). Within $0.01 nothing is added.
 	if (isNum(s.result?.total_cost_usd)) {
-		const diff = s.result.total_cost_usd - records.filter((r) => r.role !== 'unattributed').reduce((n, r) => n + r.costEquivUsd, 0);
-		if (Math.abs(diff) > RECONCILE_USD) unattributed(Math.abs(diff), 'reconcile', { deltaUsd: diff });
+		const diff = s.result.total_cost_usd - records.reduce((n, r) => n + r.costEquivUsd, 0);
+		if (Math.abs(diff) > RECONCILE_USD)
+			records.push({
+				type: 'usage',
+				at,
+				pass: passId,
+				key: null,
+				role: 'unattributed',
+				agentId: null,
+				models: {},
+				costEquivUsd: diff,
+				deltaUsd: diff,
+			});
 	}
 	return records;
 }
@@ -245,10 +245,11 @@ const parseLines = (text) =>
 		})
 		.filter(Boolean);
 
-// Reads a finished stream, appends its records to runs.jsonl (runsFile(): the state folder named by DF_STATE_DIR) and returns them.
+// Reads a finished stream, appends its records to <stateDir>/runs/runs.jsonl (runsFile() when no stateDir is given) and returns them.
 export function ingest({ streamFile, stateDir, passId = null, at } = {}) {
 	const records = buildRecords(parseLines(fs.readFileSync(streamFile, 'utf8')), { stateDir, passId, at });
-	for (const r of records) append(r, runsFile());
+	const file = stateDir ? path.join(stateDir, 'runs', 'runs.jsonl') : runsFile();
+	for (const r of records) append(r, file);
 	return records;
 }
 
@@ -268,10 +269,10 @@ const EMPTY_SNAPSHOT = {
 	throttle: null,
 };
 
-// One rate_limit_event into the machine snapshot: the percent of each window it names (the event's `utilization` is 0..1, the snapshot's
-// percent is 0..100) and, only when the status is `rejected`, the throttle. `allowed_warning` and the other statuses never set a throttle.
-// -> the throttle object when this event set one, else null
-async function applyRateLimit(event, env, now) {
+// What one rate_limit_event says: the percent of each window it names (the event's `utilization` is 0..1, the snapshot's percent is
+// 0..100) and, only when the status is `rejected`, the throttle. `allowed_warning` and the other statuses never set a throttle.
+// -> { updates, throttle } or null
+function rateLimitChange(event, now) {
 	const info = event.rate_limit_info;
 	if (!isObject(info)) return null;
 	const updates = {};
@@ -282,18 +283,21 @@ async function applyRateLimit(event, env, now) {
 		if (util === null) continue;
 		updates[field] = { pct: Math.round(util * 10000) / 100, resetsAt: isoOfEpoch(w?.resetsAt) ?? (top ? isoOfEpoch(info.resetsAt) : null) };
 	}
-	const rejected = info.status === 'rejected';
-	const throttle = rejected
-		? {
-				status: 'rejected',
-				resetsAt: isoOfEpoch(info.resetsAt) ?? isoOfEpoch(info.unifiedWindows?.[info.rateLimitType]?.resetsAt),
-				at: now.toISOString(),
-			}
-		: null;
-	if (!throttle && !Object.keys(updates).length) return null;
-	await updateSnapshot(
+	const throttle =
+		info.status === 'rejected'
+			? {
+					status: 'rejected',
+					resetsAt: isoOfEpoch(info.resetsAt) ?? isoOfEpoch(info.unifiedWindows?.[info.rateLimitType]?.resetsAt),
+					at: now.toISOString(),
+				}
+			: null;
+	return !throttle && !Object.keys(updates).length ? null : { updates, throttle };
+}
+
+// The change into the machine snapshot. A percent has nothing to update when there is no snapshot yet; a throttle is recorded either way.
+const applyRateLimit = ({ updates, throttle }, env) =>
+	updateSnapshot(
 		(cur) => {
-			// a percent has nothing to update when there is no snapshot yet; a throttle is recorded either way
 			if (!cur && !throttle) return cur;
 			const next = { ...(cur ?? EMPTY_SNAPSHOT) };
 			for (const [field, u] of Object.entries(updates)) {
@@ -306,8 +310,6 @@ async function applyRateLimit(event, env, now) {
 		},
 		{ env },
 	);
-	return throttle;
-}
 
 function writeAtomic(file, data) {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -317,7 +319,7 @@ function writeAtomic(file, data) {
 }
 
 // Tails a growing stream file (a poll every pollMs, from the last offset). Each rate_limit_event goes into the machine snapshot
-// (applyRateLimit; onThrottle gets the throttle of a rejected one). <state>/pass-spend.json holds { costEquivUsd, budgetUsd, reached75 }
+// (rateLimitChange; onThrottle gets the throttle of a rejected one). <state>/pass-spend.json holds { costEquivUsd, budgetUsd, reached75 }
 // as the records accumulate: the subagents seen so far, plus the orchestrator's estimate once the result line is in. reached75 stays true
 // once the spend has reached 75% of budgetUsd (onBudget75 is called once then). Ends when the stream has a result line and has not grown
 // for idleMs, or when `signal` aborts (SIGTERM, in the CLI). -> the last { costEquivUsd, budgetUsd, reached75 }
@@ -356,6 +358,22 @@ export async function watch({
 			written = text;
 		}
 	};
+	// a rate limit goes into the snapshot even when that write fails (a busy lock, an unwritable folder): the failure is logged, not fatal
+	const consume = async (fresh) => {
+		for (const l of fresh) {
+			lines.push(l);
+			if (l.type === 'result') sawResult = true;
+			const change = l.type === 'rate_limit_event' ? rateLimitChange(l, new Date()) : null;
+			if (!change) continue;
+			try {
+				await applyRateLimit(change, env);
+			} catch (e) {
+				process.stderr.write(`usage-ledger: could not record the rate limit in the usage snapshot: ${e?.message || e}\n`);
+			}
+			if (change.throttle) onThrottle?.(change.throttle);
+		}
+		flush();
+	};
 	flush();
 	while (!signal?.aborted) {
 		let size = -1;
@@ -385,15 +403,14 @@ export async function watch({
 			if (end >= 0) {
 				const fresh = parseLines(pending.subarray(0, end).toString('utf8'));
 				pending = pending.subarray(end + 1);
-				for (const l of fresh) {
-					lines.push(l);
-					if (l.type === 'result') sawResult = true;
-					if (l.type === 'rate_limit_event') {
-						const throttle = await applyRateLimit(l, env, new Date()).catch(() => null); // a busy lock must not end the watch
-						if (throttle) onThrottle?.(throttle);
-					}
-				}
-				flush();
+				await consume(fresh);
+			}
+		} else if (pending.length && Date.now() - lastGrowth >= idleMs) {
+			// the writer stopped without a newline after its last line (the result line, say): it counts when it is whole JSON
+			const last = parseLines(pending.toString('utf8'));
+			if (last.length) {
+				pending = Buffer.alloc(0);
+				await consume(last);
 			}
 		}
 		if (sawResult && Date.now() - lastGrowth >= idleMs) break;
