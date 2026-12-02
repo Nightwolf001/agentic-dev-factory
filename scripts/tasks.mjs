@@ -10,7 +10,9 @@
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
 //   tasks.mjs label  KEY --add NAME | --remove NAME
 //   tasks.mjs link   KEY [--branch NAME|URL] [--pr URL] [--qa-verdict pass|fail|not applicable] [--evidence F,F]   record where the work is
-//   tasks.mjs block  KEY --reason R --decision D [--kind question|factory] [--assignee TAG] [--reporter TAG]   label it blocked (and, for a question, with the question label), comment, return it to ready
+//   tasks.mjs block  KEY --reason R --decision D [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
+//                    label it blocked (and, for a question, with the question label), comment, return it to ready. The reason is the
+//                    headline (cut at 280), the decision its own line (never cut), the progress file's lines go under Done so far
 //   tasks.mjs unblock KEY                                                                   remove the blocked and question labels
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
 //   tasks.mjs init                                                                          create the labels or the folder
@@ -126,7 +128,16 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 				key,
 				compose({
 					kind,
-					text: `${a.reason}. Decision needed: ${a.decision}`,
+					text: a.reason,
+					ask: typeof a.decision === 'string' ? a.decision : '',
+					progress:
+						typeof a['progress-file'] === 'string'
+							? fs
+									.readFileSync(a['progress-file'], 'utf8')
+									.split(/\r?\n/)
+									.map((l) => l.trim())
+									.filter(Boolean)
+							: [],
 					assignee: typeof a.assignee === 'string' ? a.assignee : people.assignee,
 					reporter: typeof a.reporter === 'string' ? a.reporter : people.reporter,
 				}),

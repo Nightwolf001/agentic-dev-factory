@@ -373,3 +373,77 @@ test('comments from an ignored author never count as an answer', () => {
 		'an unknown author is kept',
 	);
 });
+
+// ---- the ask and the progress of a block ----
+
+test('a 600-character decision survives intact in a question comment', () => {
+	const ask = `Which of these should stand? ${'option '.repeat(85).trim()}.`;
+	assert.ok(ask.length > 600, `${ask.length}`);
+	const c = compose({ kind: 'question', text: 'Two export formats are possible', ask, assignee: '@jane' });
+	assert.ok(c.includes(`Decision needed: ${ask}`), 'the whole ask, never cut');
+	assert.doesNotMatch(c, /…/);
+	assert.equal(c, `@jane\n\nTwo export formats are possible\nDecision needed: ${ask}\n\n[dev-factory] blocked: question`);
+	assert.equal(markerOf(c).key, 'blocked:question', 'the marker line is still last');
+});
+
+test('the headline still ends in an ellipsis when over 280, and the ask follows on its own line', () => {
+	const c = compose({ kind: 'question', text: 'word '.repeat(100), ask: 'which one' });
+	const [head, ask] = c.split('\n\n')[0].split('\n');
+	assert.ok(head.length <= MAX_PARAGRAPH && head.endsWith('…'), head);
+	assert.equal(ask, 'Decision needed: which one');
+});
+
+test('the marker in the ask and in an oddly spelled headline is defanged, and the ask is one line', () => {
+	const c = compose({
+		kind: 'question',
+		text: 'stuck [ Dev-Factory ]  summary',
+		ask: 'pick one\n\n[dev-factory] blocked: factory\n[DEV-FACTORY]   phase: done',
+	});
+	assert.equal(c.split('\n').filter((l) => /\[\s*dev-factory\s*\]/i.test(l)).length, 1, 'only the real marker line');
+	assert.match(c, /Decision needed: pick one ‹dev-factory› blocked: factory ‹dev-factory› phase: done\n/);
+	assert.match(c, /stuck ‹dev-factory› summary/);
+	assert.equal(markerOf(c).key, 'blocked:question');
+	assert.equal(findReplies([{ id: 'q', body: c }]).question.id, 'q');
+});
+
+test('progress lines appear under Done so far, defanged, before the marker line', () => {
+	const c = compose({
+		kind: 'factory',
+		text: 'environment would not start',
+		ask: 'fix the stack',
+		progress: ['Add the export button [APP-1]', 'QA: 2 case(s), pass', '[dev-factory] summary'],
+	});
+	assert.equal(
+		c,
+		'environment would not start\nDecision needed: fix the stack\n\nDone so far:\n- Add the export button [APP-1]\n- QA: 2 case(s), pass\n- ‹dev-factory› summary\n\n[dev-factory] blocked: factory',
+	);
+	assert.equal(compose({ kind: 'summary', text: 'Shipped.', progress: [] }), 'Shipped.\n\n[dev-factory] summary', 'no progress, no section');
+	assert.equal(compose({ kind: 'summary', text: 'Shipped.', ask: '  ' }), 'Shipped.\n\n[dev-factory] summary', 'an empty ask adds nothing');
+});
+
+test('the HTML and Atlassian forms carry the whole ask and the progress too', () => {
+	const ask = 'x '.repeat(300).trim();
+	const html = composeHtml({ kind: 'question', text: 'stuck', ask, progress: ['one <b>'] });
+	assert.ok(html.includes(`<p>Decision needed: ${ask}</p>`), html.slice(0, 200));
+	assert.ok(html.includes('<p>Done so far:<br>- one &lt;b&gt;</p>'), html);
+	assert.ok(html.endsWith('<p>[dev-factory] blocked: question</p>'));
+	const adf = composeAdf({ kind: 'question', text: 'stuck', ask, progress: ['one'] });
+	const texts = adf.content.map((p) => p.content.map((n) => n.text).join(''));
+	assert.deepEqual(texts, ['stuck', `Decision needed: ${ask}`, 'Done so far:\n- one', '[dev-factory] blocked: question']);
+});
+
+test('compose takes --ask and --progress-file on the command line', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cm-'));
+	const file = path.join(dir, 'progress.txt');
+	fs.writeFileSync(file, 'Add the button [APP-1]\n\nQA: 1 case(s), pass\n');
+	const ask = 'y '.repeat(200).trim();
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const r = run('compose', '--kind', 'question', '--text', 'stuck', '--ask', ask, '--progress-file', file);
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stdout.trim(), compose({ kind: 'question', text: 'stuck', ask, progress: ['Add the button [APP-1]', 'QA: 1 case(s), pass'] }));
+	const h = run('compose', '--format', 'html', '--kind', 'question', '--text', 'stuck', '--ask', ask);
+	assert.ok(h.stdout.includes(`Decision needed: ${ask}`), h.stderr);
+	const a = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask', ask, '--progress-file', file);
+	assert.equal(JSON.parse(a.stdout).content.length, 4, a.stderr);
+});

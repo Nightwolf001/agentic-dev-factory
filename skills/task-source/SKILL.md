@@ -55,7 +55,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" get GH-12                      # 
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" set-state GH-12 inProgress     # SET
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" comment GH-12 --file c.txt     # COMMENT
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" link GH-12 --branch feature/GH-12-x --pr https://github.com/o/r/pull/7 --qa-verdict pass --evidence a.png,b.png
-node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" block GH-12 --reason R --decision D
+node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" block GH-12 --reason R --decision D [--progress-file F]   # D is never cut
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" create --title T --file body.md [--type story] [--blocked-by GH-3,GH-4] [--parent GH-1]
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" init                           # labels or folder, once
 ```

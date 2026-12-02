@@ -6,6 +6,10 @@
 //   @assignee @reporter                          <- who is asked (assignee first, then reporter, nobody twice)
 //
 //   One paragraph of at most 280 characters.     <- what happened or what is asked, in plain words
+//   Decision needed: <the ask, whole>            <- a block's question, on its own line and never cut (optional)
+//
+//   Done so far:                                 <- what the run got done before it stopped (optional)
+//   - <one line each>
 //
 //   [dev-factory] blocked: question              <- the marker line, always last: the machine-readable part
 //
@@ -58,17 +62,33 @@ export function markerLine(kind, detail = '') {
 	return `${MARK} ${MARKER[kind]}${d ? (kind === 'question' || kind === 'factory' ? ` ${d}` : `: ${d}`) : ''}`.replace(/: $/, '');
 }
 
-export function compose({ kind, text, detail = '', assignee = null, reporter = null }) {
+// A block's ask is what the person has to answer, so it is never cut: a question missing its last options cannot be answered. It
+// is defanged and kept to one line like the headline. Progress lines are short facts (commit subjects, the QA and review state),
+// each one line and cut like a paragraph of its own.
+const MAX_PROGRESS_LINE = 200;
+const askLine = (ask) => {
+	const t = oneLine(ask);
+	return t ? `Decision needed: ${t}` : '';
+};
+const progressList = (progress) =>
+	(Array.isArray(progress) ? progress : [])
+		.map((l) => paragraph(l, MAX_PROGRESS_LINE))
+		.filter(Boolean)
+		.map((l) => `- ${l}`);
+
+export function compose({ kind, text, ask = '', progress = [], detail = '', assignee = null, reporter = null }) {
 	const tags = tagLine(assignee, reporter);
 	const body = paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
-	return [tags, body, markerLine(kind, detail)].filter(Boolean).join('\n\n');
+	const head = [body, askLine(ask)].filter(Boolean).join('\n');
+	const done = progressList(progress);
+	return [tags, head, done.length ? ['Done so far:', ...done].join('\n') : '', markerLine(kind, detail)].filter(Boolean).join('\n\n');
 }
 
 // The same comment as an Atlassian Document Format document, with real mention nodes for the people tagged. A wiki token such as
 // [~accountid:abc] written into a comment through an MCP server can arrive as literal text; a mention node always notifies.
 // people: [{ id, name }]
-export function composeAdf({ kind, text, detail = '', people = [] }) {
+export function composeAdf({ kind, text, ask = '', progress = [], detail = '', people = [] }) {
 	const body = paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
 	const seen = new Set();
@@ -82,6 +102,9 @@ export function composeAdf({ kind, text, detail = '', people = [] }) {
 	const content = [];
 	if (mentions.length) content.push({ type: 'paragraph', content: mentions });
 	content.push({ type: 'paragraph', content: [{ type: 'text', text: body }] });
+	if (askLine(ask)) content.push({ type: 'paragraph', content: [{ type: 'text', text: askLine(ask) }] });
+	const done = progressList(progress);
+	if (done.length) content.push({ type: 'paragraph', content: [{ type: 'text', text: ['Done so far:', ...done].join('\n') }] });
 	content.push({ type: 'paragraph', content: [{ type: 'text', text: markerLine(kind, detail) }] });
 	return { version: 1, type: 'doc', content };
 }
@@ -95,10 +118,10 @@ const escapeHtml = (t) =>
 
 // The same comment as HTML, for an MCP server whose comment tool takes HTML. A wiki token such as [~accountid:abc] or ADF JSON can
 // arrive as literal text there; a mention element becomes a real mention where the server converts HTML to the tracker's format. The
-// text and the marker line go through paragraph() and markerLine() as in compose, so they are defanged and limited, then escaped: the
-// marker line stays plain text and last.
+// text, the ask, the progress and the marker line go through the same steps as in compose, so they are defanged and limited, then
+// escaped: the marker line stays plain text and last.
 // people: [{ id, name }]
-export function composeHtml({ kind, text, detail = '', people = [] }) {
+export function composeHtml({ kind, text, ask = '', progress = [], detail = '', people = [] }) {
 	const body = paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
 	const seen = new Set();
@@ -111,6 +134,9 @@ export function composeHtml({ kind, text, detail = '', people = [] }) {
 	const parts = [];
 	if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
 	parts.push(`<p>${escapeHtml(body)}</p>`);
+	if (askLine(ask)) parts.push(`<p>${escapeHtml(askLine(ask))}</p>`);
+	const done = progressList(progress);
+	if (done.length) parts.push(`<p>${['Done so far:', ...done].map(escapeHtml).join('<br>')}</p>`);
 	parts.push(`<p>${escapeHtml(markerLine(kind, detail))}</p>`);
 	return parts.join('');
 }

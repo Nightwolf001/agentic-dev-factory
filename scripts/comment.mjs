@@ -1,10 +1,11 @@
 // Writes the factory's comments for people, and reads replies back. See scripts/comment-lib.mjs for the shape.
 //
 //   comment.mjs compose --kind phase|question|factory|summary|coverage|evidence --text TEXT [--detail TEXT]
+//                       [--ask TEXT] [--progress-file F]                    a block's decision (never cut), and the lines under Done so far
 //                       [--assignee TAG] [--reporter TAG] [--format text]   prints the comment
 //   comment.mjs compose --format html --kind K --text TEXT [--detail TEXT] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
 //                                                                    prints HTML with real mention elements, for an MCP server whose comment tool takes HTML
-//   comment.mjs compose-adf --kind K --text TEXT [--detail TEXT] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
+//   comment.mjs compose-adf --kind K --text TEXT [--detail TEXT] [--ask TEXT] [--progress-file F] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
 //                                                                    prints an Atlassian Document with real mention nodes
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
 //   comment.mjs fix --file COMMENTS.json [--pr-open true]            the fix request on the ticket, or null
@@ -17,7 +18,17 @@ import { isMain } from './is-main.mjs';
 // name is its value, taken as it is whatever it looks like, so a reason that quotes a flag ("--format=html") is plain text. An unknown
 // --name is skipped with its value, a --name=value token is not an option of ours, and any other token is skipped alone.
 const ID_OPTIONS = ['assignee-id', 'assignee-name', 'reporter-id', 'reporter-name'];
-const COMPOSE_OPTIONS = ['kind', 'text', 'detail', 'assignee', 'reporter', 'format', ...ID_OPTIONS];
+const COMPOSE_OPTIONS = ['kind', 'text', 'detail', 'ask', 'progress-file', 'assignee', 'reporter', 'format', ...ID_OPTIONS];
+
+// --progress-file: one line each, blank lines skipped (what progress-lib.mjs prints)
+const readProgress = (file) =>
+	file
+		? fs
+				.readFileSync(file, 'utf8')
+				.split(/\r?\n/)
+				.map((l) => l.trim())
+				.filter(Boolean)
+		: [];
 function parseCompose(args) {
 	const opts = {};
 	const names = new Set();
@@ -59,17 +70,29 @@ if (isMain(import.meta.url)) {
 				throw new Error('--assignee-id and the other id/name options need --format html');
 			if (format === 'html' && ['assignee', 'reporter'].some((n) => o.names.has(n)))
 				throw new Error('--assignee and --reporter are for --format text; use --assignee-id/--assignee-name with --format html');
-			const { kind, text } = o.opts;
+			const { kind, text, ask } = o.opts;
 			const detail = o.opts.detail ?? '';
+			const progress = readProgress(o.opts['progress-file']);
 			if (format === 'html') {
 				const people = ['assignee', 'reporter'].map((w) => ({ id: o.opts[`${w}-id`], name: o.opts[`${w}-name`] }));
-				console.log(composeHtml({ kind, text, detail, people }));
+				console.log(composeHtml({ kind, text, ask, progress, detail, people }));
 			} else {
-				console.log(compose({ kind, text, detail, assignee: o.opts.assignee, reporter: o.opts.reporter }));
+				console.log(compose({ kind, text, ask, progress, detail, assignee: o.opts.assignee, reporter: o.opts.reporter }));
 			}
 		} else if (cmd === 'compose-adf') {
 			const people = ['assignee', 'reporter'].map((w) => ({ id: val(`${w}-id`), name: val(`${w}-name`) }));
-			console.log(JSON.stringify(composeAdf({ kind: val('kind'), text: val('text'), detail: val('detail') ?? '', people })));
+			console.log(
+				JSON.stringify(
+					composeAdf({
+						kind: val('kind'),
+						text: val('text'),
+						ask: val('ask'),
+						progress: readProgress(val('progress-file')),
+						detail: val('detail') ?? '',
+						people,
+					}),
+				),
+			);
 		} else if (cmd === 'replies') {
 			let ignoreAuthors = [];
 			try {

@@ -44,7 +44,7 @@ test('the CLI drives a local plan end to end: init, create with blockers, list, 
 	const blocked = JSON.parse(cli('get', 'TASK-1').stdout);
 	assert.equal(blocked.state, 'ready');
 	assert.ok(blocked.labels.includes('factory-blocked'));
-	assert.match(blocked.comments.at(-1), /needs acceptance criteria\. Decision needed: add some/);
+	assert.match(blocked.comments.at(-1), /needs acceptance criteria\nDecision needed: add some/);
 	assert.match(blocked.comments.at(-1), /\[dev-factory\] blocked: question$/, 'a question: the marker line is last');
 	assert.ok(blocked.labels.includes('factory-question'));
 	assert.deepEqual(
@@ -213,6 +213,20 @@ test('a question block carries the question label, a factory block does not, and
 		JSON.parse(cli('get', 'TASK-1').stdout).labels.filter((l) => l.startsWith('factory-')),
 		[],
 	);
+});
+
+test('tasks block passes reason and decision as headline and ask, and adds the progress file under Done so far', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const decision = `Edit the description: ${'add a measurable acceptance criterion '.repeat(12).trim()}, then reply here.`;
+	assert.ok(decision.length > 280);
+	const progress = file('progress.txt', 'Add the export button [TASK-1]\nQA: 1 case(s), pass\n');
+	const r = cli('block', 'TASK-1', '--reason', 'needs acceptance criteria', '--decision', decision, '--progress-file', progress);
+	assert.equal(r.status, 0, r.stderr);
+	const c = JSON.parse(cli('get', 'TASK-1').stdout).comments.at(-1);
+	assert.ok(c.includes(`needs acceptance criteria\nDecision needed: ${decision}\n`), c);
+	assert.match(c, /\n\nDone so far:\n- Add the export button \[TASK-1\]\n- QA: 1 case\(s\), pass\n\n\[dev-factory\] blocked: question$/);
 });
 
 test('comments reads the activity of a task through the CLI, and a source without them says where to look', async () => {
