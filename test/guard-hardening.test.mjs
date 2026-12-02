@@ -409,8 +409,9 @@ const PLUGIN = path.resolve(SCRIPTS, '..');
 const RUN_CONTEXT = path.join(SCRIPTS, 'run-context.mjs');
 const BUILDER = 'dev-factory:factory-builder';
 
-function fixture(role = 'builder') {
-	const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-')));
+// `parent` given: the folders are named as written there (a symlinked parent, /tmp or /var on macOS), never by their real path
+function fixture(role = 'builder', parent = null) {
+	const dir = parent ? fs.mkdtempSync(path.join(parent, 'df-hard-')) : fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-')));
 	const repo = path.join(dir, 'repo');
 	// a main checkout is a git checkout
 	fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
@@ -437,6 +438,30 @@ function bound(f, type = BUILDER, id = 'b1') {
 	assert.equal(r.status, 0, r.stderr);
 	return w;
 }
+
+test('a bound builder writes its own worktree however its folder is named: a symlinked parent, /tmp, /var, a new folder', () => {
+	const linked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-link-')), 'link');
+	fs.symlinkSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-real-')), linked);
+	const parents = [linked, '/tmp', os.tmpdir()];
+	// on macOS /var is a link to /private/var, and os.tmpdir() is under it
+	if (fs.existsSync('/var/tmp')) parents.push('/var/tmp');
+	for (const parent of parents) {
+		const f = fixture('builder', parent);
+		const b = bound(f);
+		for (const file of [
+			path.join(f.one, 'src', 'a.js'),
+			path.join(f.one, 'new', 'deeper', 'b.js'),
+			path.join(f.one, '.dev-factory', 'build.done'),
+			path.join(f.one, '.dev-factory', 'blocked.json'),
+		]) {
+			const r = writeHook(f.env, f.repo, b, file);
+			assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+		}
+		// and the limits still hold in the same form
+		for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'a.js'), path.join(f.one, '.dev-factory', 'run.json')])
+			assert.equal(writeHook(f.env, f.repo, b, file).status, 2, file);
+	}
+});
 
 test('a bound builder writes only inside its own worktree: not another ticket, not the main checkout, not through a link', () => {
 	const f = fixture();

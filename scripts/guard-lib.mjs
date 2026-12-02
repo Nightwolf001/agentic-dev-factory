@@ -1587,9 +1587,9 @@ const GUARD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const TMP_DIRS = [os.tmpdir(), '/tmp', '/private/tmp'];
 const lowerUnder = (p, dir) => !!dir && p.toLowerCase().startsWith(`${dir.toLowerCase().replace(/\/+$/, '')}/`);
 
-// A path in the system temp folder that is scratch: not inside a checkout or a run's worktree that happens to live there too.
+// A real path in the system temp folder that is scratch: not inside a checkout or a run's worktree that happens to live there too.
 function tempScratch(p, tmpDirs) {
-	const tmp = tmpDirs.flatMap((t) => [t, realPath(path.resolve(t))]).find((t) => lowerUnder(p, t));
+	const tmp = tmpDirs.map((t) => realPath(path.resolve(t))).find((t) => lowerUnder(p, t));
 	if (!tmp) return false;
 	const top = tmp.replace(/\/+$/, '').toLowerCase();
 	for (let dir = path.posix.dirname(p); dir.toLowerCase() !== top && lowerUnder(dir, top); dir = path.posix.dirname(dir))
@@ -1597,24 +1597,25 @@ function tempScratch(p, tmpDirs) {
 	return true;
 }
 
-// Where a run may write at all: its own worktree, or scratch in the system temp folder, judged on the path as written and as it
-// resolves, so a link inside the worktree that leads into another worktree or the main checkout is refused. The live plugin is
-// refused for every role, also when it sits beside the worktree (loaded with --plugin-dir from a checkout). -> a verdict or null.
+// Where a run may write at all: its own worktree, or scratch in the system temp folder, judged on where the file really is (its
+// deepest existing folder resolved, the rest as it would be created), so a link inside the worktree that leads into another
+// worktree or the main checkout is refused, and the same worktree named through /tmp, /var or a linked parent is still its own.
+// The live plugin is refused for every role on the path as written and as it resolves, also when it sits beside the worktree
+// (loaded with --plugin-dir from a checkout). -> a verdict or null.
 function outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs }) {
-	const realRoot = root ? realPath(root) : null;
-	const own = (p) => lowerUnder(p, root) || lowerUnder(p, realRoot);
+	const realRoot = root ? realPath(path.resolve(root)) : null;
+	const own = (p) => lowerUnder(p, realRoot);
 	for (const plugin of [pluginRoot, GUARD_ROOT]) {
 		if (!plugin) continue;
 		const pluginReal = realPath(path.resolve(plugin));
 		// a worktree that lives inside the plugin's folder is still the run's own
 		const worktreeInside = lowerUnder(realRoot ?? '', pluginReal) || lowerUnder(root ?? '', plugin);
 		for (const p of [abs, real])
-			if ((lowerUnder(p, plugin) || lowerUnder(p, pluginReal)) && !(worktreeInside && own(abs) && own(real)))
+			if ((lowerUnder(p, plugin) || lowerUnder(p, pluginReal)) && !(worktreeInside && own(real)))
 				return { deny: true, reason: `dev-factory guard: ${rel} is in the plugin that runs this pass; a ${run.role} does not edit it` };
 	}
-	for (const p of [abs, real])
-		if (!own(p) && !tempScratch(p, tmpDirs))
-			return { deny: true, reason: `dev-factory guard: ${rel} is outside this run's worktree (${root}); a run edits only its own worktree` };
+	if (!own(real) && !tempScratch(real, tmpDirs))
+		return { deny: true, reason: `dev-factory guard: ${rel} is outside this run's worktree (${root}); a run edits only its own worktree` };
 	return null;
 }
 
@@ -1639,11 +1640,11 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	const realRoot = realPath(root);
 	const relReal = real.startsWith(`${realRoot}/`) ? real.slice(realRoot.length + 1) : real;
 	if (relReal !== rel && !relReal.startsWith('/')) {
-		const viaLink = evaluateEdit({ filePath: relReal, text, root: realRoot, active, run, ...ctx });
+		const viaLink = evaluateEdit({ filePath: relReal, text, root: realRoot, active, run, pluginRoot, tmpDirs, ...ctx });
 		if (viaLink.deny) return viaLink;
 	}
 	// run state or a factory file of some other worktree, named by its absolute path
-	if (!abs.startsWith(`${root}/`) && runStatePlace(real))
+	if (!abs.startsWith(`${root}/`) && !lowerUnder(real, realRoot) && runStatePlace(real))
 		return { deny: true, reason: `dev-factory guard: ${rel} is run state or a factory file of another worktree` };
 	if (run?.role) {
 		const outside = outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs });
