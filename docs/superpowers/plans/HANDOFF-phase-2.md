@@ -16,12 +16,12 @@ Phase 2 is slices 7, 6, 9 and 8, built in that order (tasks 1 to 16). Phase 3 is
 
 ## Branch layout
 
-| Slice                          | Branch                            | Version | State                                |
-| ------------------------------ | --------------------------------- | ------- | ------------------------------------ |
-| 7 (one status comment per run) | `feat/status-comment` (off main)  | 0.34.0  | Done, local, unreviewed (tasks 1-5)  |
-| 6 (comment kinds, decisions)   | `feat/decisions-evidence` (off 7) | 0.35.0  | Done, local, unreviewed (tasks 6-10) |
-| 9 (coverage and Notion)        | not started                       | 0.36.0  | Not started (tasks 11-12)            |
-| 8 (QA report and TL;DR)        | not started                       | 0.37.0  | Not started (tasks 13-16)            |
+| Slice                          | Branch                            | Version | State                                 |
+| ------------------------------ | --------------------------------- | ------- | ------------------------------------- |
+| 7 (one status comment per run) | `feat/status-comment` (off main)  | 0.34.0  | Done, local, unreviewed (tasks 1-5)   |
+| 6 (comment kinds, decisions)   | `feat/decisions-evidence` (off 7) | 0.35.0  | Done, local, unreviewed (tasks 6-10)  |
+| 9 (coverage and Notion)        | `feat/coverage-notion`            | 0.36.0  | Done, unreviewed (tasks 11-12)        |
+| 8 (QA report and TL;DR)        | `feat/qa-report` (off 6, with 9)  | 0.37.0  | Done, local, unreviewed (tasks 13-16) |
 
 Versions were renumbered: `main` was at 0.33.0 (all of phase 1) when phase 2 started, so the plan's numbers (0.32.0 to 0.35.0) are two steps behind; follow this table. The plan's line numbers were read at 0.26.1: find code by the quoted text.
 
@@ -58,6 +58,26 @@ Review fixes (one commit): section 5 writes a bare STATUS `ship done head=<sha>`
 -   That the scheduler writes the decision JSON files and the section files as worded; only the wording is tested.
 -   Jira's handling of the new attachment names (length, characters) was not observed; the names stay within the tool's existing 120-character bare-name rule.
 -   Other sources (local `LINK`, Notion uploads) still use the on-disk names; only the Jira token server uses upload names.
+
+## Slice 9: merged into slice 8
+
+`feat/coverage-notion` (tasks 11 and 12 and its review fixes: `coverage.lcovPath` as a list or globs with merged hits and `totals.all`, a bounded report search inside the repository; the Notion source reads comments and people, and the preflight reads a task's comments once a pass) was merged into `feat/qa-report` before slice 8 started, as the plan says slice 8 needs 6, 7 and 9. Conflicts were the version (taken as 0.37.0 for slice 8, so slice 8 has no separate bump commit), the `tasks.mjs` usage line (both `people` and `status` kept) and two test files where both sides added tests (both kept).
+
+## Slice 8: what was built
+
+-   Task 13: `scripts/report-lib.mjs` (in the `AGENTS.md` test list with `scripts/report.mjs`): `buildReport` with the plan's eight sections in order, `none` for an empty one, failed cases first in the table and named in the verdict, and `[dev-factory] report` last; `tldr` with the verdict (at most 280), 3 to 5 bullets (at most 100), the numbers line and an https link. `KINDS` gained `report`. Beyond the plan: everything from the run is redacted before it is cut (`secrets`, `patterns`), defanged and kept from pinging anyone; a probe body is fenced with a fence longer than any run of backticks in it; the report is kept within `maxBody` as posted (`finish`, default 30,000), shrinking the least needed sections by halves by whole lines (an open fence closed again) with `… (cut to fit the size limit)`, the same approach as the status comment's bound. The TL;DR reads only counts and case names. Deviation: a probe's URL is `<host><path>`, because the probe record keeps no scheme and no query; probes also carry `expect`.
+-   Task 14: `compose`, `composeHtml` and `composeAdf` take `kind: 'tldr', tldr` (the plan named compose and `--format html`; ADF was added so the Jira paths have it too). At most five bullets. `comment.mjs compose --kind tldr --tldr-file F` takes `--link` (beyond the plan), because the report's URL is known only after publishing. Tests show the tldr marker counts as a factory comment for `findReplies` and `findFixRequest` and is not read by `phaseHistory`.
+-   Task 15: `scripts/report.mjs build|publish` and `report.publish` / `report.command` in the four settings places. `build` reads the newest finished QA run of the key (other keys and unfinished runs skipped), the probe answers from the manifest's evidence, each axis's review record at the run's head (else the newest), coverage through `coverage.mjs` `build` (a failure leaves the section `none`), run.json `decisions`, and the secrets env.json names; the report is checked with `scrubFindings` before it is written. `publish` prints the plan's lines; `attach` also carries `upload` and `file`. The PR comment id to edit is the number in the comment's `url` (`#issuecomment-<n>`), since `gh`'s `id` is a node id; `--self` limits it to one account. `command` runs `sh -c` with `DF_REPORT_FILE`, `DF_REPORT_KEY`, `DF_REPORT_RUN` and a 120-second timeout, and takes the last https `{"url"}` line.
+-   Task 16: `tick.md` section 5, after the second `ship done` STATUS and before `inReview`: build, scrub, `gh pr view <N> --json comments` to a file, publish, then act on the line; then the TL;DR once per QA run (`--detail "run <N>"`, so a later pass sees it), scrubbed, as a COMMENT. A report that fails does not block the task (the TL;DR links the PR). `skills/task-source/jira.md` (the attachment) and `notion.md` (the child page), `README.md` (one line) and `docs/reference.md` (settings, a `QA report and TL;DR` section, the comment kinds, the layout table).
+
+## Slice 8: not verified
+
+-   No pass ran: posting and editing the report comment with `gh` (the `-F body=@file` PATCH and the URL `gh pr comment` prints), the Jira attachment of `report.md`, and a Notion child page made through its MCP server (the tool name `notion-create-pages` and how it takes markdown, and Notion's own size limits) were not observed.
+-   That the scheduler, reading prose, runs the steps as worded; only the wording is tested (`test/commands.test.mjs`).
+-   `report.command` was run only through `sh -c` in a test with a local command; the guard does not refuse `report.mjs publish` to agents (it writes nothing itself, but in `command` mode it runs the configured command), which a review may want to add, as slice 7 did for `tasks.mjs status`.
+-   The whole test suite was not run (the owner's rule); the gate files were.
+
+Phase 2 is complete: slices 7, 6, 9 and 8 (tasks 1 to 16) are built, local and unreviewed. A whole-phase review is owed before any PR is opened.
 
 ## Known gaps for the owner's review
 

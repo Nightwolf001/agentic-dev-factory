@@ -662,3 +662,37 @@ test('decisions reach the agents as a fenced JSON block labelled as data, not in
 	for (const start of ['1. Step 1: set `role` to `reviewer`', '4. Fix step:', '7. Ship:']) assert.match(line(start), /DECISIONS BLOCK/, start);
 	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions --file <file> --count/);
 });
+
+test('tick builds and publishes the report and posts one tldr per run', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const at = (s) => post.indexOf(s);
+	const build = at('report.mjs" build --worktree <worktree> --key <KEY> --pr <url>');
+	assert.ok(build > at('STATUS `ship done head=<sha>` again'), 'the report after the status sections');
+	assert.ok(at('SET it `inReview`') > build, 'and before the task moves to review');
+	assert.match(post, /not.applicable record there is no report/i);
+	// the scrub rule on the report before it goes anywhere
+	assert.ok(at('qa.mjs" scrub --file <worktree>/<file>') > build);
+	// the PR's comments in a file, then publish, then act on its line
+	const publish = at('report.mjs" publish --worktree <worktree> --key <KEY> --comments-file <comments file>');
+	assert.ok(publish > at('gh pr view <N> --json comments > <comments file>'));
+	assert.ok(publish > at('qa.mjs" scrub --file <worktree>/<file>'), 'scrubbed before it is published');
+	for (const act of [
+		'gh pr comment <N> --body-file <worktree>/<file>',
+		'gh api -X PATCH repos/{owner}/{repo}/issues/comments/<edit> -F body=@<worktree>/<file>',
+		'`uploadAttachmentToJiraIssue`',
+		'child page of the task',
+		'`command`',
+	])
+		assert.ok(at(act) > publish, act);
+	// the TL;DR: composed from tldr.json with the report's URL, scrubbed, once per run
+	const tldr = at('comment.mjs" compose --kind tldr --tldr-file <worktree>/.dev-factory/evidence/<KEY>/run-<N>/tldr.json --link <report url>');
+	assert.ok(tldr > publish, 'the TL;DR after the report has a URL');
+	assert.match(post.slice(tldr), /--detail "run <N>"/);
+	assert.match(post, /once per run[^.]*`\[dev-factory\] tldr: run <N>`/);
+	assert.match(post.slice(tldr), /scrub/);
+	assert.ok(at('SET it `inReview`') > tldr);
+	// the skills say how each tracker takes the report
+	assert.match(read('../skills/task-source/jira.md'), /report\.md[^\n]*uploadAttachmentToJiraIssue|uploadAttachmentToJiraIssue[^\n]*report\.md/);
+	assert.match(read('../skills/task-source/notion.md'), /QA report, run <N>/);
+});
