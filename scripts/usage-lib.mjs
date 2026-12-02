@@ -5,6 +5,7 @@ const WEEK_MS = 7 * 24 * 3600 * 1000;
 const MIN_PER_TASK_PCT = 0.1;
 const MIN_SAMPLES = 5;
 const MAX_SAMPLES = 20;
+const LEARNED_FLOOR = 0.25;
 
 export class UsageShapeError extends Error {
 	constructor(message) {
@@ -109,7 +110,9 @@ export function estimatePerTask(passes, tasks, defaults) {
 	const list = Array.isArray(passes) ? passes : [];
 	const r5h = learnedRatio(list, 'usage5hStart', 'usage5hEnd');
 	const rWeek = learnedRatio(list, 'usageWeekStart', 'usageWeekEnd');
-	const learn = (ratios, fallback) => (ratios.length >= MIN_SAMPLES && ticketCost ? median(ratios) * ticketCost : fallback);
+	// A learned figure is never below a quarter of its default: a run of cheap passes must not open unlimited slots.
+	const learn = (ratios, fallback) =>
+		ratios.length >= MIN_SAMPLES && ticketCost ? Math.max(median(ratios) * ticketCost, fallback * LEARNED_FLOOR) : fallback;
 	return {
 		perTask5h: learn(r5h, defaults.pct5h),
 		perTaskWeek: learn(rWeek, defaults.pctWeek),
@@ -126,6 +129,11 @@ const earliest = (isos) => isos.filter((i) => Number.isFinite(Date.parse(i))).so
 export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFlightRepo, maxConcurrent, now }) {
 	const repoRoom = Math.max(0, maxConcurrent - inFlightRepo);
 	const done = (start, slots, st, reason, nextCheckAt = null) => ({ start, slots, state: st, reason, nextCheckAt });
+	// Nothing usable to size from: one task on the whole machine, as long as this repository has room for it.
+	const blind = (st) => {
+		const slots = inFlightMachine === 0 ? Math.min(1, repoRoom) : 0;
+		return done(slots > 0, slots, st, st === 'stale' ? 'usage unknown (snapshot stale)' : 'usage unknown', null);
+	};
 
 	const throttle = snap?.throttle;
 	if (throttle?.status === 'rejected' && Date.parse(throttle.resetsAt) > now.getTime()) {
@@ -133,9 +141,7 @@ export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFl
 	}
 
 	if (state === 'unknown' || state === 'stale' || !snap?.fiveHour || !snap?.week) {
-		const st = state === 'stale' ? 'stale' : 'unknown';
-		const slots = inFlightMachine === 0 ? Math.min(1, repoRoom) : 0;
-		return done(slots > 0, slots, st, st === 'stale' ? 'usage unknown (snapshot stale)' : 'usage unknown', null);
+		return blind(state === 'stale' ? 'stale' : 'unknown');
 	}
 
 	const per5h = Math.max(perTask.perTask5h, MIN_PER_TASK_PCT);
@@ -155,6 +161,8 @@ export function gateDecision({ snap, state, caps, perTask, inFlightMachine, inFl
 	].map((w) => ({ ...w, remaining: w.cap - w.pct, fit: Math.floor((w.cap - w.pct) / w.per) }));
 
 	const machineFit = Math.min(...windows.map((w) => w.fit));
+	// A figure that is not a finite number (a bad estimate, a cap that did not parse) sizes nothing: treat it as blind, never as NaN slots.
+	if (!Number.isFinite(machineFit) || !windows.every((w) => [w.pct, w.cap, w.per, w.fit].every(Number.isFinite))) return blind('unknown');
 	if (machineFit <= 0) {
 		const limiting = windows.filter((w) => w.fit <= 0);
 		const over = limiting.filter((w) => w.remaining <= 0);

@@ -99,6 +99,9 @@ export const ENV_OVERRIDES = {
 	'runtime.scheduler': 'DF_SCHEDULER',
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
+	'usage.enabled': 'DF_USAGE_ENABLED',
+	'usage.factoryShare': 'DF_USAGE_SHARE',
+	'usage.mode': 'DF_USAGE_MODE',
 };
 
 // Keys every source needs; the active source's own keys are added by requiredFor().
@@ -452,6 +455,51 @@ function modelProblems(config, env, ls) {
 	return problems;
 }
 
+export const USAGE_MODES = ['standard', 'even'];
+const USAGE_KEYS = ['enabled', 'factoryShare', 'mode', 'pollMinutes', 'taskEstimatePct', 'taskEstimateWeekPct'];
+const BOOLEAN_TEXT = /^(1|true|yes|on|0|false|no|off)$/i;
+const isShare = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
+const isPositive = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+// Why a value is refused for a usage.* key, or null. `kind` is the key's check: a boolean, a share (0 to 100), a positive number or a mode.
+const USAGE_CHECKS = {
+	enabled: [(v) => typeof v === 'boolean', 'not true or false'],
+	factoryShare: [isShare, 'not a number from 0 to 100 (the percent of each limit the factory may use)'],
+	mode: [(v) => USAGE_MODES.includes(v), `not a pacing mode (${USAGE_MODES.join(' or ')})`],
+	pollMinutes: [isPositive, 'not a number above 0 (minutes between get_usage calls)'],
+	taskEstimatePct: [isPositive, 'not a number above 0 (percent of the 5-hour window one task uses)'],
+	taskEstimateWeekPct: [isPositive, 'not a number above 0 (percent of the weekly limit one task uses)'],
+};
+
+// Problems with the usage.* keys of `config`, and with the DF_USAGE_* variables that override them; each names the layer or the variable.
+function usageProblems(config, env, ls) {
+	const problems = [];
+	const usage = dig(config, 'usage');
+	if (usage === undefined) return problems;
+	if (!isObject(usage)) return ['usage must map the usage settings to values'];
+	const where = (dotted) => {
+		if (!ls) return '';
+		const source = sourceFrom(ls, dotted, { DF_CONFIG: env.DF_CONFIG });
+		return source === 'default' ? ' (default)' : ` (${source})`;
+	};
+	for (const k of Object.keys(usage))
+		if (!USAGE_KEYS.includes(k)) problems.push(`usage.${k} is not a setting (usage takes ${USAGE_KEYS.join(', ')})`);
+	for (const k of USAGE_KEYS) {
+		const v = usage[k];
+		if (v === undefined) continue;
+		const [ok, why] = USAGE_CHECKS[k];
+		if (!ok(v)) problems.push(`usage.${k} is ${show(v)}${where(`usage.${k}`)}: ${why}`);
+	}
+	for (const [dotted, name] of Object.entries(ENV_OVERRIDES)) {
+		if (!dotted.startsWith('usage.') || env[name] === undefined || env[name] === '') continue;
+		const key = dotted.slice('usage.'.length);
+		const [ok, why] = USAGE_CHECKS[key];
+		const raw = env[name];
+		const value = key === 'enabled' ? (BOOLEAN_TEXT.test(raw) ? /^(1|true|yes|on)$/i.test(raw) : raw) : key === 'mode' ? raw : Number(raw);
+		if (!ok(value)) problems.push(`${name}=${raw} (${dotted}): ${why}`);
+	}
+	return problems;
+}
+
 export function requiredFor(config) {
 	const source = dig(config, 'tasks.source');
 	if (!SOURCES.includes(source)) return REQUIRED;
@@ -746,6 +794,7 @@ export function validate(config, { env = process.env } = {}) {
 		}
 	}
 	problems.push(...modelProblems(config, env, ls));
+	problems.push(...usageProblems(config, env, ls));
 	return problems;
 }
 

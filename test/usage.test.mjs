@@ -1,5 +1,9 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { UsageShapeError, effectivePct, estimatePerTask, factoryCaps, gateDecision, parseGetUsage, snapshotState } from '../scripts/usage-lib.mjs';
 
@@ -227,4 +231,433 @@ test('estimatePerTask falls back to the defaults without ticket costs', () => {
 	const e = estimatePerTask(passes(6), [], defaults);
 	assert.equal(e.learned, false);
 	assert.equal(e.perTask5h, 8);
+});
+
+test('gateDecision treats a non-finite figure as unknown and never starts with NaN slots', () => {
+	for (const bad of [
+		{ perTask: { perTask5h: NaN, perTaskWeek: 1.5 } },
+		{ perTask: { perTask5h: 8, perTaskWeek: undefined } },
+		{ caps: { cap5h: 85, capWeek: NaN } },
+		{ caps: { cap5h: Infinity, capWeek: 85 } },
+	]) {
+		const d = gateDecision(base({ inFlightMachine: 0, ...bad }));
+		assert.equal(d.state, 'unknown', JSON.stringify(bad));
+		assert.equal(d.slots, 1, JSON.stringify(bad));
+		assert.ok(Number.isInteger(d.slots));
+		assert.equal(gateDecision(base({ inFlightMachine: 1, ...bad })).slots, 0, 'one task machine-wide');
+	}
+	const b = base({ inFlightMachine: 0 });
+	b.snap.week.pct = NaN;
+	assert.equal(gateDecision(b).state, 'unknown');
+});
+
+test('estimatePerTask floors a learned figure at a quarter of the default, not at 0.1', () => {
+	// 0.5 percent over 5 passes of $16 is a ratio of 0.03125 per dollar, so a learned 0.5 for a $16 task
+	const tiny = passes(6, { usage5hStart: 10, usage5hEnd: 10.01, usageWeekStart: 40, usageWeekEnd: 40.001 });
+	const e = estimatePerTask(tiny, tickets(6), defaults);
+	assert.equal(e.learned, true);
+	assert.equal(e.perTask5h, 2, '8 / 4');
+	assert.equal(e.perTaskWeek, 0.375, '1.5 / 4');
+	const fine = estimatePerTask(passes(6), tickets(6), { pct5h: 3, pctWeek: 3 });
+	assert.equal(fine.perTask5h, 8, 'a figure above the floor is kept');
+});
+
+// ---- the snapshot, the probe, the gate and the CLI (scripts/usage.mjs) ----
+
+const SCRIPT = new URL('../scripts/usage.mjs', import.meta.url).pathname;
+const usage = await import('../scripts/usage.mjs');
+
+// A machine folder of its own per test: DF_STATE_DIR names it, so nothing here can reach the real ~/.dev-factory.
+function machine() {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-'));
+	process.env.DF_STATE_DIR = dir;
+	return dir;
+}
+const controlResponse = (payload) => ({ type: 'control_response', response: { subtype: 'success', request_id: 'u1', response: payload } });
+const stubRun = (payload = response(), { delayMs = 0 } = {}) => {
+	const calls = [];
+	const run = async (args, line, timeoutMs) => {
+		calls.push({ args, line, timeoutMs });
+		if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+		return { lines: [{ type: 'system', subtype: 'init' }, controlResponse(payload)], timedOut: false };
+	};
+	return { run, calls };
+};
+const cli = (dir, args, extraEnv = {}) =>
+	spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: { ...process.env, DF_STATE_DIR: dir, ...extraEnv } });
+
+test('machineDir is the state folder, or the folder above a repository folder under ~/.dev-factory', () => {
+	const dir = machine();
+	assert.equal(usage.machineDir(), dir);
+	assert.equal(usage.snapshotPath(), path.join(dir, 'usage.json'));
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-home-'));
+	const env = { HOME: home, DF_STATE_DIR: path.join(home, '.dev-factory', 'app-1a2b') };
+	assert.equal(usage.machineDir(env), path.join(home, '.dev-factory'));
+	assert.equal(usage.snapshotPath(env), path.join(home, '.dev-factory', 'usage.json'));
+});
+
+test('refresh writes one snapshot, and read prints the same figures with state fresh', async () => {
+	const dir = machine();
+	const { run, calls } = stubRun();
+	const snap = await usage.refresh({ run, now: new Date() });
+	assert.equal(calls.length, 1);
+	assert.equal(snap.fiveHour.pct, 11);
+	assert.ok(fs.existsSync(path.join(dir, 'usage.json')));
+	assert.equal(fs.existsSync(path.join(dir, 'usage.lock')), false, 'the lock is released');
+	assert.deepEqual(
+		fs.readdirSync(dir).filter((f) => f.endsWith('.tmp')),
+		[],
+		'no temp file is left',
+	);
+	const r = cli(dir, ['read']);
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.equal(out.fiveHour.pct, 11);
+	assert.equal(out.state, 'fresh');
+});
+
+test('the probe is sent the get_usage request with hooks off and a 20 s timeout', async () => {
+	machine();
+	const { run, calls } = stubRun();
+	await usage.refresh({ run, now: new Date() });
+	assert.deepEqual(calls[0].args, [
+		'-p',
+		'--input-format',
+		'stream-json',
+		'--output-format',
+		'stream-json',
+		'--verbose',
+		'--no-session-persistence',
+		'--settings',
+		'{"disableAllHooks":true}',
+	]);
+	assert.deepEqual(JSON.parse(calls[0].line), {
+		type: 'control_request',
+		request_id: 'u1',
+		request: { subtype: 'get_usage', skip_behaviors: true },
+	});
+	assert.equal(calls[0].timeoutMs, 20000);
+});
+
+test('refresh does nothing while fresh, and --force probes again', async () => {
+	machine();
+	const { run, calls } = stubRun();
+	const now = new Date();
+	await usage.refresh({ run, now });
+	await usage.refresh({ run, now: new Date(now.getTime() + 60000) });
+	assert.equal(calls.length, 1, 'a minute later is inside the poll interval');
+	await usage.refresh({ run, now: new Date(now.getTime() + 60000), force: true });
+	assert.equal(calls.length, 2);
+	await usage.refresh({ run, now: new Date(now.getTime() + 4 * 60000) });
+	assert.equal(calls.length, 3, 'past pollMinutes it probes');
+});
+
+test('four concurrent refreshes call the probe once', async () => {
+	machine();
+	const { run, calls } = stubRun(response(), { delayMs: 200 });
+	const results = await Promise.all([1, 2, 3, 4].map(() => usage.refresh({ run, now: new Date() })));
+	assert.equal(calls.length, 1);
+	for (const r of results) assert.equal(r.fiveHour.pct, 11);
+});
+
+test('a hanging probe is cut at the timeout and keeps the old snapshot', async () => {
+	machine();
+	const t0 = new Date(Date.now() - 10 * 60000);
+	await usage.refresh({ run: stubRun().run, now: t0 });
+	const hang = async (args, line, timeoutMs) => {
+		await new Promise((r) => setTimeout(r, timeoutMs));
+		return { lines: [], timedOut: true };
+	};
+	const snap = await usage.refresh({ run: hang, now: new Date(), timeoutMs: 50 });
+	assert.equal(snap.fiveHour.pct, 11, 'the old figures stay');
+	assert.equal(snap.fetchedAt, t0.toISOString());
+	assert.match(snap.error, /timeout/);
+	assert.ok(Date.parse(snap.errorAt) > t0.getTime());
+	assert.equal(usage.readSnapshot().error, snap.error, 'and it is on disk');
+});
+
+test('a changed response shape, a probe failure and an error response keep the old snapshot and record the error', async () => {
+	machine();
+	const t0 = new Date(Date.now() - 10 * 60000);
+	await usage.refresh({ run: stubRun().run, now: t0 });
+	const shape = await usage.refresh({ run: stubRun({ rate_limits_available: true }).run, now: new Date(), force: true });
+	assert.match(shape.error, /rate_limits/);
+	assert.equal(shape.fiveHour.pct, 11);
+	const boom = await usage.refresh({
+		run: async () => {
+			throw new Error('spawn claude ENOENT');
+		},
+		now: new Date(),
+		force: true,
+	});
+	assert.match(boom.error, /ENOENT/);
+	const refused = await usage.refresh({
+		run: async () => ({
+			lines: [{ type: 'control_response', response: { subtype: 'error', request_id: 'u1', error: 'unsupported' } }],
+			timedOut: false,
+		}),
+		now: new Date(),
+		force: true,
+	});
+	assert.match(refused.error, /unsupported/);
+	const silent = await usage.refresh({ run: async () => ({ lines: [], timedOut: false }), now: new Date(), force: true });
+	assert.match(silent.error, /no get_usage response/);
+	const ok = await usage.refresh({ run: stubRun().run, now: new Date(), force: true });
+	assert.equal(ok.error, null);
+	assert.equal(ok.errorAt, null);
+});
+
+test('a first probe that fails leaves an unknown snapshot with the error, not a crash', async () => {
+	const dir = machine();
+	const snap = await usage.refresh({ run: async () => ({ lines: [], timedOut: true }), now: new Date() });
+	assert.equal(snap.fiveHour, null);
+	assert.match(snap.error, /timeout/);
+	const out = JSON.parse(cli(dir, ['read']).stdout);
+	assert.equal(out.state, 'unknown');
+});
+
+test('a snapshot that reports no rate limits is unknown, and a refresh keeps a throttle already on record', async () => {
+	machine();
+	const throttle = { status: 'rejected', resetsAt: new Date(Date.now() + 3600000).toISOString(), at: new Date().toISOString() };
+	await usage.updateSnapshot((s) => ({ ...(s ?? {}), throttle }));
+	const snap = await usage.refresh({ run: stubRun().run, now: new Date() });
+	assert.deepEqual(snap.throttle, throttle);
+	assert.equal(snap.fiveHour.pct, 11);
+});
+
+test('updateSnapshot is the one writer: it serialises concurrent mutators under the machine lock', async () => {
+	const dir = machine();
+	await usage.updateSnapshot(() => ({ n: 0 }));
+	await Promise.all(
+		Array.from({ length: 6 }, () =>
+			usage.updateSnapshot(async (s) => {
+				const n = s.n;
+				await new Promise((r) => setTimeout(r, 15));
+				return { n: n + 1 };
+			}),
+		),
+	);
+	assert.equal(usage.readSnapshot().n, 6, 'no lost update');
+	assert.equal(fs.existsSync(path.join(dir, 'usage.lock')), false);
+	const same = await usage.updateSnapshot((s) => s);
+	assert.equal(same.n, 6, 'a mutator that returns what it was given writes nothing');
+});
+
+test('a lock older than 60 seconds is stale and is taken over', async () => {
+	const dir = machine();
+	fs.mkdirSync(path.join(dir, 'usage.lock'));
+	const old = new Date(Date.now() - 120000);
+	fs.utimesSync(path.join(dir, 'usage.lock'), old, old);
+	await usage.updateSnapshot(() => ({ n: 1 }));
+	assert.equal(usage.readSnapshot().n, 1);
+});
+
+test('the real probe runner speaks stream-json to claude and stops the process', async () => {
+	const dir = machine();
+	const log = path.join(dir, 'argv.json');
+	const fake = path.join(dir, 'claude');
+	fs.writeFileSync(
+		fake,
+		`#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));
+let buf = '';
+process.stdin.on('data', (d) => {
+	buf += d;
+	if (!buf.includes('\\n')) return;
+	const req = JSON.parse(buf.split('\\n')[0]);
+	process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init' }) + '\\n');
+	process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { subscription_type: 'max', rate_limits_available: false } } }) + '\\n');
+	setInterval(() => {}, 1000);
+});
+`,
+		{ mode: 0o755 },
+	);
+	const r = await usage.runProbe(usage.PROBE_ARGS, usage.PROBE_LINE, 5000, { command: fake });
+	assert.equal(r.timedOut, false);
+	assert.equal(r.lines.at(-1).type, 'control_response');
+	assert.deepEqual(JSON.parse(fs.readFileSync(log, 'utf8')), usage.PROBE_ARGS);
+	const slow = await usage.runProbe(usage.PROBE_ARGS, usage.PROBE_LINE, 100, {
+		command: process.execPath,
+		args: ['-e', 'setInterval(()=>{},1000)'],
+	});
+	assert.equal(slow.timedOut, true);
+});
+
+// ---- countInFlight ----
+
+function repoState(machineDir, slug) {
+	const dir = path.join(machineDir, slug);
+	fs.mkdirSync(path.join(dir, 'agents'), { recursive: true });
+	// `install --isolate` links the machine's launcher into a repository's folder, which is how the folder above it is told to be the machine's
+	if (!fs.existsSync(path.join(dir, 'bin'))) fs.symlinkSync('../bin', path.join(dir, 'bin'));
+	return dir;
+}
+function worktree(role = 'builder') {
+	const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-wt-'));
+	fs.mkdirSync(path.join(wt, '.dev-factory'));
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'run.json'), JSON.stringify({ key: 'T-1', role }));
+	return fs.realpathSync(wt);
+}
+const bind = (state, id, wt, { role = 'builder', at = new Date() } = {}) =>
+	fs.writeFileSync(path.join(state, 'agents', `${id}.json`), JSON.stringify({ worktree: wt, role, at: at.toISOString() }));
+
+test('countInFlight counts worktrees with a live agent binding in every repository folder', () => {
+	const dir = machine();
+	const a = repoState(dir, 'app-aaaa');
+	const b = repoState(dir, 'web-bbbb');
+	bind(a, 'agent1', worktree());
+	bind(a, 'agent2', worktree('reviewer'), { role: 'reviewer' });
+	bind(b, 'agent3', worktree());
+	const r = usage.countInFlight({ machineDir: dir, now: new Date() });
+	assert.deepEqual(r, { machine: 3, byRepo: { 'app-aaaa': 2, 'web-bbbb': 1 } });
+});
+
+test('countInFlight counts a task once however many agents are bound, and ignores what is not live', () => {
+	const dir = machine();
+	const a = repoState(dir, 'app-aaaa');
+	const wt = worktree();
+	bind(a, 'agent1', wt);
+	bind(a, 'agent1b', wt);
+	const old = new Date(Date.now() - 13 * 3600000);
+	bind(a, 'agent2', worktree(), { at: old });
+	bind(a, 'agent3', path.join(dir, 'gone'));
+	bind(a, 'agent4', worktree('reviewer'), { role: 'builder' });
+	fs.writeFileSync(path.join(a, 'agents', 'broken.json'), '{nope');
+	fs.writeFileSync(path.join(a, 'agents', 'bad id.json'), JSON.stringify({ worktree: wt, role: 'builder', at: new Date().toISOString() }));
+	fs.mkdirSync(path.join(a, 'agents', 'claims'));
+	fs.mkdirSync(path.join(dir, 'empty-folder'));
+	fs.writeFileSync(path.join(dir, 'usage.json'), '{}');
+	assert.deepEqual(usage.countInFlight({ machineDir: dir, now: new Date() }), { machine: 1, byRepo: { 'app-aaaa': 1 } });
+	assert.deepEqual(
+		usage.countInFlight({ machineDir: dir, now: new Date(Date.now() + 13 * 3600000) }),
+		{ machine: 0, byRepo: {} },
+		'every binding ages out',
+	);
+	assert.deepEqual(usage.countInFlight({ machineDir: path.join(dir, 'nothing-here'), now: new Date() }), { machine: 0, byRepo: {} });
+});
+
+// ---- the gate ----
+
+const writeSnap = (over = {}) =>
+	usage.updateSnapshot(() => ({
+		fetchedAt: new Date().toISOString(),
+		source: 'get_usage',
+		subscription: 'max',
+		fiveHour: { pct: 60, resetsAt: new Date(Date.now() + 2 * 3600000).toISOString() },
+		week: { pct: 45, resetsAt: new Date(Date.now() + 48 * 3600000).toISOString() },
+		scoped: [],
+		activeLimit: 'session',
+		throttle: null,
+		error: null,
+		errorAt: null,
+		...over,
+	}));
+
+test('gate reads the settings, the snapshot and the machine-wide tasks in flight', async () => {
+	const dir = machine();
+	await writeSnap();
+	const repo = repoState(dir, 'app-aaaa');
+	let d = JSON.parse(cli(repo, ['gate']).stdout);
+	// (85 - 60) / 8 = 3 tasks fit; the repository's own ceiling is caps.maxConcurrent
+	assert.equal(d.state, 'fresh');
+	assert.equal(d.slots, 1, 'maxConcurrent is 1 by default');
+	assert.equal(d.start, true);
+	assert.equal(cli(repo, ['gate'], { DF_MAX_CONCURRENT: '5' }).status, 0);
+	d = JSON.parse(cli(repo, ['gate'], { DF_MAX_CONCURRENT: '5' }).stdout);
+	assert.equal(d.slots, 3);
+	bind(repoState(dir, 'other-cccc'), 'agentX', worktree());
+	bind(repo, 'agentY', worktree());
+	d = JSON.parse(cli(repo, ['gate'], { DF_MAX_CONCURRENT: '5' }).stdout);
+	assert.equal(d.slots, 1, '3 fit, 2 in flight on the machine');
+	assert.deepEqual(d.inFlight, { machine: 2, repo: 1 });
+});
+
+test('gate exits 0 with start false when there is no room, and names the reason', async () => {
+	const dir = machine();
+	await writeSnap({ fiveHour: { pct: 86, resetsAt: new Date(Date.now() + 3600000).toISOString() } });
+	const r = cli(dir, ['gate']);
+	assert.equal(r.status, 0);
+	const d = JSON.parse(r.stdout);
+	assert.equal(d.start, false);
+	assert.equal(d.slots, 0);
+	assert.match(d.reason, /5h 86% \/ 85%/);
+});
+
+test('gate with no snapshot runs one task, and a stale one too', async () => {
+	const dir = machine();
+	const none = JSON.parse(cli(dir, ['gate']).stdout);
+	assert.deepEqual([none.start, none.slots, none.state], [true, 1, 'unknown']);
+	await writeSnap({ fetchedAt: new Date(Date.now() - 60 * 60000).toISOString() });
+	const stale = JSON.parse(cli(dir, ['gate']).stdout);
+	assert.deepEqual([stale.start, stale.slots, stale.state], [true, 1, 'stale']);
+});
+
+test('gate --improve needs twice the per-task headroom and caps at 1 slot', async () => {
+	const dir = machine();
+	const env = { DF_MAX_CONCURRENT: '5' };
+	await writeSnap(); // 60% of 85: 25 points left, 8 per task
+	let d = JSON.parse(cli(dir, ['gate', '--improve'], env).stdout);
+	assert.equal(d.start, true);
+	assert.equal(d.slots, 1, 'three tasks fit, the improvement scan takes one');
+	await writeSnap({ fiveHour: { pct: 70, resetsAt: new Date(Date.now() + 3600000).toISOString() } }); // 15 left: one task, not two
+	assert.equal(JSON.parse(cli(dir, ['gate'], env).stdout).slots, 1);
+	d = JSON.parse(cli(dir, ['gate', '--improve'], env).stdout);
+	assert.equal(d.start, false, 'one task of headroom is not enough for a scan');
+	assert.equal(d.slots, 0);
+});
+
+test('gate with usage.enabled false allows caps.maxConcurrent without reading usage', async () => {
+	const dir = machine();
+	const d = JSON.parse(cli(dir, ['gate'], { DF_USAGE_ENABLED: 'false', DF_MAX_CONCURRENT: '4' }).stdout);
+	assert.deepEqual([d.start, d.slots, d.state], [true, 4, 'disabled']);
+});
+
+test('gate learns the per-task figure from the pass and ticket records of every repository', async () => {
+	const dir = machine();
+	await writeSnap();
+	const runs = (slug, records) => {
+		const f = path.join(dir, slug, 'runs');
+		fs.mkdirSync(f, { recursive: true });
+		fs.appendFileSync(path.join(f, 'runs.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+	};
+	const pass = { type: 'pass', usage5hStart: 10, usage5hEnd: 15, usageWeekStart: 40, usageWeekEnd: 41, costUsd: 10 };
+	runs('app-aaaa', [...Array(3).fill(pass), { type: 'ticket', costUsd: 10 }, { type: 'ticket', costUsd: 10 }]);
+	runs('web-bbbb', [...Array(3).fill(pass), { type: 'ticket', costUsd: 10 }]);
+	fs.writeFileSync(
+		path.join(dir, 'web-bbbb', 'runs', 'runs.jsonl'),
+		fs.readFileSync(path.join(dir, 'web-bbbb', 'runs', 'runs.jsonl'), 'utf8') + '{cut\n',
+	);
+	const d = JSON.parse(cli(repoState(dir, 'app-aaaa'), ['gate'], { DF_MAX_CONCURRENT: '9' }).stdout);
+	assert.equal(d.perTask.learned, true);
+	assert.equal(d.perTask.samples, 6);
+	assert.equal(d.perTask.perTask5h, 5, '0.5 percent per dollar, $10 a task');
+	assert.equal(d.slots, 5, '25 points left at 5 each');
+});
+
+test('usage.mjs report prints JSON, and an unknown subcommand is a usage error with exit 2', async () => {
+	const dir = machine();
+	await writeSnap();
+	const r = cli(dir, ['report', '--json']);
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.equal(out.state, 'fresh');
+	assert.equal(out.snapshot.fiveHour.pct, 60);
+	assert.equal(out.caps.cap5h, 85);
+	assert.equal(out.settings.mode, 'standard');
+	assert.equal(out.gate.state, 'fresh');
+	for (const args of [[], ['frobnicate'], ['gate', '--bogus']]) {
+		const bad = cli(dir, args);
+		assert.equal(bad.status, 2, args.join(' '));
+		assert.match(bad.stderr, /usage:/);
+	}
+});
+
+test('refresh through the CLI with no claude on the PATH records the error and exits 0', async () => {
+	const dir = machine();
+	const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-path-'));
+	const r = cli(dir, ['refresh'], { PATH: empty });
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.ok(out.error, 'the failure is in the snapshot');
+	assert.equal(JSON.parse(cli(dir, ['read'], { PATH: empty }).stdout).state, 'unknown');
 });

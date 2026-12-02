@@ -1160,6 +1160,11 @@ const FACTORY_WRITERS = {
 		reads: (a) => a[0] === 'list',
 		what: "the person's plugins are changed by the person: a factory run only lists them (plugins list)",
 	},
+	'usage.mjs': {
+		cli: 'usage',
+		reads: (a) => ['read', 'gate', 'report'].includes(a[0]),
+		what: 'the usage snapshot is written by the scheduler and the doctor (usage refresh): a factory run only reads it (usage read, gate, report)',
+	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
 	'install.sh': {
 		cli: 'install',

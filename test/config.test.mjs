@@ -1112,3 +1112,58 @@ test('a consumer that runs every role on opus with its own efforts validates and
 		assert.deepEqual(agentSettings(role, { config: cfg, env: {} }), { model: 'opus', effort: want }, role);
 	}
 });
+
+// ---- usage.* ----
+
+const withUsage = (usage) => merge(load(), { usage });
+
+test('the usage defaults are the owner-approved ones and the shipped block is valid', () => {
+	const u = load().usage;
+	assert.deepEqual(u, { enabled: true, factoryShare: 85, mode: 'standard', pollMinutes: 3, taskEstimatePct: 8, taskEstimateWeekPct: 1.5 });
+	assert.deepEqual(validate(load()), []);
+});
+
+test('config validate rejects usage.mode "fast", naming usage.mode', () => {
+	const p = validate(withUsage({ mode: 'fast' }), { env: {} });
+	assert.equal(p.length, 1, p.join(' | '));
+	assert.match(p[0], /^usage\.mode is "fast": .*standard.*even/);
+	assert.deepEqual(validate(withUsage({ mode: 'even' }), { env: {} }), []);
+});
+
+test('config validate rejects usage.factoryShare 120 and -1, and other bad numbers', () => {
+	for (const bad of [120, -1, 'x', null, NaN]) {
+		const p = validate(withUsage({ factoryShare: bad }), { env: {} });
+		assert.equal(p.length, 1, String(bad));
+		assert.match(p[0], /^usage\.factoryShare is /, String(bad));
+	}
+	for (const ok of [0, 50, 85, 100]) assert.deepEqual(validate(withUsage({ factoryShare: ok }), { env: {} }), [], String(ok));
+	for (const k of ['pollMinutes', 'taskEstimatePct', 'taskEstimateWeekPct'])
+		for (const bad of [0, -2, 'x'])
+			assert.match(validate(withUsage({ [k]: bad }), { env: {} })[0] ?? '', new RegExp(`^usage\\.${k} is `), `${k} ${bad}`);
+	assert.match(validate(withUsage({ enabled: 'yes' }), { env: {} })[0] ?? '', /^usage\.enabled is "yes": .*true or false/);
+	assert.match(validate(withUsage({ wizard: 1 }), { env: {} })[0] ?? '', /^usage\.wizard is not a setting/);
+});
+
+test('DF_USAGE_MODE, DF_USAGE_SHARE and DF_USAGE_ENABLED override the usage settings, and a bad value names the variable', () => {
+	const config = load();
+	assert.equal(get('usage.mode', { config, env: {} }), 'standard');
+	assert.equal(get('usage.mode', { config, env: { DF_USAGE_MODE: 'even' } }), 'even');
+	assert.equal(get('usage.factoryShare', { config, env: { DF_USAGE_SHARE: '70' } }), 70);
+	assert.equal(get('usage.enabled', { config, env: { DF_USAGE_ENABLED: 'false' } }), false);
+	const p = validate(load(), { env: { DF_USAGE_MODE: 'fast', DF_USAGE_SHARE: '120', DF_USAGE_ENABLED: 'maybe' } });
+	assert.equal(p.length, 3, p.join(' | '));
+	assert.ok(p.some((x) => /^DF_USAGE_MODE=fast \(usage\.mode\): /.test(x)));
+	assert.ok(p.some((x) => /^DF_USAGE_SHARE=120 \(usage\.factoryShare\): /.test(x)));
+	assert.ok(p.some((x) => /^DF_USAGE_ENABLED=maybe \(usage\.enabled\): /.test(x)));
+	assert.deepEqual(validate(load(), { env: { DF_USAGE_MODE: 'even', DF_USAGE_SHARE: '70', DF_USAGE_ENABLED: '0' } }), []);
+});
+
+test('a bad usage value in a layer names the layer', () => {
+	const state = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-cfg-'));
+	fs.writeFileSync(path.join(state, 'config.json'), JSON.stringify({ usage: { mode: 'fast' } }));
+	const p = validate(undefined, { env: { DF_STATE_DIR: state } });
+	assert.ok(
+		p.some((x) => /^usage\.mode is "fast" \(user\): /.test(x)),
+		p.join(' | '),
+	);
+});

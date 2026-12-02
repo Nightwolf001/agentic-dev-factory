@@ -93,14 +93,14 @@ const gitRoot = (cwd) => {
 // agent that died (no stop, no role write after it) instead stops counting after this long. An agent's stage is far shorter.
 export const MAX_BINDING_AGE_MS = 12 * 60 * 60 * 1000;
 // Whether a binding is past its age, or carries no time that can be read: either way it is no binding.
-const expired = (b) => {
+const expired = (b, now = Date.now()) => {
 	const t = Date.parse(b?.at);
-	return !Number.isFinite(t) || Date.now() - t > MAX_BINDING_AGE_MS;
+	return !Number.isFinite(t) || now - t > MAX_BINDING_AGE_MS;
 };
 
 // Every binding on record as [agentId, { worktree, role, at }]; unreadable or malformed files are skipped, and so are expired ones
 // unless `all` asks for them (the clean-up paths remove those too).
-function bindings(env, { all = false } = {}) {
+function bindings(env, { all = false, now = Date.now() } = {}) {
 	let names;
 	try {
 		names = fs.readdirSync(bindingsDir(env));
@@ -113,10 +113,29 @@ function bindings(env, { all = false } = {}) {
 		const id = name.slice(0, -'.json'.length);
 		if (!validId(id)) continue;
 		const b = readJson(path.join(bindingsDir(env), name));
-		if (isObject(b) && typeof b.worktree === 'string' && path.isAbsolute(b.worktree) && typeof b.role === 'string' && (all || !expired(b)))
+		if (isObject(b) && typeof b.worktree === 'string' && path.isAbsolute(b.worktree) && typeof b.role === 'string' && (all || !expired(b, now)))
 			out.push([id, b]);
 	}
 	return out;
+}
+
+// The worktrees in the state folder of `env` that have a factory agent working in them at `now` (ms): a binding on record that is not
+// past MAX_BINDING_AGE_MS, whose worktree still holds a run, and whose run is still for the binding's role. That is the reading
+// boundRun gives a hook, so a stage that moved on, a worktree that is gone and a binding left by an agent that died long ago are not
+// counted; the stop gate and the scheduler's role write remove a binding as soon as its agent stops. Several agents in one worktree
+// count once. Never throws.
+export function liveWorktrees(env = process.env, now = Date.now()) {
+	const roots = new Set();
+	try {
+		for (const [, b] of bindings(env, { now })) {
+			const root = canon(b.worktree);
+			const run = readRun(root);
+			if (run && runRoleOf(run) === b.role) roots.add(root);
+		}
+	} catch {
+		// an unreadable folder holds no live agent
+	}
+	return [...roots];
 }
 
 // Removes the expired bindings and their claims. Never throws.

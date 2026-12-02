@@ -348,6 +348,9 @@ dev-factory config models                     # the model and effort of every op
 | `improvement.factoryRepo`   | `DF_FACTORY_REPO`               |
 | `blocked.agentDecides`      | `DF_AGENT_DECIDES`              |
 | `scheduler.intervalMinutes` | `DF_SCHEDULER_INTERVAL_MINUTES` |
+| `usage.enabled`             | `DF_USAGE_ENABLED`              |
+| `usage.factoryShare`        | `DF_USAGE_SHARE`                |
+| `usage.mode`                | `DF_USAGE_MODE`                 |
 
 Secrets are read from `~/.dev-factory/.env.local` (the state folder) and from nowhere else. `dev-factory import-env` moves the values of an older setup into it: a dry run unless you pass `--apply`, it lists names and never prints a value, appends only names the state file does not have (mode 600), and never copies `DF_TAKEOVER`. A command you type by hand (`dev-factory tasks list`) fills only `JIRA_EMAIL`, `JIRA_API_TOKEN` and `NOTION_TOKEN` from that file, read as text and never executed. A `.env.local` inside the plugin's own directory is not read: a run working in a clone of the plugin can write one, and the scheduler would have loaded it. `dev-factory doctor` warns when it finds such a file; move its values to the state folder and delete it.
 
@@ -496,6 +499,19 @@ Every setting, with its default. `see config.json` means the default is a longer
 | `caps.maxDecisions`        | `1`     | Decisions an agent may make on one task (`blocked.agentDecides`) before it is blocked for a person.                                                                                 |
 | `caps.frontierRepeatHours` | `6`     | Hours before an unchanged queue is looked at again by a paid session.                                                                                                               |
 | `caps.maxStackDepth`       | `3`     | PRs in one stack, the new one included; a task that would be deeper waits for a merge.                                                                                              |
+
+#### Usage
+
+| Key                         | Default      | What it does                                                                                                                                                                      |
+| --------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `usage.enabled`             | `true`       | Schedule by the subscription's real limits (see [Usage-aware scheduling](#usage-aware-scheduling)). `false` keeps the old behaviour: the gate always allows `caps.maxConcurrent`. |
+| `usage.factoryShare`        | `85`         | Percent of each limit (the 5-hour window and the week) the factory may use. The rest is yours. A number from 0 to 100.                                                            |
+| `usage.mode`                | `"standard"` | `standard` spends the share as tasks come in; `even` spreads the weekly share across the week up to the reset.                                                                    |
+| `usage.pollMinutes`         | `3`          | Fewest minutes between two reads of the usage on the whole machine. A snapshot older than three times this is stale.                                                              |
+| `usage.taskEstimatePct`     | `8`          | Starting estimate of one task's use of the 5-hour window, in percent, until the ledger has learned better (at least 5 passes).                                                    |
+| `usage.taskEstimateWeekPct` | `1.5`        | The same estimate for the weekly limit.                                                                                                                                           |
+
+`DF_USAGE_ENABLED`, `DF_USAGE_SHARE` and `DF_USAGE_MODE` override the first three. These settings describe your account, so keep them in the user layer.
 
 #### Blocked tasks
 
@@ -691,6 +707,25 @@ The platform is **not** a default setting (a default would always win, and the t
 
 QA surface rules (which paths need a browser or device walk) are in `qa/profiles.yaml`; a repository replaces them with its own `.devfactory/qa.yaml` of the same shape (the old `dev-factory.qa.yaml` at the root is still read when that file is absent).
 
+### Usage-aware scheduling
+
+The factory runs on your Claude subscription, whose real limits are the 5-hour window and the weekly limit, shared by every repository on the machine and by your own Claude Code. `usage.factoryShare` (85 by default) is the most of each limit the factory may reach; the rest is yours.
+
+**The snapshot.** `scripts/usage.mjs refresh` asks the installed `claude` binary for the usage (the `get_usage` request, which makes no model call) and writes `~/.dev-factory/usage.json`, once for the whole machine. It is read at most once per `usage.pollMinutes` however many repositories run: a lock folder (`usage.lock`, stale after 60 seconds) makes the others wait and then find the snapshot fresh. The probe runs with the user's hooks off and gives up after 20 seconds; on any failure (no answer, `claude` missing, a changed response shape) the old figures stay and `error` and `errorAt` are recorded, and nothing crashes. It never calls the account's own endpoints and never reads a login token: the usage comes from `claude` alone. `refresh` runs `claude`, so it is for the scheduler and the doctor, outside the agent sandbox; an agent may only read.
+
+| Command                       | What it prints                                                                                                                |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `usage.mjs refresh [--force]` | The snapshot, after reading it unless it is younger than `usage.pollMinutes`.                                                 |
+| `usage.mjs read`              | The snapshot and its `state`: `fresh` (younger than 3 polls), `stale`, or `unknown` (none, or the account reports no limits). |
+| `usage.mjs gate [--improve]`  | `{start, slots, state, reason, nextCheckAt}`: how many new tasks this pass may start now. Exit 0 even when `start` is false.  |
+| `usage.mjs report [--json]`   | The snapshot, the settings, the caps, the per-task estimate, the tasks in flight and the gate, in one object.                 |
+
+Each is also `dev-factory usage <command>`. Exit 2 means a usage mistake. A factory run may run `read`, `gate` and `report`, and no other subcommand.
+
+**The gate.** The factory may reach `usage.factoryShare` of each limit; in `even` mode the weekly cap is that share times the part of the week gone since the reset, counted on the whole account's use, yours included. One task is estimated at `usage.taskEstimatePct` of the 5-hour window and `usage.taskEstimateWeekPct` of the week until at least 5 passes in the ledger say otherwise (then the median percent per dollar of the last 20 passes, times the median task cost, never below a quarter of the starting estimate). `slots` is the smaller of what the remaining share holds, less the tasks running on the machine now, and `caps.maxConcurrent` less this repository's own. When the usage is unknown or stale the gate allows one task on the whole machine, never more; a `rejected` throttle in the snapshot stops every start until its reset. With `--improve` (the improvement scan) it needs twice a task's headroom and gives one slot at most. Running tasks always finish: the gate decides only starts.
+
+**Tasks in flight.** Counted on the whole machine, from the agent bindings in every repository's state folder (`agents/<agent id>.json`, see [Run binding](#run-binding)). A task is a worktree with a live binding, the rule the hooks already use: the binding is not older than 12 hours (`MAX_BINDING_AGE_MS` in `scripts/run-context.mjs`), its worktree still holds a `.dev-factory/run.json`, and that run is still for the binding's role. The stop gate removes a binding when its agent stops, so a task that waits for review, for QA or for the next pass is not in flight. Two agents in one worktree count once. A binding that an agent left behind when it died counts until it is 12 hours old.
+
 ### Blocked tasks
 
 By default a build that hits a question it cannot answer (two ways to meet the criteria, a backend change the ticket does not cover) is labelled `factory-blocked`, and every task that waits on it waits too. With `blocked.agentDecides` on, the pass first sends the question to a read-only, fresh-context agent (the researcher agent, run on the builder's model). It reads the ticket's acceptance criteria and the code and answers with one of two lines:
@@ -717,7 +752,7 @@ Update with `claude plugin update dev-factory@dev-factory`; scheduled jobs find 
 
 ## Settings page
 
-`dev-factory settings` is the complete list of what you can choose: every MCP server and companion plugin (on for all projects, on for this project, or off), every secret the chosen servers read (set or empty, never the value), and every setting of the [reference](#complete-reference), each with its value and where the value comes from (`default`, `user`, `project`, `file` for `DF_CONFIG`, or the `DF_*` variable that overrides it). It has fifteen groups: MCP servers; Plugins; Secrets; Tasks; Sources; Models; Caps and budgets; Git and pull requests; Environment; Mobile lane; Telemetry; Review and QA; Self-improvement; Sandbox; Runtime. A test keeps the list complete against `config.json`, so a new setting cannot be missing from it.
+`dev-factory settings` is the complete list of what you can choose: every MCP server and companion plugin (on for all projects, on for this project, or off), every secret the chosen servers read (set or empty, never the value), and every setting of the [reference](#complete-reference), each with its value and where the value comes from (`default`, `user`, `project`, `file` for `DF_CONFIG`, or the `DF_*` variable that overrides it). It has sixteen groups: MCP servers; Plugins; Secrets; Tasks; Sources; Models; Caps and budgets; Usage; Git and pull requests; Environment; Mobile lane; Telemetry; Review and QA; Self-improvement; Sandbox; Runtime. A test keeps the list complete against `config.json`, so a new setting cannot be missing from it.
 
 **Inside Claude Code**, `/dev-factory-settings` (or `/dev-factory:settings`) opens the same list as a pane beside the conversation: tabs for servers and plugins, secrets and options, a search box and a group picker; pick a row and the box under the list changes it in place (on for all projects, this project, off or default for a server or plugin, a value for an option, a pasted value for a secret, which goes to `~/.dev-factory/.env.local` only and is never shown to the model). Each change runs `dev-factory settings set` or `reset` at once, so the same rules apply and Claude is synced; Esc closes the pane. The pane is the plugin's hooks module (`hooks/settings-pane.tsx`) and needs a Claude Code that loads plugin hooks modules; elsewhere `/dev-factory:settings` lists the settings in the conversation and changes them when you ask. It runs the launcher `dev-factory install --apply` writes.
 

@@ -1,0 +1,398 @@
+// The subscription usage the factory schedules by. One snapshot per machine, ~/.dev-factory/usage.json, shared by every repository.
+//   usage.mjs refresh [--force]            read the usage from claude (get_usage) unless the snapshot is younger than usage.pollMinutes
+//   usage.mjs read                         the snapshot and its state: fresh, stale or unknown
+//   usage.mjs gate [--improve] [--repo D]  how many new tasks this pass may start now: {start, slots, state, reason, nextCheckAt}
+//   usage.mjs report [--json]              the snapshot, the settings, the caps, the per-task estimate, the tasks in flight and the gate
+// Each prints one line of JSON. Exit 0 on success (gate too when `start` is false: the caller reads the JSON), 2 on a usage error.
+// `refresh` runs claude, so it belongs to the scheduler and the doctor, outside the agent sandbox; an agent runs read, gate and report
+// (scripts/guard-lib.mjs). The only way usage comes in is the official `claude` binary: no endpoint of the account, no stored token.
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { get, load } from './config.mjs';
+import { isMain } from './is-main.mjs';
+import { liveWorktrees } from './run-context.mjs';
+import { readRuns } from './run-record.mjs';
+import { machineDir as stateMachineDir } from './state-env.mjs';
+import { UsageShapeError, estimatePerTask, factoryCaps, gateDecision, parseGetUsage, snapshotState } from './usage-lib.mjs';
+
+export const PROBE_TIMEOUT_MS = 20000;
+export const LOCK_STALE_MS = 60000;
+const LOCK_WAIT_MS = 45000;
+// hooks off: the probe must not run the user's session hooks (verified in docs/investigations/2026-12-02-stream-json-spike.md)
+export const PROBE_ARGS = [
+	'-p',
+	'--input-format',
+	'stream-json',
+	'--output-format',
+	'stream-json',
+	'--verbose',
+	'--no-session-persistence',
+	'--settings',
+	'{"disableAllHooks":true}',
+];
+export const PROBE_LINE = JSON.stringify({ type: 'control_request', request_id: 'u1', request: { subtype: 'get_usage', skip_behaviors: true } });
+const DEFAULTS = { enabled: true, factoryShare: 85, mode: 'standard', pollMinutes: 3, taskEstimatePct: 8, taskEstimateWeekPct: 1.5 };
+
+// The machine folder: the one place for what belongs to the person and not to a repository. As machineDir in scripts/state-env.mjs.
+export const machineDir = (env = process.env) => stateMachineDir(env);
+export const snapshotPath = (env = process.env) => path.join(machineDir(env), 'usage.json');
+export const lockPath = (env = process.env) => path.join(machineDir(env), 'usage.lock');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// The snapshot on disk, or null when there is none or it cannot be read.
+export function readSnapshot(env = process.env) {
+	try {
+		const snap = JSON.parse(fs.readFileSync(snapshotPath(env), 'utf8'));
+		return isObject(snap) ? snap : null;
+	} catch {
+		return null;
+	}
+}
+
+function writeSnapshot(snap, env) {
+	const file = snapshotPath(env);
+	const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+	try {
+		fs.writeFileSync(tmp, `${JSON.stringify(snap)}\n`);
+		fs.renameSync(tmp, file);
+	} catch (e) {
+		fs.rmSync(tmp, { force: true });
+		throw e;
+	}
+}
+
+// A lock is a folder made with mkdir, which only one caller can do. One older than LOCK_STALE_MS was left by a process that died: it is
+// moved aside (one rename wins) and made again. The lock covers a probe, so it is held for 20 seconds at most.
+async function withLock(fn, { env = process.env, waitMs = LOCK_WAIT_MS } = {}) {
+	const lock = lockPath(env);
+	fs.mkdirSync(machineDir(env), { recursive: true });
+	const deadline = Date.now() + waitMs;
+	for (;;) {
+		try {
+			fs.mkdirSync(lock);
+			break;
+		} catch (e) {
+			if (e.code !== 'EEXIST') throw e;
+		}
+		try {
+			if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
+				const aside = `${lock}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.stale`;
+				fs.renameSync(lock, aside);
+				fs.rmSync(aside, { recursive: true, force: true });
+				continue;
+			}
+		} catch {
+			continue; // gone or moved by another process: try again
+		}
+		if (Date.now() > deadline) throw new Error('the usage lock is held by another process');
+		await sleep(25);
+	}
+	try {
+		return await fn();
+	} finally {
+		fs.rmSync(lock, { recursive: true, force: true });
+	}
+}
+
+// The one way to write the snapshot, for the probe and for whatever records a throttle or a newer percentage: under the machine lock,
+// the mutator gets the snapshot on disk (null when there is none) and returns the one to keep (it may be async). Returning what it was
+// given, or undefined, writes nothing. The write is atomic (a temp file, then a rename). -> the snapshot now on record
+export async function updateSnapshot(mutator, opts = {}) {
+	const env = opts.env ?? process.env;
+	return withLock(async () => {
+		const cur = readSnapshot(env);
+		const next = await mutator(cur);
+		if (next === undefined || next === cur) return cur;
+		writeSnapshot(next, env);
+		return next;
+	}, opts);
+}
+
+// Runs claude with the get_usage request and collects its stream-json output until the answer to the request (id u1) arrives, then ends
+// its input and stops it. -> { lines: object[], timedOut } ; rejects when claude cannot be started. `opts.command` and `opts.args`
+// stand in for claude and its arguments (tests).
+export function runProbe(args, stdinLine, timeoutMs, opts = {}) {
+	return new Promise((resolve, reject) => {
+		const lines = [];
+		let buf = '';
+		let done = false;
+		let child;
+		const finish = (timedOut) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			try {
+				child?.stdin.end();
+			} catch {
+				// already closed
+			}
+			child?.kill();
+			resolve({ lines, timedOut });
+		};
+		const take = (text) => {
+			let obj;
+			try {
+				obj = JSON.parse(text);
+			} catch {
+				return;
+			}
+			lines.push(obj);
+			if (obj?.type === 'control_response' && obj.response?.request_id === 'u1') finish(false);
+		};
+		const timer = setTimeout(() => finish(true), timeoutMs);
+		try {
+			fs.mkdirSync(machineDir(), { recursive: true });
+			child = spawn(opts.command ?? 'claude', opts.args ?? args, { cwd: machineDir(), stdio: ['pipe', 'pipe', 'ignore'] });
+		} catch (e) {
+			clearTimeout(timer);
+			return reject(e);
+		}
+		child.on('error', (e) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			reject(e);
+		});
+		child.stdin.on('error', () => {});
+		child.stdout.on('data', (d) => {
+			buf += d;
+			let i;
+			while ((i = buf.indexOf('\n')) >= 0) {
+				const text = buf.slice(0, i);
+				buf = buf.slice(i + 1);
+				if (text.trim()) take(text);
+			}
+		});
+		child.on('close', () => {
+			if (buf.trim()) take(buf);
+			finish(false);
+		});
+		child.stdin.write(`${stdinLine}\n`);
+	});
+}
+
+// The get_usage payload out of a probe's output, or an Error that says why there is none.
+function payloadOf(result, timeoutMs) {
+	const msg = (result?.lines ?? []).find((l) => l?.type === 'control_response' && l.response?.request_id === 'u1');
+	if (!msg) throw new Error(result?.timedOut ? `get_usage timeout after ${timeoutMs / 1000}s` : 'no get_usage response');
+	if (msg.response.subtype === 'error') throw new Error(`get_usage refused: ${String(msg.response.error ?? 'unknown error').slice(0, 200)}`);
+	return msg.response.response;
+}
+
+const settingOf = (key, config, env) => {
+	const v = get(`usage.${key}`, { config, env });
+	return v === undefined ? DEFAULTS[key] : v;
+};
+
+// The usage.* settings and the two caps the gate also needs, read through config.mjs (layers and DF_* overrides included).
+export function usageSettings({ config = load(), env = process.env } = {}) {
+	const out = {};
+	for (const k of Object.keys(DEFAULTS)) out[k] = settingOf(k, config, env);
+	out.maxConcurrent = get('caps.maxConcurrent', { config, env });
+	out.stallMinutes = get('caps.stallMinutes', { config, env });
+	return out;
+}
+
+const recent = (iso, now, minutes) => {
+	const t = Date.parse(iso);
+	return Number.isFinite(t) && now.getTime() - t < minutes * 60000;
+};
+
+// Reads the usage from claude unless the snapshot (or the last failed attempt) is younger than pollMinutes, or --force. At most one probe
+// runs at a time on the machine: the others wait for the lock and then find the snapshot fresh. A failure (no answer in 20 s, claude
+// missing, a changed shape) keeps the old figures and records `error` and `errorAt`; it never throws. -> the snapshot
+export async function refresh({
+	run = runProbe,
+	now = new Date(),
+	force = false,
+	pollMinutes,
+	timeoutMs = PROBE_TIMEOUT_MS,
+	env = process.env,
+} = {}) {
+	const poll = Number.isFinite(pollMinutes) ? pollMinutes : Number(settingOf('pollMinutes', load(), env)) || DEFAULTS.pollMinutes;
+	const fresh = (s) => !force && s && (recent(s.fetchedAt, now, poll) || recent(s.errorAt, now, poll));
+	const quick = readSnapshot(env);
+	if (fresh(quick)) return quick;
+	try {
+		return await updateSnapshot(
+			async (cur) => {
+				if (fresh(cur)) return cur;
+				try {
+					const payload = payloadOf(await run(PROBE_ARGS, PROBE_LINE, timeoutMs), timeoutMs);
+					return { ...parseGetUsage(payload, now), throttle: cur?.throttle ?? null };
+				} catch (e) {
+					const why = e instanceof UsageShapeError ? `get_usage shape changed: ${e.message}` : e?.message || String(e);
+					const base = cur ?? {
+						fetchedAt: null,
+						source: 'get_usage',
+						subscription: null,
+						fiveHour: null,
+						week: null,
+						scoped: [],
+						activeLimit: null,
+						throttle: null,
+					};
+					return { ...base, error: why, errorAt: now.toISOString() };
+				}
+			},
+			{ env },
+		);
+	} catch {
+		return readSnapshot(env); // the lock stayed busy: whoever holds it is probing, and its result is what is on disk
+	}
+}
+
+const isDir = (f) => {
+	try {
+		return fs.statSync(f).isDirectory();
+	} catch {
+		return false;
+	}
+};
+
+// The state folders of the machine: every repository's own folder (a direct child of the machine folder) and the machine folder itself,
+// which is a repository's state folder when a pass runs outside any. [{ key, dir }]
+function stateFolders(machine) {
+	const out = [{ key: '.', dir: machine }];
+	let names = [];
+	try {
+		names = fs.readdirSync(machine, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	for (const e of names) if (e.isDirectory() && !e.name.startsWith('.')) out.push({ key: e.name, dir: path.join(machine, e.name) });
+	return out;
+}
+
+// The tasks with an agent running now, on the whole machine: { machine, byRepo: { <folder name>: n } }. A task is a worktree with a live
+// agent binding in a state folder's agents/ (`liveWorktrees` in scripts/run-context.mjs: the binding is not past its 12 hours and its
+// worktree still holds a run for the binding's role, the reading the hooks use, and the stop gate removes a binding when its agent
+// stops), counted once however many agents are bound to it. A task waiting for review, for QA or for the next pass has no live binding.
+export function countInFlight({ machineDir: machine = machineDir(), now = new Date() } = {}) {
+	const byRepo = {};
+	const all = new Set();
+	for (const { key, dir } of stateFolders(machine)) {
+		const roots = liveWorktrees({ ...process.env, DF_STATE_DIR: dir }, now.getTime());
+		if (!roots.length) continue;
+		byRepo[key] = roots.length;
+		for (const r of roots) all.add(r);
+	}
+	return { machine: all.size, byRepo };
+}
+
+// The pass and ticket records of every repository's runs/runs.jsonl on the machine, oldest first by `at`.
+function readAllRuns(machine) {
+	const records = [];
+	for (const { dir } of stateFolders(machine)) records.push(...readRuns(path.join(dir, 'runs', 'runs.jsonl')));
+	const kept = records.filter((r) => r?.type === 'pass' || r?.type === 'ticket');
+	return {
+		passes: kept.filter((r) => r.type === 'pass').sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? ''))),
+		tasks: kept.filter((r) => r.type === 'ticket'),
+	};
+}
+
+// What one task costs the 5-hour window and the week: learned from the ledger of every repository, else the settings' starting estimates.
+export function perTaskEstimate({ machine = machineDir(), settings = usageSettings() } = {}) {
+	const { passes, tasks } = readAllRuns(machine);
+	return estimatePerTask(passes, tasks, { pct5h: settings.taskEstimatePct, pctWeek: settings.taskEstimateWeekPct });
+}
+
+// How many new tasks this pass may start now. `improve` is the improvement scan: it needs twice a task's headroom and takes one slot at
+// most. With usage.enabled false the gate always allows caps.maxConcurrent, as before this existed.
+export function gate({ improve = false, now = new Date(), env = process.env, config, repoState } = {}) {
+	const settings = usageSettings({ config, env });
+	const machine = machineDir(env);
+	const inFlight = countInFlight({ machineDir: machine, now });
+	const own = path.resolve(repoState ?? env.DF_STATE_DIR ?? machine);
+	const key = own === path.resolve(machine) ? '.' : path.basename(own);
+	const flight = { machine: inFlight.machine, repo: inFlight.byRepo[key] ?? 0 };
+	if (!settings.enabled)
+		return {
+			start: true,
+			slots: settings.maxConcurrent,
+			state: 'disabled',
+			reason: 'usage scheduling is off',
+			nextCheckAt: null,
+			inFlight: flight,
+		};
+	const snap = readSnapshot(env);
+	const state = snapshotState(snap, now, settings.pollMinutes);
+	const perTask = perTaskEstimate({ machine, settings });
+	const caps = factoryCaps({ share: settings.factoryShare, mode: settings.mode, week: snap?.week ?? null, now });
+	const factor = improve ? 2 : 1;
+	const decision = gateDecision({
+		snap,
+		state,
+		caps,
+		perTask: { perTask5h: perTask.perTask5h * factor, perTaskWeek: perTask.perTaskWeek * factor },
+		inFlightMachine: flight.machine,
+		inFlightRepo: flight.repo,
+		maxConcurrent: settings.maxConcurrent,
+		now,
+	});
+	if (improve && decision.slots > 1) Object.assign(decision, { slots: 1, reason: 'room for 1 new task' });
+	return { ...decision, perTask, inFlight: flight };
+}
+
+export function report({ now = new Date(), env = process.env, config, repoState } = {}) {
+	const settings = usageSettings({ config, env });
+	const snap = readSnapshot(env);
+	const caps = factoryCaps({ share: settings.factoryShare, mode: settings.mode, week: snap?.week ?? null, now });
+	return {
+		state: snapshotState(snap, now, settings.pollMinutes),
+		snapshot: snap,
+		settings,
+		caps,
+		perTask: perTaskEstimate({ machine: machineDir(env), settings }),
+		inFlight: countInFlight({ machineDir: machineDir(env), now }),
+		gate: gate({ now, env, config, repoState }),
+	};
+}
+
+const USAGE = 'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json]';
+
+// -> { cmd, flags } or null when the command line is not one of the forms above
+function parseArgs(argv) {
+	const [cmd, ...rest] = argv;
+	const allowed = { refresh: ['--force'], read: [], gate: ['--improve', '--repo'], report: ['--json'] }[cmd];
+	if (!allowed) return null;
+	const flags = {};
+	for (let i = 0; i < rest.length; i++) {
+		const a = rest[i];
+		if (!allowed.includes(a)) return null;
+		if (a === '--repo') {
+			if (!rest[i + 1] || rest[i + 1].startsWith('--')) return null;
+			flags.repo = rest[++i];
+		} else flags[a.slice(2)] = true;
+	}
+	return { cmd, flags };
+}
+
+async function main(argv) {
+	const parsed = parseArgs(argv);
+	if (!parsed) {
+		console.error(USAGE);
+		process.exit(2);
+	}
+	const { cmd, flags } = parsed;
+	const now = new Date();
+	let out;
+	if (cmd === 'refresh') out = await refresh({ now, force: Boolean(flags.force) });
+	else if (cmd === 'read') {
+		const snap = readSnapshot();
+		out = { ...(snap ?? {}), state: snapshotState(snap, now, usageSettings().pollMinutes) };
+	} else if (cmd === 'gate') out = gate({ now, improve: Boolean(flags.improve), repoState: flags.repo });
+	else out = report({ now });
+	console.log(JSON.stringify(out));
+}
+
+if (isMain(import.meta.url)) {
+	main(process.argv.slice(2)).catch((e) => {
+		console.error(`usage.mjs: ${e?.message || e}`);
+		process.exit(1);
+	});
+}
