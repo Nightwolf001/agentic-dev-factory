@@ -502,6 +502,12 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"environment.checkTimeout": {
+			"group": "Environment",
+			"title": "Health check timeout (seconds)",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"environment.pingUrl": {
 			"group": "Environment",
 			"title": "Ping URL",

@@ -10,7 +10,8 @@ const SCRIPT = new URL('../scripts/e2e-env.sh', import.meta.url).pathname;
 
 // A fake docker that records every call; `compose ls` lists one df-* project and `config --services` one service.
 // `labels` is what `ps -a --filter label=... --format ...` prints: the owner and worktree labels of the project's first container.
-function fixture(config = {}, { labels = '' } = {}) {
+// `env` adds variables to every run.
+function fixture(config = {}, { labels = '', env: more = {} } = {}) {
 	const base = fs.mkdtempSync(path.join(os.tmpdir(), 'df-e2e-'));
 	const bin = path.join(base, 'bin');
 	const state = path.join(base, 'state');
@@ -36,7 +37,7 @@ esac
 		{ mode: 0o755 },
 	);
 	fs.writeFileSync(path.join(base, 'labels'), labels);
-	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DF_STATE_DIR: state, DF_OWNER_PID: String(process.pid) };
+	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DF_STATE_DIR: state, DF_OWNER_PID: String(process.pid), ...more };
 	const run = (...args) => spawnSync('bash', [SCRIPT, ...args], { env, encoding: 'utf8', cwd: worktree });
 	const log = () => (fs.existsSync(path.join(base, 'docker.log')) ? fs.readFileSync(path.join(base, 'docker.log'), 'utf8') : '');
 	return { base, state, worktree, run, log };
@@ -59,10 +60,19 @@ test('the compose override strips host ports for --ports none and --ports direct
 		['direct', true],
 		['canonical', false],
 	]) {
-		const f = fixture({
-			environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app', webBaseUrl: 'https://login.app.local' },
-		});
-		f.run('up', '--key', 'APP-1', '--ports', ports); // fails at compose build on the fake docker; the override is already written
+		// DF_READY_TIMEOUT=0: the start goes on to wait for the stack, and must not wait for an address this test never serves
+		const f = fixture(
+			{
+				environment: {
+					type: 'compose',
+					composeFile: '.devcontainer/docker-compose.yml',
+					service: 'app',
+					webBaseUrl: 'https://login.app.local',
+				},
+			},
+			{ env: { DF_READY_TIMEOUT: '0', DF_CHECK_INTERVAL: '0' } },
+		);
+		f.run('up', '--key', 'APP-1', '--ports', ports); // the override is written before anything starts
 		const override = fs.readFileSync(path.join(f.worktree, '.dev-factory/compose.override.yml'), 'utf8');
 		assert.equal(override.includes('ports: !reset []'), strips, ports);
 		assert.match(override, /dev-factory: "1"/);
@@ -419,6 +429,134 @@ esac
 	assert.doesNotMatch(f.log(), /echo never/);
 });
 
+// ---- readiness: the process check's contract, and what a failure leaves behind ----
+
+// fixture() with a healthy stack whose process check (`check-proc`) exits with the codes listed, one per run (the last one repeats),
+// printing `check run <n>`. `cases` adds lines to the fake docker's case statement ahead of the defaults.
+function readyFixture({ setup = [], codes = ['0'], cases = '', env: more = {} } = {}) {
+	const f = fixture({
+		environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app', processCheck: 'check-proc', setup },
+	});
+	fs.writeFileSync(path.join(f.base, 'codes'), codes.join('\n') + '\n');
+	fs.writeFileSync(
+		path.join(f.base, 'bin/docker'),
+		`#!/bin/bash
+echo "$@" >> "${f.base}/docker.log"
+case "$*" in
+  *"config --services"*) echo app ;;
+  *"ps -a --format json"*) echo '{"Service":"app","State":"running"}' ;;
+${cases}
+  *"bash -c check-proc"*)
+    n=$(( $(cat "${f.base}/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "${f.base}/count"; echo "check run $n"
+    code="$(sed -n "\${n}p" "${f.base}/codes")"; [ -n "$code" ] || code="$(tail -n 1 "${f.base}/codes")"; exit "$code" ;;
+  *) exit 0 ;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+	const env = { ...process.env, PATH: `${path.join(f.base, 'bin')}:${process.env.PATH}`, DF_STATE_DIR: f.state, DF_OWNER_PID: String(process.pid) };
+	Object.assign(env, { DF_READY_TIMEOUT: '30', DF_CHECK_INTERVAL: '0' }, more);
+	const run = (...args) => spawnSync('bash', [SCRIPT, ...args], { env, encoding: 'utf8', cwd: f.worktree });
+	const count = () => Number(fs.existsSync(path.join(f.base, 'count')) ? fs.readFileSync(path.join(f.base, 'count'), 'utf8') : 0);
+	const failure = () => JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	const failed = () => fs.existsSync(path.join(f.worktree, '.dev-factory/env-failure.json'));
+	return { ...f, run, count, failure, failed };
+}
+
+test('a process check that exits 1 twice then 0 lets up succeed', () => {
+	const f = readyFixture({ codes: ['1', '1', '0'] });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(f.count() >= 3, `the check ran until it passed (${f.count()} runs)`);
+	assert.match(r.stderr, /ready: df-app-1/);
+	assert.equal(f.failed(), false, 'no failure record');
+});
+
+test('a check that exits 100 stops the wait at once', () => {
+	const f = readyFixture({ codes: ['100'], env: { DF_READY_TIMEOUT: '900' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.equal(f.count(), 1, 'one run: 100 means it will never come up');
+	assert.match(r.stderr, /will never come up/);
+	assert.match(r.stderr, /check run 1/, 'the output of the check is shown');
+	assert.match(f.log(), /down -v/, 'the stack is taken down');
+	const rec = f.failure();
+	assert.equal(rec.step, 'process check');
+	assert.equal(rec.exitCode, 100);
+	assert.match(rec.tail, /check run 1/);
+});
+
+test('a check that is still starting when the wait runs out fails with its last output', () => {
+	const f = readyFixture({ codes: ['3'], env: { DF_READY_TIMEOUT: '0' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /process check did not pass within 0s \(last: exit 3\)/);
+	assert.equal(f.failure().step, 'process check');
+	assert.equal(f.failure().exitCode, 3);
+});
+
+test('a setup step killed with 137 reports the meaning, the last 30 lines and compose ps -a', () => {
+	const f = readyFixture({
+		setup: ['echo fine', 'big-step --all'],
+		cases: `  *"bash -c big-step"*) for i in $(seq 1 40); do echo "line $i"; done; exit 137 ;;
+  *"ps -a"*) echo "app-1   exited (137)" ;;`,
+	});
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /step 2 failed \(killed \(likely out of memory\)\): big-step --all/);
+	assert.match(r.stderr, /app-1 {3}exited \(137\)/, 'compose ps -a is shown');
+	const rec = f.failure();
+	assert.equal(rec.step, 'setup 2');
+	assert.equal(rec.exitCode, 137);
+	assert.match(rec.reason, /killed \(likely out of memory\)/);
+	const tail = rec.tail.split('\n');
+	assert.equal(tail.length, 30);
+	assert.equal(tail[0], 'line 11');
+	assert.equal(tail.at(-1), 'line 40');
+});
+
+test('env-failure.json holds the failing step and reason, and a start that succeeds removes an old one', () => {
+	const f = readyFixture({ cases: `  *" build"*) echo "no space left"; exit 3 ;;` });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	const rec = f.failure();
+	assert.deepEqual(Object.keys(rec).sort(), ['exitCode', 'reason', 'step', 'tail']);
+	assert.equal(rec.step, 'build');
+	assert.equal(rec.exitCode, 3);
+	assert.match(rec.reason, /compose build failed \(exit 3\)/);
+	assert.match(rec.tail, /no space left/);
+	assert.doesNotMatch(rec.reason, /tearing down/, 'the teardown line is not the reason');
+
+	const ok = readyFixture();
+	fs.writeFileSync(path.join(ok.worktree, '.dev-factory/env-failure.json'), '{"step":"build"}');
+	assert.equal(ok.run('up', '--key', 'APP-1').status, 0);
+	assert.equal(ok.failed(), false);
+});
+
+test('the process check timeout is a setting: a positive number of seconds, 120 by default', async () => {
+	const { load, validate } = await import('../scripts/config.mjs');
+	const c = load();
+	assert.equal(c.environment.checkTimeout, 120);
+	for (const bad of [0, -1, 1.5, '60'])
+		assert.ok(
+			validate({ ...c, environment: { ...c.environment, checkTimeout: bad } }).includes('environment.checkTimeout must be a positive integer'),
+			String(bad),
+		);
+	assert.deepEqual(validate({ ...c, environment: { ...c.environment, checkTimeout: 30 } }), []);
+	assert.match(fs.readFileSync(SCRIPT, 'utf8'), /CHECK_TIMEOUT="\$\(cfg checkTimeout\)"/);
+});
+
+test('exit codes are named: 137 killed, 143 terminated, 130 interrupted, else the number', () => {
+	const src = fs.readFileSync(SCRIPT, 'utf8');
+	const fn = /^exit_meaning\(\) \{[\s\S]*?^\}$/m.exec(src)?.[0];
+	assert.ok(fn, 'exit_meaning');
+	const say = (code) => spawnSync('bash', ['-c', `${fn}\nexit_meaning ${code}`], { encoding: 'utf8' }).stdout;
+	assert.equal(say(137), 'killed (likely out of memory)');
+	assert.equal(say(143), 'terminated');
+	assert.equal(say(130), 'interrupted');
+	assert.equal(say(2), 'exit 2');
+});
+
 test('a stack started with fewer ports than this run needs is replaced; an equal or stronger one is reused', () => {
 	const record = (f, mode) =>
 		fs.writeFileSync(
@@ -546,9 +684,15 @@ function deviceFixture(opts = {}) {
 	const f = directFixture(opts.directCfg ?? DIRECT_CFG, opts);
 	const plugin = path.join(f.base, 'plugin');
 	fs.cpSync(ROOT, plugin, { recursive: true, filter: (src) => !/\/(\.git|node_modules|test|docs)(\/|$)/.test(src) });
-	fs.writeFileSync(path.join(plugin, 'scripts/mobile-env.sh'), `#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\nexit ${opts.laneExit ?? 0}\n`, {
-		mode: 0o755,
-	});
+	// `laneStderr`: lines the stub lane prints on its standard error before it exits
+	const stderr = (opts.laneStderr ?? []).map((l) => `echo ${JSON.stringify(l)} >&2\n`).join('');
+	fs.writeFileSync(
+		path.join(plugin, 'scripts/mobile-env.sh'),
+		`#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\n${stderr}exit ${opts.laneExit ?? 0}\n`,
+		{
+			mode: 0o755,
+		},
+	);
 	const run = (...args) => spawnSync('bash', [path.join(plugin, 'scripts/e2e-env.sh'), ...args], { env: f.env, encoding: 'utf8', cwd: f.worktree });
 	const lane = () => (fs.existsSync(path.join(f.base, 'lane.log')) ? fs.readFileSync(path.join(f.base, 'lane.log'), 'utf8') : '');
 	return { ...f, run, lane };
@@ -608,6 +752,65 @@ test('a device stack whose container has no IP fails and says so', () => {
 	assert.equal(r.status, 1, r.stderr);
 	assert.match(r.stderr, /could not read the IP address of the service app/);
 	assert.match(f.log(), /down -v/);
+});
+
+test('a native build that fails in the lane exits 78 through up, records it and stops Metro before the stack goes down', () => {
+	const f = deviceFixture({ laneExit: 78 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 78, r.stderr);
+	assert.match(r.stderr, /native build failed/);
+	assert.match(f.lane(), /^up --worktree .*\ndown --worktree /m, 'the lane was taken down after it started');
+	assert.match(f.log(), /down -v/);
+	const rec = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	assert.equal(rec.step, 'mobile lane');
+	assert.equal(rec.exitCode, 78);
+});
+
+test('any other lane failure is exit 1, and the teardown stops Metro too', () => {
+	const f = deviceFixture({ laneExit: 1 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(f.lane(), /^down --worktree /m);
+});
+
+test('a lane refused with 75 (its Metro port held by something it did not start) is not taken down: the sweep could stop that Metro', () => {
+	const f = deviceFixture({ laneExit: 75 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 75, r.stderr);
+	assert.match(r.stderr, /Metro port busy/);
+	assert.match(f.lane(), /^up --worktree /m);
+	assert.doesNotMatch(f.lane(), /^down/m, 'mobile-env.sh down never ran');
+	assert.match(f.log(), /down -v/, 'the stack itself still goes down');
+});
+
+test('a failed lane records its own last log line as the reason, and its output as the tail', () => {
+	const f = deviceFixture({
+		laneExit: 1,
+		laneStderr: [
+			'mobile-env: starting Metro on 8081 from /app',
+			'some tool output',
+			'mobile-env: Metro did not come up (see metro.log)',
+			'trailing noise',
+		],
+	});
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 1, r.stderr);
+	const rec = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	assert.equal(rec.step, 'mobile lane');
+	assert.equal(rec.exitCode, 1);
+	assert.match(rec.reason, /Metro did not come up \(see metro\.log\)/);
+	assert.doesNotMatch(rec.reason, /\n/, 'one line');
+	assert.match(rec.tail, /starting Metro on 8081/);
+	assert.match(rec.tail, /trailing noise/);
+	assert.match(r.stderr, /some tool output/, 'the lane output is still shown as it runs');
+});
+
+test('a DF_CHECK_INTERVAL that is not a whole number of seconds falls back to 5', () => {
+	const f = readyFixture({ codes: ['1', '0'], env: { DF_CHECK_INTERVAL: 'soon' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 0, r.stderr);
+	assert.doesNotMatch(r.stderr, /sleep/);
+	assert.ok(f.count() >= 2, `the check ran again after the pause (${f.count()} runs)`);
 });
 
 test('a direct web start does not look up or record an IP', () => {
@@ -756,10 +959,23 @@ test('the ping inside the service works with curl, wget or node, and passes the 
 			env: { PATH: bin },
 		}).stdout;
 	};
-	assert.match(run(['curl', 'wget', 'node']), /^curl -ksf -o \/dev\/null http:\/\/h:1\/x\?a=1;touch \/tmp\/no$/m);
+	assert.match(run(['curl', 'wget', 'node']), /^curl -ksf --max-time 30 -o \/dev\/null http:\/\/h:1\/x\?a=1;touch \/tmp\/no$/m);
 	assert.match(run(['wget', 'node']), /^wget -q -O \/dev\/null http:\/\/h:1\/x/m);
 	assert.match(run(['node']), /^node -e .*fetch.* http:\/\/h:1\/x/m);
 	assert.doesNotMatch(sh, /curl -ksf -o \/dev\/null "\$PING_URL"/, 'no ping calls curl directly any more');
+});
+
+test('a hung ping is cut by --max-time 30', () => {
+	const script = /^PING_SH='(.*)'$/m.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1];
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ping-'));
+	// a curl that hangs unless it was given a time limit, and then stops as curl does after it (exit 28)
+	fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\ncase "$*" in *"--max-time 30"*) exit 28 ;; esac\nexec sleep 600\n', { mode: 0o755 });
+	const r = spawnSync('/bin/sh', ['-c', script, 'ping', 'http://h:1/x'], {
+		encoding: 'utf8',
+		env: { PATH: `${bin}:/bin:/usr/bin` },
+		timeout: 10000,
+	});
+	assert.equal(r.status, 28, 'the ping returned instead of hanging');
 });
 
 test('the host probe counts any answer below 500 as reachable', () => {
@@ -897,6 +1113,39 @@ test('direct stacks still count against the cap: with DF_MAX_STACKS=1 a second d
 	assert.equal(b.status, 75, b.stderr);
 	assert.match(b.stderr, /already live \(cap 1\)/);
 	assert.doesNotMatch(two.log(), / up -d| build/, 'nothing was started');
+});
+
+test('the stack cap follows caps.maxConcurrent: three live stacks are allowed when it is 3', () => {
+	const cfg = { ...DIRECT_CFG, caps: { maxConcurrent: 3 } };
+	const first = directFixture(cfg);
+	const rest = [2, 3, 4].map(() => directFixture(cfg, { state: first.state }));
+	for (const [i, f] of [first, ...rest.slice(0, 2)].entries()) {
+		const r = f.run('up', '--key', `APP-${i + 1}`, '--ports', 'direct');
+		assert.equal(r.status, 0, `APP-${i + 1}: ${r.stderr}`);
+	}
+	const fourth = rest[2].run('up', '--key', 'APP-4', '--ports', 'direct');
+	assert.equal(fourth.status, 75, fourth.stderr);
+	assert.match(fourth.stderr, /3 environments already live \(cap 3\)/);
+});
+
+test('the stack cap stays 2 when caps.maxConcurrent is 1, and DF_MAX_STACKS still overrides it', () => {
+	const cfg = { ...DIRECT_CFG, caps: { maxConcurrent: 1 } };
+	const one = directFixture(cfg);
+	const two = directFixture(cfg, { state: one.state });
+	const three = directFixture(cfg, { state: one.state });
+	assert.equal(one.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);
+	assert.equal(two.run('up', '--key', 'APP-2', '--ports', 'direct').status, 0, 'a cap of 1 would refuse the second');
+	const r = three.run('up', '--key', 'APP-3', '--ports', 'direct');
+	assert.equal(r.status, 75, r.stderr);
+	assert.match(r.stderr, /already live \(cap 2\)/);
+
+	const many = { ...DIRECT_CFG, caps: { maxConcurrent: 4 } };
+	const a = directFixture(many, { env: { DF_MAX_STACKS: '1' } });
+	const b = directFixture(many, { state: a.state, env: { DF_MAX_STACKS: '1' } });
+	assert.equal(a.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);
+	const refused = b.run('up', '--key', 'APP-2', '--ports', 'direct');
+	assert.equal(refused.status, 75, refused.stderr);
+	assert.match(refused.stderr, /already live \(cap 1\)/);
 });
 
 test('two direct environments for different keys coexist with no lock', () => {

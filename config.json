@@ -159,6 +159,7 @@
 		"setup": [],
 		"processCheck": null,
 		"readyTimeout": 900,
+		"checkTimeout": 120,
 		"pingUrl": null,
 		"webBaseUrl": null,
 		"ports": "auto",
