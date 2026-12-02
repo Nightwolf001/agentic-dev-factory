@@ -357,15 +357,15 @@ Secrets are read from `~/.dev-factory/.env.local` (the state folder) and from no
 
 One-run switches that are not settings:
 
-| Variable                      | Default | What it does                                                                                     |
-| ----------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `DF_MAX_STACKS`               | `2`     | How many isolated environments `e2e-env.sh` keeps at once before refusing with exit 75.          |
-| `DF_PING_URL`                 | unset   | Overrides `environment.pingUrl` for one `verify`.                                                |
-| `DF_SWEEP_SPARE_MINUTES`      | `180`   | `sweep` leaves a `df-*` project alone whose worktree changed within this many minutes.           |
-| `DF_EMULATOR_BOOT_TIMEOUT`    | `300`   | Seconds `mobile-env.sh` waits for an Android emulator to finish booting.                         |
-| `DF_FORCE_NATIVE_BUILD`       | `0`     | `1` rebuilds the native app even when its inputs have not changed.                               |
-| `DF_GH_RETRY_SECONDS`         | `2`     | Seconds `doctor` waits before it asks `gh auth status` a second time.                            |
-| `DF_APP_ID`, `DF_DEVICE_NAME` | unset   | The app id and device name for one run of the device lane (`mobile.appId`, `mobile.deviceName`). |
+| Variable                      | Default  | What it does                                                                                                                                                                                          |
+| ----------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DF_MAX_STACKS`               | see text | How many isolated environments `e2e-env.sh` keeps at once before refusing with exit 75. Unset, it is `caps.maxConcurrent`, never below 2 (so 2 at the default of one task); set, it is used as given. |
+| `DF_PING_URL`                 | unset    | Overrides `environment.pingUrl` for one `verify`.                                                                                                                                                     |
+| `DF_SWEEP_SPARE_MINUTES`      | `180`    | `sweep` leaves a `df-*` project alone whose worktree changed within this many minutes.                                                                                                                |
+| `DF_EMULATOR_BOOT_TIMEOUT`    | `300`    | Seconds `mobile-env.sh` waits for an Android emulator to finish booting.                                                                                                                              |
+| `DF_FORCE_NATIVE_BUILD`       | `0`      | `1` rebuilds the native app even when its inputs have not changed.                                                                                                                                    |
+| `DF_GH_RETRY_SECONDS`         | `2`      | Seconds `doctor` waits before it asks `gh auth status` a second time.                                                                                                                                 |
+| `DF_APP_ID`, `DF_DEVICE_NAME` | unset    | The app id and device name for one run of the device lane (`mobile.appId`, `mobile.deviceName`).                                                                                                      |
 
 A list setting such as `DF_JIRA_PROJECTS` takes a comma-separated value. Other variables are not settings but switches for one run: `DF_TAKEOVER` (the machine owner's, see [Clean-up after every run](#clean-up-after-every-run)), `DF_RUNTIME`, `DF_REPO`, `DF_STATE_DIR`, `DF_LOG`, `DF_CONFIG`, `DF_PREFLIGHT=off`, `DF_READY_TIMEOUT`, `DF_PLUGIN_DIR`, `DF_MCP_FILE`.
 

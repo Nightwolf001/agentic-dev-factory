@@ -39,7 +39,14 @@ STATE_DIR="${DF_STATE_DIR:-$HOME/.dev-factory}"
 # Host ports belong to the machine, not to one repository: a repository's own state folder (~/.dev-factory/<slug>) keeps the ports
 # lock in the machine folder above it, so two repositories never publish the same canonical ports at once.
 PORTS_DIR="$STATE_DIR"; [ "$(dirname "$STATE_DIR")" = "$HOME/.dev-factory" ] && PORTS_DIR="$HOME/.dev-factory"
-MAX_STACKS="${DF_MAX_STACKS:-2}"
+# How many stacks may be live at once: one per task a pass builds (caps.maxConcurrent), and never fewer than 2, so a resumed task's
+# stack and a fresh one fit beside each other even at the default of one task. DF_MAX_STACKS overrides it as given.
+MAX_STACKS="${DF_MAX_STACKS:-}"
+if [ -z "$MAX_STACKS" ]; then
+  MAX_STACKS="$(node "$SELF_DIR/config.mjs" get caps.maxConcurrent 2>/dev/null || true)"
+  case "$MAX_STACKS" in ''|*[!0-9]*) MAX_STACKS=2 ;; esac
+  [ "$MAX_STACKS" -lt 2 ] && MAX_STACKS=2
+fi
 
 # one value of the environment block; empty when unset
 cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }

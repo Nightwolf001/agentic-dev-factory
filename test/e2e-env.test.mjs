@@ -899,6 +899,39 @@ test('direct stacks still count against the cap: with DF_MAX_STACKS=1 a second d
 	assert.doesNotMatch(two.log(), / up -d| build/, 'nothing was started');
 });
 
+test('the stack cap follows caps.maxConcurrent: three live stacks are allowed when it is 3', () => {
+	const cfg = { ...DIRECT_CFG, caps: { maxConcurrent: 3 } };
+	const first = directFixture(cfg);
+	const rest = [2, 3, 4].map(() => directFixture(cfg, { state: first.state }));
+	for (const [i, f] of [first, ...rest.slice(0, 2)].entries()) {
+		const r = f.run('up', '--key', `APP-${i + 1}`, '--ports', 'direct');
+		assert.equal(r.status, 0, `APP-${i + 1}: ${r.stderr}`);
+	}
+	const fourth = rest[2].run('up', '--key', 'APP-4', '--ports', 'direct');
+	assert.equal(fourth.status, 75, fourth.stderr);
+	assert.match(fourth.stderr, /3 environments already live \(cap 3\)/);
+});
+
+test('the stack cap stays 2 when caps.maxConcurrent is 1, and DF_MAX_STACKS still overrides it', () => {
+	const cfg = { ...DIRECT_CFG, caps: { maxConcurrent: 1 } };
+	const one = directFixture(cfg);
+	const two = directFixture(cfg, { state: one.state });
+	const three = directFixture(cfg, { state: one.state });
+	assert.equal(one.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);
+	assert.equal(two.run('up', '--key', 'APP-2', '--ports', 'direct').status, 0, 'a cap of 1 would refuse the second');
+	const r = three.run('up', '--key', 'APP-3', '--ports', 'direct');
+	assert.equal(r.status, 75, r.stderr);
+	assert.match(r.stderr, /already live \(cap 2\)/);
+
+	const many = { ...DIRECT_CFG, caps: { maxConcurrent: 4 } };
+	const a = directFixture(many, { env: { DF_MAX_STACKS: '1' } });
+	const b = directFixture(many, { state: a.state, env: { DF_MAX_STACKS: '1' } });
+	assert.equal(a.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);
+	const refused = b.run('up', '--key', 'APP-2', '--ports', 'direct');
+	assert.equal(refused.status, 75, refused.stderr);
+	assert.match(refused.stderr, /already live \(cap 1\)/);
+});
+
 test('two direct environments for different keys coexist with no lock', () => {
 	const one = directFixture();
 	const two = directFixture(DIRECT_CFG, { state: one.state });
