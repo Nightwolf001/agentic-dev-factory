@@ -806,6 +806,8 @@ export function validate(config, { env = process.env } = {}) {
 	const portsSetting = dig(config, 'environment.ports');
 	if (portsSetting !== undefined && !['auto', 'canonical', 'direct', 'none'].includes(portsSetting))
 		problems.push('environment.ports must be auto, canonical, direct or none');
+	const lane = dig(config, 'mobile.lane');
+	if (lane !== undefined && !['hints', 'classify'].includes(lane)) problems.push('mobile.lane must be hints or classify');
 	const platform = dig(config, 'mobile.platform');
 	if (platform !== undefined && !['ios', 'android'].includes(platform))
 		problems.push('mobile.platform must be ios or android (leave it unset to infer it from the ticket)');

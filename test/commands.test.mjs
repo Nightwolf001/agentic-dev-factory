@@ -746,3 +746,13 @@ test('the tick opens a [WIP] draft for a block only when blocked.publishPartial 
 	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
 	assert.match(ship, /Retitle it to the title of step 4, without `\[WIP\]`/);
 });
+
+test('the tick takes the lane from lane.mjs and records it', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /scripts\/lane\.mjs" resolve --worktree <worktree> --text-file <file> --labels-file <labels file> --record/);
+	assert.match(tick, /the task is mobile when `lane` is `device`/);
+	assert.match(
+		tick,
+		/with `mobile\.lane` `hints`, the default, it is `device` when a `mobile\.hints` entry appears in the labels or description, as before/,
+	);
+});

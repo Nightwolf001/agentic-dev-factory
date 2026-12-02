@@ -213,6 +213,7 @@
 	"mobile": {
 		"appDir": null,
 		"hints": ["mobile app", "iOS", "Android"],
+		"lane": "hints",
 		"metroPort": 8081,
 		"prepare": null,
 		"install": "yarn install --frozen-lockfile",

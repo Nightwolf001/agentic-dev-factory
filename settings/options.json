@@ -612,6 +612,12 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"mobile.lane": {
+			"group": "Mobile lane",
+			"title": "How a task's lane is chosen: hints or classify",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"mobile.metroPort": {
 			"group": "Mobile lane",
 			"title": "Dev server port",

@@ -178,6 +178,16 @@ test('the partial-PR options are project settings in Tasks, off by default', () 
 	}
 });
 
+test('mobile.lane is a project setting in Mobile lane, hints by default', () => {
+	const o = catalog.options['mobile.lane'];
+	assert.ok(o, 'mobile.lane in settings/options.json');
+	assert.equal(o.group, 'Mobile lane');
+	assert.equal(o.type, 'string');
+	assert.match(o.title, /hints or classify/);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(dig(config, 'mobile.lane'), 'hints');
+});
+
 test('coverage.lcovPath is a list, and an older string value is still shown for editing', () => {
 	assert.equal(catalog.options['coverage.lcovPath'].type, 'list');
 	assert.deepEqual(dig(config, 'coverage.lcovPath'), ['coverage/lcov.info']);

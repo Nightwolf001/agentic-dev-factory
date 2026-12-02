@@ -425,6 +425,16 @@ test('blocked.publishPartial is off by default and blocked.partialLabel is a dis
 	}
 });
 
+test('mobile.lane is hints by default and takes only hints or classify', () => {
+	assert.equal(load().mobile.lane, 'hints');
+	for (const ok of ['hints', 'classify']) assert.deepEqual(withSetting('mobile.lane', ok), []);
+	for (const bad of ['auto', '', null, 1])
+		assert.ok(
+			withSetting('mobile.lane', bad).some((p) => /mobile\.lane must be hints or classify/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
 test('tasks.questionLabel is a label name that differs from the blocked label', () => {
 	assert.deepEqual(withSetting('tasks.questionLabel', 'needs-answer'), []);
 	for (const bad of ['has space', 'semi;colon', '', 7])

@@ -13,15 +13,15 @@ For the next agent or session. Read `AGENTS.md`, then this file, then `docs/supe
 
 Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.37.0, so the plan's version numbers are behind; follow this table.
 
-| Slice                    | Branch                                   | Version | State                                  |
-| ------------------------ | ---------------------------------------- | ------- | -------------------------------------- |
-| 10 guard hardening       | `feat/guard-hardening` (cut from `main`) | 0.38.0  | Done, local, unreviewed (tasks 1 to 7) |
-| 11 autonomy              | not started                              | 0.39.0  | Waits on phase 2 slice 6 (Tasks 9, 11) |
-| 12 events and unblocking | not started                              | 0.40.0  | Not started                            |
-| 13 (phase 3b)            | not started                              | 0.41.0  | Not started                            |
-| 14 (phase 3b)            | not started                              | 0.42.0+ | Not started                            |
+| Slice                    | Branch                                           | Version | State                                   |
+| ------------------------ | ------------------------------------------------ | ------- | --------------------------------------- |
+| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)         | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)  |
+| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in) | 0.39.0  | Done, local, unreviewed (tasks 8 to 12) |
+| 12 events and unblocking | not started                                      | 0.40.0  | Not started                             |
+| 13 (phase 3b)            | not started                                      | 0.41.0  | Not started                             |
+| 14 (phase 3b)            | not started                                      | 0.42.0+ | Not started                             |
 
-`feat/guard-hardening` was cut from `main` at 0.33.0 (phase 1 merged) and does not contain phase 2, which is on its own unmerged branches; nothing in slice 10 depends on it.
+`feat/guard-hardening` was cut from `main` at 0.33.0 (phase 1 merged) and does not contain phase 2, which is on its own unmerged branches; nothing in slice 10 depends on it. `feat/autonomy` was cut from it and has `origin/feat/qa-report` (all of phase 2) merged in: the merge had conflicts only in the two version files (taken as 0.39.0); `guard-lib.mjs` merged on its own and keeps slice 10's hardening and phase 2's `tasks.mjs status` and `report.mjs publish` refusals. The gate files were green after the merge alone, apart from the known `guard.test.mjs` failure.
 
 ## Slice 10: what was built
 
@@ -67,3 +67,32 @@ Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.3
 -   A real scheduled pass: whether any live agent prompt uses a form now refused (the prompts in `agents/` and `skills/` were read: the builder's `git -C`, `docker compose -p <project>` and the ship skill's `stack.mjs note` stay allowed).
 -   That `CLAUDE_PLUGIN_ROOT` in a hook's environment names the plugin folder when loaded with `--plugin-dir`; the guard's own location is checked too, so either suffices.
 -   `guard.test.mjs` still has its one failure from `main` (`a factory agent runs run-context.mjs in no form at all`, a `node -e` case); it is unrelated and was left.
+
+## Slice 11: what was built
+
+Every new behaviour is behind a setting that defaults off (`tasks.missingCriteria` `block`, `blocked.publishPartial` `false`, `mobile.lane` `hints`); with those, each changed path is the old one, and tests say so.
+
+-   Task 8: `tasks.missingCriteria` (`block|propose|assume`, `DF_MISSING_CRITERIA`), `tasks.confirmLabel` (`factory-confirm`, distinct from the task, blocked, question and auto-merge labels, case-insensitive) and `caps.maxAssumed` (2, non-negative, `DF_MAX_ASSUMED`) in the four settings places. `ticket-lib.mjs` gains `parseCriteria` and `criteriaFrom`; `lintTicket(text, { strict, criteria })` drops only the "needs acceptance criteria" problem, and only for a complete criteria file (both headings, at least one ASSUMED list item). `qa.mjs ticket lint --criteria-file C` prints `{ok, criteriaFrom}`; without the flag the output and refusal are byte-for-byte as before (tested).
+-   Task 9: `evaluateEdit`: a researcher with run.json `purpose` `criteria` writes only `docs/plans/<KEY>/criteria.md` (not `research.md`); no purpose is judged as before. Stop gate: that researcher stops only on `criteria.md` or `blocked.json`. `run-context.mjs write` accepts `purpose` only as `criteria`, only with role `researcher`. `handoff.mjs` gained the `criteria:<KEY>` phase. `tick.md` section 3 (gated on the setting; the block paragraph kept word for word), section 0 answers (confirm-labelled tasks), the researcher agent, ship skill, reference and README. Assumed criteria reach the spec reviewer, fix rounds and ship as run.json `decisions` (`Assumed criterion: <item>`), so slice 6's machinery carries them. Test: `unblock leaves the confirm label`.
+-   Task 10: `frontier.mjs` lists confirm-labelled tasks for replies (same `a|key|ids` rows, a task with both labels read once); `automerge-lib.mjs` refuses `it carries assumed criteria nobody confirmed (label <confirmLabel>)` whatever `autoMerge.allowDecisions` says.
+-   Task 11: `scripts/partial-pr.mjs` (`partialTitle`, `partialBody`, CLI `title` and `body`), `blocked.publishPartial` / `blocked.partialLabel`, `qa.mjs verify --title|--title-file` refuses a `[WIP]` title, auto-merge refuses a `[WIP]` title or the partial label, `tick.md` section 6 (gated) and section 5 (verify reads the title, the label is removed after verify), ship skill retitles an existing WIP PR, `AGENTS.md` test list.
+-   Task 12: `scripts/lane.mjs` (`classifyLane`, CLI `resolve ... [--record]`), `mobile.lane` (`hints|classify`) in the four settings places, `tick.md` section 4 step 3, `AGENTS.md` test list. Version 0.39.0 (set in the merge commit).
+
+## Slice 11: deviations
+
+-   Task 8: `qa.mjs ticket lint --criteria-file` is refused unless `tasks.missingCriteria` is `propose` or `assume` (and when the settings cannot be read), so the relaxation exists only when the owner turns the setting on. The plan did not ask for this gate. `caps.maxAssumed` is a non-negative integer (0 means never assume) rather than positive, as the other caps are. `tasks.missingCriteria` and `mobile.lane` are `string` options with the values in the title: the settings catalogue has no enum type.
+-   Task 9: `run-context.mjs` and `handoff.mjs` were changed (not in the plan's file list): a purpose check (tightening) and a `criteria:<KEY>` wait phase. The guard does not read `tasks.missingCriteria` itself: the purpose is the gate, and only the scheduler can write run.json (agents are refused `run-context.mjs` and the file).
+-   Task 10: the preflight lists the confirm label only while `tasks.missingCriteria` is not `block`, so the default makes no extra tracker read. If the owner turns it back to `block` while confirm-labelled tasks exist, their replies are no longer seen by the preflight (auto-merge still refuses them).
+-   Task 11: `verify` also takes `--title-file` (the tick writes the title with its file tool, as it does for decisions). Auto-merge reads `title` and `labels` of the PR (two more `gh pr view` fields) and checks the partial label on the PR as well as on the task. The `[WIP]` refusals in `verify` and auto-merge are unconditional, since they only tighten. `partialBody` defangs markers and quiets mentions, as the block comment does.
+-   Task 12: hints mode matches hints as whole words, case-insensitively (`biOS` is not `iOS`); the tick used to apply that rule by reading. QA cases are recognised by the formats `skills/qa/SKILL.md` names (`.yaml` Maestro flows with `appId`/`launchApp`, `.spec.ts` Playwright); api and worker cases give no signal. Cases normally do not exist yet when the environment starts, so signal 1 mostly applies on a resume.
+
+## Slice 11: skipped and why
+
+-   Nothing was skipped. No task as built loosens enforcement by default: the one relaxation (a criteria file standing in for the description's criteria, and a criteria researcher writing `criteria.md`) exists only once the owner sets `tasks.missingCriteria` to `propose` or `assume`, and is narrow and tested.
+
+## Slice 11: not verified
+
+-   No scheduled pass ran: the propose and assume flows, the confirm-label replies, the WIP draft PR (`gh pr create` with a `$(cat <title file>)` title and a label that may not exist) and the lane step were checked only by the wording tests in `test/commands.test.mjs`.
+-   That a builder's ship phase finds and retitles an existing WIP PR rather than failing on a second `gh pr create`.
+-   That an answered confirm-labelled task is not picked up twice: it relies on the factory writing a comment after the reply (`answer received`), as questions do.
+-   `guard.test.mjs` still has its one known failure (`a factory agent runs run-context.mjs in no form at all`).
