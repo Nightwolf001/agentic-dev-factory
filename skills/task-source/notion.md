@@ -28,6 +28,7 @@ Operations through the MCP server:
 -   `GET`: `notion-fetch` the page; the body is the description; the page's comments (`notion-get-comments`) are the activity.
 -   `SET`: `notion-update-page` with the Status property set to the state's name. If the property has no such option, comment and leave it.
 -   `COMMENT`: `notion-create-comment` on the page.
+-   `STATUS`: there is no edit tool for a comment, so every STATUS is a new comment: write the page's comments (`notion-get-comments`) to a file as `[{id, author, created, body}]` without `editId`, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/comment.mjs" status --file <file> --key <KEY> --run <run-id> --phase "<name> <state> head=<sha>"` (it prints `create`), and post its `body` with `notion-create-comment`. Each one carries the run's earlier phases, and `comment.mjs phases` counts each phase once.
 -   `LINK`: `notion-update-page` with `Branch` (the branch URL), `Pull request`, `QA verdict` and, when `sources.notion.project` is set, `Project` set. For each screenshot, one file at a time:
     1. `notion-create-file-upload` with the file name. It returns `upload_url` and `upload_headers`.
     2. Send the file with the helper, one command per file, typed out in full:
