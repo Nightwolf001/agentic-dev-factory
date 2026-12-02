@@ -10,7 +10,8 @@ const SCRIPT = new URL('../scripts/e2e-env.sh', import.meta.url).pathname;
 
 // A fake docker that records every call; `compose ls` lists one df-* project and `config --services` one service.
 // `labels` is what `ps -a --filter label=... --format ...` prints: the owner and worktree labels of the project's first container.
-function fixture(config = {}, { labels = '' } = {}) {
+// `env` adds variables to every run.
+function fixture(config = {}, { labels = '', env: more = {} } = {}) {
 	const base = fs.mkdtempSync(path.join(os.tmpdir(), 'df-e2e-'));
 	const bin = path.join(base, 'bin');
 	const state = path.join(base, 'state');
@@ -36,7 +37,7 @@ esac
 		{ mode: 0o755 },
 	);
 	fs.writeFileSync(path.join(base, 'labels'), labels);
-	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DF_STATE_DIR: state, DF_OWNER_PID: String(process.pid) };
+	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DF_STATE_DIR: state, DF_OWNER_PID: String(process.pid), ...more };
 	const run = (...args) => spawnSync('bash', [SCRIPT, ...args], { env, encoding: 'utf8', cwd: worktree });
 	const log = () => (fs.existsSync(path.join(base, 'docker.log')) ? fs.readFileSync(path.join(base, 'docker.log'), 'utf8') : '');
 	return { base, state, worktree, run, log };
@@ -59,10 +60,19 @@ test('the compose override strips host ports for --ports none and --ports direct
 		['direct', true],
 		['canonical', false],
 	]) {
-		const f = fixture({
-			environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app', webBaseUrl: 'https://login.app.local' },
-		});
-		f.run('up', '--key', 'APP-1', '--ports', ports); // fails at compose build on the fake docker; the override is already written
+		// DF_READY_TIMEOUT=0: the start goes on to wait for the stack, and must not wait for an address this test never serves
+		const f = fixture(
+			{
+				environment: {
+					type: 'compose',
+					composeFile: '.devcontainer/docker-compose.yml',
+					service: 'app',
+					webBaseUrl: 'https://login.app.local',
+				},
+			},
+			{ env: { DF_READY_TIMEOUT: '0', DF_CHECK_INTERVAL: '0' } },
+		);
+		f.run('up', '--key', 'APP-1', '--ports', ports); // the override is written before anything starts
 		const override = fs.readFileSync(path.join(f.worktree, '.dev-factory/compose.override.yml'), 'utf8');
 		assert.equal(override.includes('ports: !reset []'), strips, ports);
 		assert.match(override, /dev-factory: "1"/);
@@ -674,9 +684,15 @@ function deviceFixture(opts = {}) {
 	const f = directFixture(opts.directCfg ?? DIRECT_CFG, opts);
 	const plugin = path.join(f.base, 'plugin');
 	fs.cpSync(ROOT, plugin, { recursive: true, filter: (src) => !/\/(\.git|node_modules|test|docs)(\/|$)/.test(src) });
-	fs.writeFileSync(path.join(plugin, 'scripts/mobile-env.sh'), `#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\nexit ${opts.laneExit ?? 0}\n`, {
-		mode: 0o755,
-	});
+	// `laneStderr`: lines the stub lane prints on its standard error before it exits
+	const stderr = (opts.laneStderr ?? []).map((l) => `echo ${JSON.stringify(l)} >&2\n`).join('');
+	fs.writeFileSync(
+		path.join(plugin, 'scripts/mobile-env.sh'),
+		`#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\n${stderr}exit ${opts.laneExit ?? 0}\n`,
+		{
+			mode: 0o755,
+		},
+	);
 	const run = (...args) => spawnSync('bash', [path.join(plugin, 'scripts/e2e-env.sh'), ...args], { env: f.env, encoding: 'utf8', cwd: f.worktree });
 	const lane = () => (fs.existsSync(path.join(f.base, 'lane.log')) ? fs.readFileSync(path.join(f.base, 'lane.log'), 'utf8') : '');
 	return { ...f, run, lane };
@@ -755,6 +771,46 @@ test('any other lane failure is exit 1, and the teardown stops Metro too', () =>
 	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
 	assert.equal(r.status, 1, r.stderr);
 	assert.match(f.lane(), /^down --worktree /m);
+});
+
+test('a lane refused with 75 (its Metro port held by something it did not start) is not taken down: the sweep could stop that Metro', () => {
+	const f = deviceFixture({ laneExit: 75 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 75, r.stderr);
+	assert.match(r.stderr, /Metro port busy/);
+	assert.match(f.lane(), /^up --worktree /m);
+	assert.doesNotMatch(f.lane(), /^down/m, 'mobile-env.sh down never ran');
+	assert.match(f.log(), /down -v/, 'the stack itself still goes down');
+});
+
+test('a failed lane records its own last log line as the reason, and its output as the tail', () => {
+	const f = deviceFixture({
+		laneExit: 1,
+		laneStderr: [
+			'mobile-env: starting Metro on 8081 from /app',
+			'some tool output',
+			'mobile-env: Metro did not come up (see metro.log)',
+			'trailing noise',
+		],
+	});
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 1, r.stderr);
+	const rec = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	assert.equal(rec.step, 'mobile lane');
+	assert.equal(rec.exitCode, 1);
+	assert.match(rec.reason, /Metro did not come up \(see metro\.log\)/);
+	assert.doesNotMatch(rec.reason, /\n/, 'one line');
+	assert.match(rec.tail, /starting Metro on 8081/);
+	assert.match(rec.tail, /trailing noise/);
+	assert.match(r.stderr, /some tool output/, 'the lane output is still shown as it runs');
+});
+
+test('a DF_CHECK_INTERVAL that is not a whole number of seconds falls back to 5', () => {
+	const f = readyFixture({ codes: ['1', '0'], env: { DF_CHECK_INTERVAL: 'soon' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 0, r.stderr);
+	assert.doesNotMatch(r.stderr, /sleep/);
+	assert.ok(f.count() >= 2, `the check ran again after the pause (${f.count()} runs)`);
 });
 
 test('a direct web start does not look up or record an IP', () => {

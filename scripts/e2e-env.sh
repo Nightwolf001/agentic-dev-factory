@@ -62,7 +62,7 @@ PROCESS_CHECK="$(cfg processCheck)"
 READY_TIMEOUT="${DF_READY_TIMEOUT:-$(cfg readyTimeout)}"; READY_TIMEOUT="${READY_TIMEOUT:-900}"
 # seconds one run of the process check may take (bounded only where a `timeout` command exists), and the pause between runs
 CHECK_TIMEOUT="$(cfg checkTimeout)"; CHECK_TIMEOUT="${CHECK_TIMEOUT:-120}"
-CHECK_INTERVAL="${DF_CHECK_INTERVAL:-5}"
+CHECK_INTERVAL="${DF_CHECK_INTERVAL:-5}"; case "$CHECK_INTERVAL" in ''|*[!0-9]*) CHECK_INTERVAL=5 ;; esac
 # `exec -T [-u user] service` as an array, so a user or service name with an odd character stays one word. Every call also
 # gets </dev/null where it is not meant to read: `exec -T` reads standard input, and a loop over steps feeds it the steps.
 EXEC_ARGS=(exec -T)
@@ -70,7 +70,7 @@ EXEC_ARGS=(exec -T)
 EXEC_ARGS+=("$SERVICE")
 
 # While `up` runs, a failure also leaves .dev-factory/env-failure.json: {step, exitCode, reason, tail}. The pass compares its step
-# and reason to tell a repeated failure from a new one; the last line of the output cannot, as the teardown always prints last.
+# and reason to tell a repeated failure from a new one; the last line of the output cannot, as the teardown often prints last.
 # STEP names the phase, FAIL_CODE the exit code behind the failure (1 when none) and FAIL_TAIL a file whose last lines are the tail.
 UP_RUNNING=0; STEP=""; FAIL_CODE=""; FAIL_TAIL=""; TAIL_LINES=30; SETUP_FAILED=""
 write_failure() { # write_failure STEP CODE REASON [TAILFILE]
@@ -467,25 +467,29 @@ run_setup() {
   done
 }
 
-# mobile_up: the device lane (scripts/mobile-env.sh up). Exit 75 (its Metro port is held) is passed on as a refusal, and 78 (the
-# native build failed: the machine or the build settings, not the ticket) as 78, recorded in env-failure.json, so the pass blocks
-# at once. A lane that fails is stopped again: Metro and what it started would keep their port.
+# mobile_up: the device lane (scripts/mobile-env.sh up). Exit 75 (its Metro port is held by something it did not start) is passed
+# on as a refusal with no `down`: the lane started nothing, gave its claims back itself, and the sweep of `down` could stop that
+# other Metro when it works in this worktree (a person's own). 78 (the native build failed: the machine or the build settings,
+# not the ticket) is passed on as 78, recorded in env-failure.json, so the pass blocks at once. Any other lane that fails is
+# stopped again (Metro and what it started would keep their port), and its last `mobile-env:` line is the reason recorded.
 LANE_STARTED=0
 mobile_down() { if [ "$LANE_STARTED" = 1 ]; then bash "$SELF_DIR/mobile-env.sh" down --worktree "$WORKTREE"; LANE_STARTED=0; fi; return 0; }
 mobile_up() {
-  local rc=0
+  local rc=0 out="$RUN_DIR/mobile-lane.out" last
   LANE_STARTED=1
-  ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || rc=$?
+  # the lane's standard error is shown as it runs and kept for the failure record; its standard output stays standard output
+  { ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) 2>&1 1>&3 | tee "$out" >&2; rc="${PIPESTATUS[0]}"; } 3>&1
   [ "$rc" = 0 ] && return 0
+  if [ "$rc" = 75 ]; then LANE_STARTED=0; refuse "Metro port busy"; fi
   mobile_down
-  [ "$rc" = 75 ] && refuse "Metro port busy"
   if [ "$rc" = 78 ]; then
     local reason="native build failed: a problem with this machine's toolchain or the build settings, not the ticket"
     log "$reason"
-    write_failure "mobile lane" 78 "$reason" ""
+    write_failure "mobile lane" 78 "$reason" "$out"
     exit 78
   fi
-  FAIL_CODE="$rc"; die "mobile lane failed ($(exit_meaning "$rc"))"
+  last="$(grep '^mobile-env: ' "$out" 2>/dev/null | tail -n 1 | sed 's/^mobile-env: //' | tr -d '\r' | cut -c1-300)"
+  FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "mobile lane failed ($(exit_meaning "$rc"))${last:+: $last}"
 }
 
 do_up_remote() {
