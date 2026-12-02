@@ -12,7 +12,10 @@
 //          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
 //   qa.mjs show    --run N
-//   qa.mjs review record --axis spec|standards --head SHA --summary TEXT --findings JSON   only as the reviewer run.json names for that axis
+//   qa.mjs review record --axis spec|standards|data|infra|security|peer --head SHA --summary TEXT --findings JSON   only as the reviewer
+//                                                run.json names for that axis; peer only in the recheck stage, after find and verify
+//   qa.mjs review skip --axis peer --head SHA --reason TEXT   the scheduler's record that the peer step did not run (its prompts could
+//                                                not be read); refused to every factory agent by the guard
 //   qa.mjs review status [--head SHA]
 //   qa.mjs review stage --stage find|verify --head SHA --findings JSON   the peer step's first two stages (review.peer), only as the
 //                                                peer reviewer run.json names for that stage; once per commit, verify after find
@@ -693,7 +696,9 @@ export function markNa({ root, key, profile, reason, base = baseFor(root) }) {
 export const AXES = ['spec', 'standards'];
 // Extra steps that run after standards when the diff touches matching paths (config review.specialistAxes).
 export const SPECIALIST_AXES = ['data', 'infra', 'security'];
-const ALL_AXES = [...AXES, ...SPECIALIST_AXES];
+// The peer step (review.peer) runs after them and is its own axis, never a specialist one: nothing in the diff triggers it.
+export const PEER_AXIS = 'peer';
+const ALL_AXES = [...AXES, ...SPECIALIST_AXES, PEER_AXIS];
 
 export function triggeredAxes({ root, head, specialistAxes = {}, base = baseFor(root) }) {
 	let files;
@@ -731,7 +736,7 @@ export function parseFindings(raw) {
 const countBy = (findings) => Object.fromEntries(SEVERITIES.map((sv) => [sv.toLowerCase(), findings.filter((f) => f.severity === sv).length]));
 const blocking = (c) => c.critical + c.high;
 
-export function reviewRecord({ root, axis, head, summary, findings, by = null, base = baseFor(root) }) {
+export function reviewRecord({ root, axis, head, summary, findings, by = null, stage = null, specialistAxes = {}, base = baseFor(root) }) {
 	if (!ALL_AXES.includes(axis)) throw new QaError(`--axis must be one of ${ALL_AXES.join(', ')}`);
 	const full = git(root, 'rev-parse', 'HEAD');
 	if (!head || !(full.startsWith(head) || head.startsWith(full)))
@@ -739,7 +744,8 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, b
 	if (!summary || summary.trim().length < 20) throw new QaError('summary needs at least 20 characters describing what was checked');
 	const dirty = dirtyFiles(root);
 	if (dirty.length) throw new QaError(`working tree is not clean, review reads committed code: ${dirty.slice(0, 5).join(', ')}`);
-	const list = parseFindings(findings);
+	let list = parseFindings(findings);
+	if (axis === PEER_AXIS) list = peerFindings({ root, full, list, stage, specialistAxes, base });
 	if (SPECIALIST_AXES.includes(axis)) {
 		// a record made before a merge of the base stands for the same change (see diffHash), so it counts here too
 		const std = reviewAt(root, full, 'standards', base);
@@ -769,8 +775,63 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, b
 		round: heads.size,
 		by,
 		summary: summary.trim(),
-		counts: countBy(list),
+		// a peer record counts its confirmed findings only, so every reader of counts (blocking, the learnings rule, the run record)
+		// treats an unconfirmed claim as the note it is; the unconfirmed ones are counted beside them
+		counts: countBy(axis === PEER_AXIS ? list.filter((f) => f.confirmed) : list),
+		...(axis === PEER_AXIS ? { unconfirmed: countBy(list.filter((f) => !f.confirmed)) } : {}),
 		findings: list,
+		at: new Date().toISOString(),
+	};
+	writeJson(reviewFile(root, full, axis), record);
+	return record;
+}
+
+// The peer record's checks and findings: made in the recheck stage, after the find and verify stages at this commit and after every
+// earlier step is clean. A finding is confirmed only when it says so and cites runs that all exist in this commit's run log; any other
+// is kept, unconfirmed, with the reason.
+function peerFindings({ root, full, list, stage, specialistAxes, base }) {
+	if (stage !== 'recheck') throw new QaError(`a peer record is made only in the recheck stage (run.json stage ${stage ?? 'none'})`);
+	for (const s of PEER_STAGE_FILES)
+		if (!fs.existsSync(peerStageFile(root, full, s))) throw new QaError(`the peer ${s} stage has not been recorded at this commit`);
+	for (const prior of [...AXES, ...triggeredAxes({ root, head: full, specialistAxes, base })]) {
+		const r = reviewAt(root, full, prior, base);
+		if (!r) throw new QaError(`the ${prior} step has not been recorded at this commit; the peer step comes after it`);
+		if (blocking(r.record.counts) > 0)
+			throw new QaError(`the ${prior} step has open Critical or High findings at this commit; fix them before the peer step`);
+	}
+	const ran = new Set(
+		peerRuns(root, full)
+			.filter((r) => r.head === full)
+			.map((r) => r.id),
+	);
+	return list.map((f) => {
+		const runs = Array.isArray(f.runs) ? f.runs.filter((n) => Number.isInteger(n)) : [];
+		if (f.confirmed !== true) return { ...f, confirmed: false, runs };
+		if (runs.length && runs.every((n) => ran.has(n))) return { ...f, confirmed: true, runs };
+		return { ...f, confirmed: false, runs, unconfirmedWhy: 'marked confirmed but cites no run made at this commit through qa.mjs review run' };
+	});
+}
+
+export const MIN_SKIP_REASON_CHARS = 20;
+
+// The scheduler's record that the peer step did not run at this commit (its prompts could not be read): it stands in for the peer record,
+// and verify accepts it only as the scheduler's, with a reason. A factory agent is refused the command (scripts/guard-lib.mjs).
+export function reviewSkip({ root, axis, head, reason, base = baseFor(root) }) {
+	if (axis !== PEER_AXIS) throw new QaError('only the peer step can be skipped (--axis peer)');
+	const full = atHead(root, head);
+	if (typeof reason !== 'string' || reason.trim().length < MIN_SKIP_REASON_CHARS)
+		throw new QaError(`a skip needs a reason of at least ${MIN_SKIP_REASON_CHARS} characters saying why the peer step did not run`);
+	if (fs.existsSync(reviewFile(root, full, axis))) throw new QaError('a peer record already exists at this commit');
+	const record = {
+		axis,
+		head: full,
+		diffHash: diffHash(root, full, base),
+		by: 'scheduler',
+		skipped: true,
+		reason: reason.trim(),
+		summary: `skipped: ${reason.trim()}`,
+		counts: countBy([]),
+		findings: [],
 		at: new Date().toISOString(),
 	};
 	writeJson(reviewFile(root, full, axis), record);
@@ -793,7 +854,7 @@ function reviewAt(root, head, axis, base) {
 	return older.length ? { record: older[0], carriedFrom: older[0].head } : null;
 }
 
-export function reviewStatus({ root, head, specialistAxes = {}, base = baseFor(root) }) {
+export function reviewStatus({ root, head, specialistAxes = {}, peer = null, base = baseFor(root) }) {
 	const full = head ?? git(root, 'rev-parse', 'HEAD');
 	const triggered = triggeredAxes({ root, head: full, specialistAxes, base });
 	const out = { head: full, rounds: 0, triggered, axes: {} };
@@ -805,8 +866,11 @@ export function reviewStatus({ root, head, specialistAxes = {}, base = baseFor(r
 				.filter((f) => f.endsWith('-spec.json'))
 				.map((f) => f.split('-')[0]),
 		).size;
-	const required = [...AXES, ...triggered];
+	// the peer step is required only when the owner turned it on; off, a peer record is ignored as if it were not there
+	const peerOn = peer?.enabled === true;
+	const required = [...AXES, ...triggered, ...(peerOn ? [PEER_AXIS] : [])];
 	for (const axis of ALL_AXES) {
+		if (axis === PEER_AXIS && !peerOn) continue;
 		const found = reviewAt(root, full, axis, base);
 		if (!required.includes(axis) && !found) continue;
 		if (!found) {
@@ -820,6 +884,7 @@ export function reviewStatus({ root, head, specialistAxes = {}, base = baseFor(r
 			by: r.by ?? null,
 			at: r.at,
 			...(found.carriedFrom ? { carriedFrom: found.carriedFrom } : {}),
+			...(r.skipped ? { skipped: true, reason: r.reason ?? null } : {}),
 		};
 	}
 	out.clean = required.every((a) => out.axes[a] && out.axes[a].blocking === 0);
@@ -830,7 +895,6 @@ export function reviewStatus({ root, head, specialistAxes = {}, base = baseFor(r
 // One more axis after the specialist steps, made by three fresh reviewers in turn (scripts/peer-lib.mjs): `find` lists claims, `verify`
 // runs each claim's command through reviewRun and says whether the run shows it, `recheck` records the axis. The first two write their
 // output here, so the reviewer keeps no Write tool and .dev-factory/review/ stays guarded from every agent's own edits.
-export const PEER_AXIS = 'peer';
 const PEER_STAGE_FILES = ['find', 'verify'];
 // A claim's command is stopped after this long. Below the longest shell call an agent can make (ten minutes), so this limit is the one
 // that fires and the run is logged as timed out instead of the call being cut off from outside.
@@ -1116,6 +1180,7 @@ export function verify({
 	noAttribution = false,
 	headName = 'the PR head',
 	prTitle,
+	peer = null,
 }) {
 	if (!head) throw new QaError('verify needs --head');
 	// a draft opened for a blocked task (blocked.publishPartial) is not a finished PR, whatever its QA says
@@ -1161,12 +1226,21 @@ export function verify({
 		if (!fs.existsSync(f)) problems.push(`evidence missing: ${e.file}`);
 		else if (sha256(f) !== e.sha256) problems.push(`evidence changed since recorded: ${e.file}`);
 	}
+	let peerSkipped = null;
 	if (requireReview) {
-		const st = reviewStatus({ root, head: carriedFrom ? full : manifest.head, specialistAxes, base });
-		for (const axis of [...AXES, ...st.triggered]) {
-			if (!st.axes[axis]) problems.push(`review step ${axis} is not recorded at ${st.head.slice(0, 9)}`);
-			else if (st.axes[axis].by !== 'reviewer') problems.push(`review step ${axis} was not recorded by a reviewer agent`);
-			else if (st.axes[axis].blocking > 0) problems.push(`review step ${axis} has ${st.axes[axis].blocking} open Critical or High finding(s)`);
+		const peerOn = peer?.enabled === true;
+		const st = reviewStatus({ root, head: carriedFrom ? full : manifest.head, specialistAxes, base, peer: peerOn ? peer : null });
+		for (const axis of [...AXES, ...st.triggered, ...(peerOn ? [PEER_AXIS] : [])]) {
+			const a = st.axes[axis];
+			if (!a) problems.push(`review step ${axis} is not recorded at ${st.head.slice(0, 9)}`);
+			else if (a.skipped) {
+				// only the peer step is ever skipped, and only by the scheduler, saying why
+				if (axis !== PEER_AXIS || a.by !== 'scheduler') problems.push(`review step ${axis} was skipped, and only the scheduler skips it`);
+				else if (String(a.reason ?? '').trim().length < MIN_SKIP_REASON_CHARS)
+					problems.push(`review step ${axis} was skipped without a reason`);
+				else peerSkipped = a.reason;
+			} else if (a.by !== 'reviewer') problems.push(`review step ${axis} was not recorded by a reviewer agent`);
+			else if (a.blocking > 0) problems.push(`review step ${axis} has ${a.blocking} open Critical or High finding(s)`);
 		}
 	}
 	if (noAttribution) problems.push(...attributionProblems(root, carriedFrom ? full : manifest.head, base));
@@ -1177,6 +1251,7 @@ export function verify({
 		head: manifest.head,
 		...(manifest.cases ? { caseSummary: manifest.caseSummary ?? caseSummary(manifest.cases) } : {}),
 		...(carriedFrom ? { carriedFrom, prHead: full } : {}),
+		...(peerSkipped ? { peerSkipped } : {}),
 	};
 }
 
@@ -1441,6 +1516,7 @@ async function main() {
 					specialistAxes: settings.review?.specialistAxes,
 					noAttribution: settings.git?.agentAttribution !== true,
 					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
+					peer: settings.review?.peer,
 				});
 				break;
 			}
@@ -1458,8 +1534,18 @@ async function main() {
 					const run = requireRole(root, 'reviewer', `for the ${a.axis} axis records a review`);
 					if (run.axis !== a.axis)
 						throw new QaError(`only the ${a.axis} reviewer records a ${a.axis} review (run.json axis ${run.axis ?? 'none'})`);
-					result = reviewRecord({ root, axis: a.axis, head: a.head, summary: a.summary, findings: a.findings, by: run.role });
-				} else if (a._[0] === 'status') result = reviewStatus({ root, head: a.head, specialistAxes });
+					result = reviewRecord({
+						root,
+						axis: a.axis,
+						head: a.head,
+						summary: a.summary,
+						findings: a.findings,
+						by: run.role,
+						stage: run.stage ?? null,
+						specialistAxes,
+					});
+				} else if (a._[0] === 'status') result = reviewStatus({ root, head: a.head, specialistAxes, peer: cfg().review?.peer });
+				else if (a._[0] === 'skip') result = reviewSkip({ root, axis: a.axis, head: a.head, reason: a.reason });
 				else if (a._[0] === 'stage') {
 					const run = requirePeer(root, 'records a peer stage');
 					if (run.stage !== a.stage)
@@ -1479,7 +1565,7 @@ async function main() {
 						secrets: qaSecrets(root),
 						ctx: { key: run.key, branch: run.branch },
 					});
-				} else throw new QaError('usage: qa.mjs review record|status|stage|run');
+				} else throw new QaError('usage: qa.mjs review record|status|stage|run|skip');
 				break;
 			}
 			case 'ticket': {

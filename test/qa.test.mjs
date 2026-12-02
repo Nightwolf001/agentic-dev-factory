@@ -2108,3 +2108,179 @@ test('review run is refused in the find stage, and a non-reviewer or a reviewer 
 		assert.match(run().stderr, /only the (reviewer the scheduler dispatched|peer reviewer)/);
 	}
 });
+
+// ---- the peer step: only the re-check records, only a confirmed High blocks, only the scheduler skips ----
+import { reviewSkip } from '../bin/qa.mjs';
+
+const PEER_ON = { enabled: true, promptsFrom: null };
+const PEER_SUMMARY = 'Re-read every confirmed claim against the code and its run log';
+// spec and standards clean, then the find and verify stages, with the verdicts given; returns the head
+async function peerReady(root, verdicts = [], { run = true } = {}) {
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	if (run) await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(verdicts) });
+	return h;
+}
+const peerRecord = (root, h, findings, stage = 'recheck') =>
+	reviewRecord({ root, axis: 'peer', head: h, summary: PEER_SUMMARY, findings: JSON.stringify(findings), stage });
+
+test('a peer record in the find or verify stage is refused', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root);
+	for (const stage of ['find', 'verify', null]) refused(() => peerRecord(root, h, [], stage), /a peer record is made only in the recheck stage/);
+	assert.equal(peerRecord(root, h, []).axis, 'peer');
+});
+
+test('a peer record without the verify file is refused, and the earlier steps must be clean first', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	refused(() => peerRecord(root, h, []), /the peer find stage has not been recorded at this commit/);
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	refused(() => peerRecord(root, h, []), /the peer verify stage has not been recorded at this commit/);
+	reviewStage({ root, stage: 'verify', head: h, findings: '[]' });
+	refused(() => peerRecord(root, h, []), /the spec step has not been recorded at this commit/);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: JSON.stringify([{ ...CLAIM[0], severity: 'High' }]) });
+	refused(() => peerRecord(root, h, []), /the standards step has open Critical or High findings/);
+});
+
+test('an unconfirmed High does not block', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root, [{ ...CLAIM[0], confirmed: false, runs: [1] }]);
+	const r = peerRecord(root, h, [{ ...CLAIM[0], confirmed: false, runs: [1] }]);
+	assert.deepEqual(r.counts, { critical: 0, high: 0, medium: 0, low: 0 });
+	assert.deepEqual(r.unconfirmed, { critical: 0, high: 1, medium: 0, low: 0 });
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer.blocking, 0);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+});
+
+test('a confirmed High citing a run made at this head blocks, and so does a confirmed Critical', async () => {
+	for (const severity of ['High', 'Critical']) {
+		const root = peerRepo('verify');
+		const finding = { ...CLAIM[0], severity, confirmed: true, runs: [1] };
+		const h = await peerReady(root, [finding]);
+		const r = peerRecord(root, h, [finding]);
+		assert.equal(r.findings[0].confirmed, true);
+		assert.equal(r.counts[severity.toLowerCase()], 1);
+		const st = reviewStatus({ root, peer: PEER_ON });
+		assert.equal(st.axes.peer.blocking, 1);
+		assert.equal(st.clean, false);
+		refused(() => verify({ root, head: h, run: passedRun(root), requireReview: true, peer: PEER_ON }), /review step peer has 1 open/);
+	}
+});
+
+test('a confirmed High citing a missing run id, a run of another commit or no run at all is stored unconfirmed and does not block', async () => {
+	const root = peerRepo('verify');
+	await reviewRun({ root, head: head(root), argv: ['ls'] }); // run 1, made at the commit before the next one
+	fs.writeFileSync(path.join(root, 'b.js'), 'export const b = 2;\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'next');
+	const cites = [[9], [1, 9], [], undefined, 'x'];
+	const findings = cites.map((runs) => ({ ...CLAIM[0], confirmed: true, runs }));
+	const h = await peerReady(root, [], { run: false });
+	const r = peerRecord(root, h, findings);
+	assert.deepEqual(
+		r.findings.map((f) => f.confirmed),
+		cites.map(() => false),
+	);
+	assert.match(r.findings[0].unconfirmedWhy, /cites no run made at this commit/);
+	assert.equal(r.counts.high, 0);
+	assert.equal(r.unconfirmed.high, cites.length);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+});
+
+test('with review.peer.enabled off verify and review status do not ask for a peer record', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	for (const peer of [undefined, null, {}, { enabled: false, promptsFrom: null }]) {
+		const out = verify({ root, head: h, run, requireReview: true, peer });
+		assert.deepEqual(out, verify({ root, head: h, run, requireReview: true }));
+		assert.equal(out.peerSkipped, undefined);
+		const st = reviewStatus({ root, peer });
+		assert.deepEqual(st, reviewStatus({ root }));
+		assert.equal('peer' in st.axes, false);
+		assert.equal(st.clean, true);
+	}
+});
+
+test('with it on verify fails without one and passes with a scheduler skip that gives a reason', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /review step peer is not recorded/);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, false);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null);
+	refused(() => reviewSkip({ root, axis: 'peer', head: h, reason: 'too short' }), /at least 20 characters/);
+	refused(() => reviewSkip({ root, axis: 'spec', head: h, reason: 'the peer prompts folder is missing verify.md' }), /only the peer step/);
+	refused(
+		() => reviewSkip({ root, axis: 'peer', head: 'deadbeef', reason: 'the peer prompts folder is missing verify.md' }),
+		/not the current HEAD/,
+	);
+	const skip = reviewSkip({ root, axis: 'peer', head: h, reason: 'review.peer.promptsFrom prompts: verify.md is missing' });
+	assert.equal(skip.skipped, true);
+	assert.equal(skip.by, 'scheduler');
+	const out = verify({ root, head: h, run, requireReview: true, peer: PEER_ON });
+	assert.equal(out.ok, true);
+	assert.equal(out.peerSkipped, 'review.peer.promptsFrom prompts: verify.md is missing');
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer.skipped, true);
+});
+
+test('a skip record written by a reviewer, or a skip with a short reason, is not accepted by verify', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	const file = path.join(root, '.dev-factory', 'review', `${h}-peer.json`);
+	const forged = (o) =>
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				axis: 'peer',
+				head: h,
+				skipped: true,
+				counts: { critical: 0, high: 0, medium: 0, low: 0 },
+				findings: [],
+				at: new Date().toISOString(),
+				...o,
+			}),
+		);
+	forged({ by: 'reviewer', reason: 'the reviewer decided the peer step is not needed' });
+	refused(
+		() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }),
+		/review step peer was skipped, and only the scheduler skips it/,
+	);
+	forged({ by: 'scheduler', reason: 'short' });
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /review step peer was skipped without a reason/);
+	// a skip at another head is never taken for this one
+	refused(
+		() => reviewSkip({ root, axis: 'peer', head: h, reason: 'the scheduler skips it again here please' }),
+		/a peer record already exists at this commit/,
+	);
+});
+
+test('the CLI records a peer review only in the recheck stage and passes the peer setting to review status', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root);
+	// the base the diff is read against: without one every configured specialist step would be required first
+	const env = { ...process.env, DF_STATE_DIR: path.join(root, 'state'), DF_BASE_REF: 'HEAD~1' };
+	const cli = (...args) => spawnSync('node', [QA, 'review', ...args, '--worktree', root], { encoding: 'utf8', env });
+	const rec = () => cli('record', '--axis', 'peer', '--head', h, '--summary', PEER_SUMMARY, '--findings', '[]');
+	assert.match(rec().stderr, /a peer record is made only in the recheck stage \(run\.json stage verify\)/);
+	peerStage(root, 'recheck');
+	const ok = rec();
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).by, 'reviewer');
+	const off = JSON.parse(cli('status').stdout);
+	assert.equal(off.clean, true);
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory', 'config.json'), JSON.stringify({ review: { peer: { enabled: true } } }));
+	const on = spawnSync('node', [QA, 'review', 'status', '--worktree', root], { encoding: 'utf8', env, cwd: root });
+	assert.equal(JSON.parse(on.stdout).axes.peer.by, 'reviewer');
+});
