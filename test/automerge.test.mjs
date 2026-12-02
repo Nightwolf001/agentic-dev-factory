@@ -415,3 +415,9 @@ test('mergeArgs throws for anything it must not build', () => {
 test('EXIT carries the documented codes', () => {
 	assert.deepEqual(EXIT, { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 });
 });
+
+test('a decisions heading written in bold is caught too', () => {
+	for (const body of ['Summary\n\n**Decisions made without a person**\n\n- chose X', '__Decisions made without a person:__\n- X'])
+		assert.equal(decide(withPr({ body })).action, 'refused', body);
+	assert.equal(decide(withPr({ body: 'We discussed decisions made without a person in the thread.' })).action, 'merge', 'prose is not a heading');
+});

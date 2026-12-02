@@ -46,16 +46,21 @@ export function uploadName({ key, run, name }) {
 	return prefix + head + hash + tail;
 }
 
-// What a file shows a person: `<case>: <the case's assertion>`, one line
-const showsLine = (c, slug) =>
-	`${slug}: ${
-		String(c?.assertion ?? '')
-			.replace(/\s+/g, ' ')
-			.trim() || 'no assertion recorded'
-	}`.slice(0, 300);
+// What a file shows a person: `<case>: <the case's assertion>`, one line, redacted before it is cut (a secret across the cut would
+// otherwise survive as a prefix no rule recognises)
+export const MAX_SHOWS = 300;
+const showsLine = (c, slug, red) =>
+	red(
+		`${slug}: ${
+			String(c?.assertion ?? '')
+				.replace(/\s+/g, ' ')
+				.trim() || 'no assertion recorded'
+		}`,
+	).slice(0, MAX_SHOWS);
 
 // -> { attach: [{ name, upload, file, bytes, type, case, step, shows }], skipped: [{ name, bytes, why }], problems: [] }
-export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB }) {
+export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB, secrets = [], patterns = [] }) {
+	const red = (t) => redactText(t, { secrets, extraPatterns: patterns }).text;
 	const manifestFile = path.join(root, '.dev-factory', 'qa', `run-${run}.json`);
 	if (!fs.existsSync(manifestFile)) throw new Error(`no QA run ${run} in ${root}`);
 	const m = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
@@ -99,6 +104,7 @@ export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB }) {
 		const shows = showsLine(
 			(m.cases ?? []).find((c) => c.slug === e.case),
 			e.case ?? name,
+			red,
 		);
 		out.attach.push({ name, upload, file: real, bytes, type: e.type ?? 'image', case: e.case, step: e.step ?? null, shows });
 	}

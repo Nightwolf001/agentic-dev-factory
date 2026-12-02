@@ -60,7 +60,8 @@ export function decide(input = {}) {
 	const labelled = via === 'label';
 	const body = String(pr.body ?? '');
 	const stack = /stacked on PR #(\d+)/i.exec(body);
-	const decided = /^#{1,6}\s*decisions made without a person\b/im.test(body) || Number(input.decisions) > 0;
+	// the heading as markdown (## ...) or as a bold line (**...** or __...__)
+	const decided = /^\s*(?:#{1,6}\s*|\*\*\s*|__\s*)decisions made without a person\b/im.test(body) || Number(input.decisions) > 0;
 	const allowDecisions = cfg.autoMerge.allowDecisions === true;
 
 	const refused = [];

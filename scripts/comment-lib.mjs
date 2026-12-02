@@ -458,6 +458,10 @@ export function findFixRequest(comments, { fixComment = 'dev-factory fix', prOpe
 // lines are read from the typed form (`Chose:`, `Why:`, `Follow-up:` lines) or, for comments written before it, from the one-line
 // form `[dev-factory] decision: <reason>. Chose: <option>. Why: <reason>. Follow-up: <option>`. A decision marker with neither form
 // is not a decision this reads.
+// How many decisions the task carries, for caps.maxDecisions: every comment whose marker is `decision`, read or not, so a
+// malformed one still counts toward the cap
+export const decisionCount = (comments) => (comments ?? []).filter((c) => markerOf(c?.body)?.key === 'decision').length;
+
 const OLD_DECISION = /\bChose:\s*(.*?)\.?\s+Why:\s*(.*?)\.?\s+Follow-up:\s*(.*?)\.?\s*$/i;
 export function parseDecisions(comments) {
 	const out = [];

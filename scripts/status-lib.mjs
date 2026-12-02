@@ -200,7 +200,8 @@ export function updateStatus(comments, { key, runId, phase, sections = {}, maxBo
 	const body = statusBody({
 		key,
 		runId,
-		phases: [...(prev?.phases ?? []), { text: phase }],
+		// the newest phase again (a second STATUS that adds the sections) is not a second phase line
+		phases: prev?.phases?.at(-1)?.text === String(phase).trim() ? prev.phases : [...(prev?.phases ?? []), { text: phase }],
 		sections: merged,
 		omitted: prev?.omitted ?? 0,
 		maxBody,

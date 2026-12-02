@@ -12,7 +12,8 @@
 //                                                                    a decision an agent made, as Chose/Why/Follow-up lines; the file
 //                                                                    is JSON {option, why, followup}, so an agent's words stay out of
 //                                                                    any command line (also for compose --format html and compose-adf)
-//   comment.mjs decisions --file COMMENTS.json                       the decisions on the task, oldest first: [{option, why, followup, id}]
+//   comment.mjs decisions --file COMMENTS.json [--count]             the decisions on the task, oldest first: [{option, why, followup, id}];
+//                                                                    --count prints how many decision markers there are (the cap's count)
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
 //   comment.mjs fix --file COMMENTS.json [--pr-open true]            the fix request on the ticket, or null
 //   comment.mjs status --file COMMENTS.json --key K --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
@@ -27,7 +28,7 @@
 //   comment.mjs phases --file COMMENTS.json                          every phase on the task, oldest first: [{text, runId, commentId}]
 import fs from 'node:fs';
 import { get, load } from './config.mjs';
-import { compose, composeAdf, composeHtml, findFixRequest, findReplies, linkify, parseDecisions, renderHtml } from './comment-lib.mjs';
+import { compose, composeAdf, composeHtml, decisionCount, findFixRequest, findReplies, linkify, parseDecisions, renderHtml } from './comment-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { SECTIONS, phaseHistory, scrubSections, updateStatus } from './status-lib.mjs';
 
@@ -189,7 +190,8 @@ if (isMain(import.meta.url)) {
 			const next = updateStatus(JSON.parse(fs.readFileSync(file, 'utf8')), { key, runId, phase, sections, finish, maxBody: limit, self });
 			console.log(JSON.stringify({ action: next.action, id: next.id, body: next.body }));
 		} else if (cmd === 'decisions') {
-			console.log(JSON.stringify(parseDecisions(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
+			const comments = JSON.parse(fs.readFileSync(val('file'), 'utf8'));
+			console.log(argv.includes('--count') ? String(decisionCount(comments)) : JSON.stringify(parseDecisions(comments), null, 2));
 		} else if (cmd === 'phases') {
 			console.log(JSON.stringify(phaseHistory(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
 		} else

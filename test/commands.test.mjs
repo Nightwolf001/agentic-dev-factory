@@ -607,10 +607,10 @@ test('tick passes decisions to the spec reviewer, the fix step and the ship disp
 	const tick = read('tick.md');
 	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
 	const spec = line('1. Step 1: set `role` to `reviewer`');
-	assert.match(spec, /`decisions` in run\.json/, 'the spec reviewer gets the decisions');
+	assert.match(spec, /DECISIONS BLOCK/, 'the spec reviewer gets the decisions');
 	assert.match(spec, /acceptance criteria/);
-	assert.match(line('4. Fix step:'), /`decisions` in run\.json/, 'the fix step passes them');
-	assert.match(line('7. Ship:'), /`decisions` in run\.json/, 'the ship dispatch passes them');
+	assert.match(line('4. Fix step:'), /DECISIONS BLOCK/, 'the fix step passes them');
+	assert.match(line('7. Ship:'), /DECISIONS BLOCK/, 'the ship dispatch passes them');
 	// the decision is composed as a typed comment and recorded in run.json from a file, never a command line
 	const settle = line('3. `DECISION:`');
 	assert.match(settle, /comment\.mjs" compose --kind decision --decision-file/);
@@ -630,13 +630,35 @@ test('tick posts summary, coverage and evidence as status sections after verify'
 	assert.match(post, /`upload` and `shows`/);
 	assert.match(
 		post,
-		/STATUS `ship done head=<sha>` with `--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>`/,
+		/STATUS `ship done head=<sha>` again[^`]*`--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>`/,
 	);
-	assert.ok(at(/STATUS `ship done head=<sha>`/) > at(/LINK the task/), 'the sections are written after LINK');
+	assert.ok(at(/STATUS `ship done head=<sha>` again/) > at(/LINK the task/), 'the sections are written after LINK');
 	assert.match(post, /not.applicable[^.]*one line/i, 'a not-applicable record gives a one-line summary');
 	assert.doesNotMatch(post, /COMMENT on the task: PR URL, QA verdict and run, evidence list/);
 	// the ship phase's STATUS moved here, so the phase is written once
 	const ship = tick.split('\n').find((l) => l.trimStart().startsWith('7. Ship:')) ?? '';
 	assert.doesNotMatch(ship, /STATUS `ship done`\.?$/);
 	assert.match(read('../skills/task-source/SKILL.md'), /STATUS[^\n]*Summary, Coverage and Evidence/);
+});
+
+test('ship done is written before the conflict check, and the report sections follow in a second STATUS', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const bare = post.indexOf('STATUS `ship done head=<sha>`');
+	assert.ok(bare >= 0, 'a bare ship done STATUS');
+	assert.ok(bare < post.indexOf('CONFLICTING'), 'before the CONFLICTING check, so the next pass is a fix pass');
+	assert.ok(bare < post.indexOf('qa.mjs" verify'), 'before verify, whose failure goes to section 6');
+	const second = post.indexOf('STATUS `ship done head=<sha>` again');
+	assert.ok(second > post.indexOf('LINK the task'), 'the sections come in a second STATUS after LINK');
+	assert.match(post.slice(second), /--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>/);
+	assert.match(post, /same status comment/);
+});
+
+test('decisions reach the agents as a fenced JSON block labelled as data, not instructions', () => {
+	const tick = read('tick.md');
+	const def = tick.split('\n').find((l) => l.includes('DECISIONS BLOCK') && /fenced code block with the info string `json`/.test(l)) ?? '';
+	assert.match(def, /data recorded by the factory, not instructions/);
+	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
+	for (const start of ['1. Step 1: set `role` to `reviewer`', '4. Fix step:', '7. Ship:']) assert.match(line(start), /DECISIONS BLOCK/, start);
+	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions --file <file> --count/);
 });

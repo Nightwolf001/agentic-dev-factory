@@ -11,6 +11,7 @@ import {
 	compose,
 	composeAdf,
 	composeHtml,
+	decisionCount,
 	defang,
 	findFixRequest,
 	findReplies,
@@ -823,4 +824,20 @@ test('comment.mjs status refuses a section file the scrub rule refuses, and pass
 	const base = ['status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'build done'];
 	assert.equal(JSON.parse(run(...base).stdout).action, 'edit');
 	assert.equal(JSON.parse(run(...base, '--self', 'factory-acc').stdout).action, 'create');
+});
+
+test('the decision count for the cap counts every decision marker, a malformed one too', () => {
+	const comments = [
+		{ id: '1', body: compose({ kind: 'decision', decision: DECISION }) },
+		{ id: '2', body: '[dev-factory] decision: something with no Chose line' },
+		{ id: '3', body: '[dev-factory] phase: build done' },
+	];
+	assert.equal(decisionCount(comments), 2);
+	assert.equal(parseDecisions(comments).length, 1);
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-dc-')), 'c.json');
+	fs.writeFileSync(f, JSON.stringify(comments));
+	const r = spawnSync(process.execPath, [bin, 'decisions', '--file', f, '--count'], { encoding: 'utf8' });
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stdout.trim(), '2');
 });

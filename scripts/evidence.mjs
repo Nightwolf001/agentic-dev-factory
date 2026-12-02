@@ -14,7 +14,6 @@ import { baseFor, repoRoot } from '../bin/qa.mjs';
 import { get, load } from './config.mjs';
 import { DEFAULT_MAX_MB, diffDigest, listEvidence, runDir, summaryText, uploadName } from './evidence-lib.mjs';
 import { isMain } from './is-main.mjs';
-import { redactText } from './scrub-lib.mjs';
 
 export function plan({ root, run, base, maxMb, cfg = load(), env = process.env }) {
 	const limit = maxMb ?? get('evidence.maxAttachmentMb', { config: cfg }) ?? DEFAULT_MAX_MB;
@@ -27,17 +26,16 @@ export function plan({ root, run, base, maxMb, cfg = load(), env = process.env }
 	} catch {
 		/* no environment record */
 	}
-	const listing = listEvidence({ root, run, maxMb: limit });
+	const listing = listEvidence({ root, run, maxMb: limit, secrets, patterns });
 	const digest = diffDigest({ root, base, secrets, patterns });
 	const text = summaryText({ root, run, listing, digest, secrets, patterns });
 	const file = path.join(runDir(root, listing.key, run), 'summary.md');
 	fs.mkdirSync(path.dirname(file), { recursive: true }); // a run with no evidence has no folder yet
 	fs.writeFileSync(file, text);
-	const red = (t) => redactText(t, { secrets, extraPatterns: patterns }).text;
 	return {
 		...listing,
 		attach: [
-			...listing.attach.map(({ file: _f, shows, ...a }) => ({ ...a, shows: red(shows) })),
+			...listing.attach.map(({ file: _f, ...a }) => a),
 			{
 				name: 'summary.md',
 				upload: uploadName({ key: listing.key, run, name: 'summary.md' }),

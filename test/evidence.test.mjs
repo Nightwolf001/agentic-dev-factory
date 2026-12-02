@@ -320,3 +320,16 @@ test('the summary and evidence sections the tick writes from a plan pass the sta
 		delete process.env.QA_ACCT_PASSWORD;
 	}
 });
+
+test('a shows line is redacted before it is cut, so a secret across the cut does not survive as a prefix', () => {
+	const f = finished();
+	const m = JSON.parse(fs.readFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), 'utf8'));
+	m.cases[0].assertion = `${'x'.repeat(270)} token sk_live_abcdefghijklmnop1234 end`;
+	fs.writeFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), JSON.stringify(m));
+	const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+	const shows = p.attach.find((a) => a.name === 'login-1.png').shows;
+	assert.ok(shows.length <= 300, String(shows.length));
+	assert.doesNotMatch(shows, /sk_live|abcdefghij/);
+	const text = fs.readFileSync(path.join(f.root, p.summary), 'utf8');
+	assert.doesNotMatch(text, /sk_live|abcdefghij/);
+});

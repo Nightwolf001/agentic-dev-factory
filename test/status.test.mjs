@@ -187,3 +187,23 @@ test('a marker inside a section is defanged', () => {
 	assert.equal(markerOf(body).key, 'phase');
 	assert.deepEqual(Object.keys(parseStatus(body).sections), ['summary'], 'a heading inside a section cannot start another section');
 });
+
+test('repeating the newest phase adds sections to the same comment without a second phase line', () => {
+	const first = updateStatus([], { key: 'APP-1', runId: '17', phase: 'ship done head=abc1234' });
+	const again = updateStatus([status('5', first.body)], {
+		key: 'APP-1',
+		runId: '17',
+		phase: 'ship done head=abc1234',
+		sections: { summary: 'S', evidence: '- E' },
+	});
+	assert.equal(again.action, 'edit');
+	assert.deepEqual(parseStatus(again.body).phases, phases('ship done head=abc1234'));
+	assert.deepEqual(parseStatus(again.body).sections, { summary: 'S', evidence: '- E' });
+	assert.deepEqual(
+		phaseHistory([status('5', again.body)]).map((p) => p.text),
+		['ship done head=abc1234'],
+	);
+	// a phase that is not the newest one is still added
+	const later = updateStatus([status('5', again.body)], { key: 'APP-1', runId: '17', phase: 'claim started' });
+	assert.equal(parseStatus(later.body).phases.length, 2);
+});

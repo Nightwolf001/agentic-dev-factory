@@ -56,3 +56,8 @@ test('the spec reviewer treats a decision as a criterion and one outside the tic
 		assert.match(text, /decision[^\n]*outside[^\n]*scope[^\n]*High/i, name);
 	}
 });
+
+test('ship names the exact decisions heading auto-merge looks for', () => {
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	assert.match(ship, /`## Decisions made without a person`/);
+});
