@@ -921,7 +921,7 @@ test('the allowed models and efforts are the ones Claude Code takes on each path
 		'claude-sonnet-4-6[1m]',
 	])
 		assert.equal(isSessionModel(m), true, m);
-	for (const m of ['fabel', '', 'Opus', 'claude-', 'claude_opus', 'gpt-5', 'opus[2m]', 'haiku[1m]', 'opus ', 5, null])
+	for (const m of ['fabel', '', 'Opus', 'gpt-5', 'opus[2m]', 'haiku[1m]', 'opus ', 'claude opus', 'claude-opus;rm', 5, null])
 		assert.equal(isSessionModel(m), false, String(m));
 });
 
@@ -1077,4 +1077,38 @@ test('config.mjs models prints one row per operation with model, effort and wher
 	assert.equal(bad.status, 1);
 	assert.match(bad.stdout, /^FAIL builder: models\.builder is "fabel" \(project\)/m);
 	assert.match(bad.stdout, /^ok   scheduled pass: model sonnet \(default\), effort high \(default\)/m);
+});
+
+// Bedrock, Vertex and gateway ids reach `claude -p --model` as they are; the Agent tool still takes only the four aliases.
+for (const [form, id] of [
+	['a Bedrock inference profile', 'us.anthropic.claude-opus-4-5-20251101-v1:0'],
+	['a Bedrock model id', 'anthropic.claude-sonnet-4-5-20250929-v1:0'],
+	['a Bedrock ARN', 'arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-opus-abc123'],
+	['a Vertex id', 'claude-opus-4-1@20250805'],
+	['a gateway id', 'anthropic/claude-opus-4-5'],
+]) {
+	test(`${form} is a session model for the scheduled pass and is refused for a dispatched role`, async () => {
+		const { isSessionModel } = await import('../scripts/config.mjs');
+		assert.equal(isSessionModel(id), true, id);
+		assert.deepEqual(problemsFor({ orchestrator: id }), [], id);
+		assert.deepEqual(validate(load(), { env: { DF_MODEL: id } }), [], `DF_MODEL=${id}`);
+		const p = problemsFor({ builder: id });
+		assert.equal(p.length, 1, id);
+		assert.match(p[0], /the Agent tool takes only sonnet, opus, haiku or fable/);
+	});
+}
+
+test('a consumer that runs every role on opus with its own efforts validates and resolves for every role', async () => {
+	const { agentSettings, ROLES, SESSION_ROLES } = await import('../scripts/config.mjs');
+	const efforts = { builder: 'high', reviewer: 'high', debugger: 'high', researcher: 'high', improver: 'medium', promoter: 'medium' };
+	const models = { effort: 'medium', efforts };
+	for (const k of ['orchestrator', ...ROLES]) models[k] = 'opus';
+	const cfg = withModels(models);
+	assert.deepEqual(validate(cfg, { env: {} }), []);
+	const roles = [...ROLES, ...SESSION_ROLES];
+	assert.equal(roles.length, 8);
+	for (const role of roles) {
+		const want = role === 'orchestrator' ? 'medium' : efforts[role === 'improve-scan' ? 'improver' : role];
+		assert.deepEqual(agentSettings(role, { config: cfg, env: {} }), { model: 'opus', effort: want }, role);
+	}
 });

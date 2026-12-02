@@ -103,11 +103,6 @@ test('the reference lists the models and efforts config.mjs accepts', async () =
 	// the list is the line's first sentence; the rest explains it
 	const listed = (l) => [...l.split('. ')[0].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
 	assert.deepEqual(listed(line('Agent models:')), AGENT_MODELS);
-	assert.deepEqual(listed(line('Session models:')), [
-		...SESSION_ALIASES,
-		...LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`),
-		'claude-<id>',
-		'claude-<id>[1m]',
-	]);
+	assert.deepEqual(listed(line('Session models:')), [...SESSION_ALIASES, ...LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`)]);
 	assert.deepEqual(listed(line('Effort levels:')), EFFORTS);
 });

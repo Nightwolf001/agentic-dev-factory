@@ -42,10 +42,14 @@ export const AGENT_MODELS = ['sonnet', 'opus', 'haiku', 'fable'];
 export const SESSION_ALIASES = [...AGENT_MODELS, 'best', 'opusplan'];
 export const LONG_CONTEXT_ALIASES = ['sonnet', 'opus', 'fable'];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const FULL_ID = /^claude-[a-z0-9]+(-[a-z0-9]+)*(\[1m\])?$/;
+// A full id in any provider's form: claude-opus-5-5, a Bedrock profile or ARN (us.anthropic.claude-...-v1:0, arn:aws:...),
+// a Vertex id (claude-opus-4-1@20250805) or a gateway name (anthropic/claude-...). Only its shape is checked, so a new model
+// or provider needs no release.
+const FULL_ID = /^[A-Za-z0-9._:/@[\]-]+$/;
+const isFullId = (v) => v.includes('claude') && FULL_ID.test(v);
 export const isAgentModel = (v) => AGENT_MODELS.includes(v);
 export const isSessionModel = (v) =>
-	typeof v === 'string' && (SESSION_ALIASES.includes(v) || LONG_CONTEXT_ALIASES.some((a) => v === `${a}[1m]`) || FULL_ID.test(v));
+	typeof v === 'string' && (SESSION_ALIASES.includes(v) || LONG_CONTEXT_ALIASES.some((a) => v === `${a}[1m]`) || isFullId(v));
 // Full ids Claude Code lowers effort for without a message (its built-in fallback list; for an alias Claude Code decides).
 const NO_XHIGH = /^claude-(3-|opus-4-[0156]\b|sonnet-4-[056]\b|haiku-4-5\b)/;
 const NO_MAX = /^claude-(3-|opus-4-[015]\b|sonnet-4-[05]\b|haiku-4-5\b)/;
@@ -65,7 +69,7 @@ function refusal(kind, v) {
 	if (kind === 'session')
 		return isSessionModel(v)
 			? null
-			: `not a model claude --model takes (${SESSION_ALIASES.join(', ')}, ${LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`).join(', ')} or a full claude-... id)`;
+			: `not a model claude --model takes (${SESSION_ALIASES.join(', ')}, ${LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`).join(', ')} or a full model id that contains claude)`;
 	if (isAgentModel(v)) return null;
 	return isSessionModel(v)
 		? 'the Agent tool takes only sonnet, opus, haiku or fable (a full id, best, opusplan or a [1m] form works only for models.orchestrator)'
