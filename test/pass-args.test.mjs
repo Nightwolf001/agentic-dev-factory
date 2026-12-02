@@ -92,7 +92,7 @@ case "$1 $2" in
 esac
 case "$1" in --version) echo "9.9.9"; exit 0 ;; esac
 printf '%s\\n' "$@" > "${path.join(home, 'claude-args')}"
-echo '{"result":"improve: findings=0"}'
+echo '{"type":"result","result":"improve: findings=0"}'
 `,
 		{ mode: 0o755 },
 	);

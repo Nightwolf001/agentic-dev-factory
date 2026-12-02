@@ -547,6 +547,12 @@ test('CLI: settings set on a row that is already as asked exits 0 and says so; a
 	const bad = run(['set', 'caps.maxConcurrent', 'abc']);
 	assert.equal(bad.status, 1);
 	assert.match(bad.stderr, /must be a number/);
+	const model = run(['set', 'models.builder', 'claude-opus-5-5']);
+	assert.equal(model.status, 1);
+	assert.match(model.stderr, /the Agent tool takes only sonnet, opus, haiku or fable/);
+	const effort = run(['set', 'models.effort', 'ultra']);
+	assert.equal(effort.status, 1);
+	assert.match(effort.stderr, /not an effort level/);
 	assert.equal(run(['set']).status, 3);
 	assert.equal(run(['frobnicate']).status, 3);
 	// a required server is on already; `on` does not touch it
