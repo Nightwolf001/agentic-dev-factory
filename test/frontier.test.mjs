@@ -473,6 +473,13 @@ test('with pr.keepUpToDate off a conflicting PR answers nothing, and the setting
 	assert.equal((await mk(off)).run, false);
 });
 
+test('a stacked PR with no stack step is not a conflict: the scheduler moves its base', () => {
+	const stacked = conflicting('h1', {
+		stack: { number: 1, branch: 'task/a', state: 'OPEN', baseRefName: 'develop', headRefOid: 'p1', containsHead: true, containsMerge: false },
+	});
+	assert.equal(prNeedsAction(stacked, keep), null);
+});
+
 test('a stack step outranks a conflict, and a merged PR is never a conflict', () => {
 	const stacked = conflicting('h1', {
 		stack: { number: 1, branch: 'task/a', state: 'MERGED', baseRefName: 'develop', containsHead: true, containsMerge: false },
