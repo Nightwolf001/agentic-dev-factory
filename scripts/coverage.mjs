@@ -4,16 +4,17 @@
 //                    the builder reports the counts from the run it did; they are kept in .dev-factory/coverage/tests.json
 //                    and shown as reported, not as verified
 //   coverage.mjs report [--base REF] [--lcov FILE] [--json]
-//                    of the lines the change added, how many a test run reached (from the lcov file), and which it did not
+//                    of the lines the change added, how many a test run reached (from the lcov files), and which it did not
 //
-// Settings: coverage.command (what produces the lcov file, run in the environment), coverage.lcovPath, coverage.unitGlobs,
+// Settings: coverage.command (what produces the lcov file, run in the environment), coverage.lcovPath (a path or glob, or a list of
+// them: every report found is merged, hits summed), coverage.unitGlobs,
 // coverage.functionalGlobs (which changed files count as unit and functional tests).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { baseFor, repoRoot } from '../bin/qa.mjs';
 import { get, load } from './config.mjs';
-import { report, summary } from './coverage-lib.mjs';
+import { lcovFiles, mergeLcov, parseLcov, report, summary } from './coverage-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { workRoot } from './run-context.mjs';
 
@@ -56,16 +57,22 @@ export function build({ root, base, lcov, cfg = load() }) {
 		encoding: 'utf8',
 		maxBuffer: 256 << 20,
 	});
-	const lcovPath = lcov ?? get('coverage.lcovPath', { config: cfg }) ?? 'coverage/lcov.info';
-	const abs = path.resolve(root, lcovPath);
+	// a path, a glob or a list of them (an older single string still works); --lcov names one
+	const lcovPath = lcov ?? get('coverage.lcovPath', { config: cfg }) ?? ['coverage/lcov.info'];
+	const warnings = [];
+	const files = lcovFiles({ root, patterns: lcovPath, notes: warnings });
+	const reports = files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') }));
+	const merged = reports.length ? mergeLcov(reports, { root }) : null;
 	return report({
 		diff,
-		lcovText: fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null,
+		lcov: merged,
+		sources: reports.map((r) => ({ path: r.file, files: parseLcov(r.text).size })),
 		root,
 		lcovPath,
 		unitGlobs: get('coverage.unitGlobs', { config: cfg }) ?? [],
 		functionalGlobs: get('coverage.functionalGlobs', { config: cfg }) ?? [],
 		tests: readTests(root),
+		warnings,
 	});
 }
 

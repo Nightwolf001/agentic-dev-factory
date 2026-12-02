@@ -1197,3 +1197,12 @@ test('a bad usage value in a layer names the layer', () => {
 		p.join(' | '),
 	);
 });
+
+test('coverage.lcovPath must be a path or a list of paths', () => {
+	const withLcov = (lcovPath) => validate(merge(load(), { coverage: { lcovPath } }), { env: {} });
+	assert.deepEqual(load().coverage.lcovPath, ['coverage/lcov.info']);
+	assert.deepEqual(withLcov('coverage/lcov.info'), [], 'a string is still read');
+	assert.deepEqual(withLcov(['coverage/lcov.info', 'packages/*/coverage/lcov.info']), []);
+	for (const bad of ['', [], [''], ['a', 3], 5, { a: 1 }])
+		assert.match(withLcov(bad).join('\n'), /coverage\.lcovPath must be a path or a list of paths/, JSON.stringify(bad));
+});

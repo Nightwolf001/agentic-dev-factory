@@ -47,7 +47,8 @@
 				"pullRequest": "Pull request",
 				"evidence": "Evidence",
 				"qaVerdict": "QA verdict",
-				"project": "Project"
+				"project": "Project",
+				"assignee": "Assignee"
 			},
 			"states": {
 				"ready": ["Ready"],
@@ -186,7 +187,7 @@
 	},
 	"coverage": {
 		"command": null,
-		"lcovPath": "coverage/lcov.info",
+		"lcovPath": ["coverage/lcov.info"],
 		"unitGlobs": ["**/*.test.*", "**/__tests__/**", "**/*.unit.*"],
 		"functionalGlobs": ["**/*.e2e.*", "**/e2e/**", "**/*.functional.*", "**/functional/**", "**/*.integration.*"]
 	},

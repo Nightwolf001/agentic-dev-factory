@@ -777,7 +777,10 @@ export function validate(config, { env = process.env } = {}) {
 	const cmd = dig(config, 'coverage.command');
 	if (cmd != null && (typeof cmd !== 'string' || !cmd)) problems.push('coverage.command must be a command or null');
 	const lcov = dig(config, 'coverage.lcovPath');
-	if (lcov !== undefined && (typeof lcov !== 'string' || !lcov)) problems.push('coverage.lcovPath must be a file path');
+	// a path or glob, or a list of them; a single string is what older settings hold, so it stays valid
+	const pathLike = (v) => typeof v === 'string' && v !== '';
+	if (lcov !== undefined && !(pathLike(lcov) || (Array.isArray(lcov) && lcov.length && lcov.every(pathLike))))
+		problems.push('coverage.lcovPath must be a path or a list of paths (globs allowed)');
 	for (const k of ['coverage.unitGlobs', 'coverage.functionalGlobs']) {
 		const v = dig(config, k);
 		if (v !== undefined && !(Array.isArray(v) && v.every((g) => typeof g === 'string' && g))) problems.push(`${k} must be a list of globs`);

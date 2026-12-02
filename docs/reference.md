@@ -134,7 +134,7 @@ Save the snippet's values with `dev-factory settings set <key> <value> --project
 
 Run `dev-factory tasks init` once to create the labels. An open issue with the `dev-factory` label is `ready`; progress is a label (`df:in-progress`, `df:in-review`, `df:reviewed`); a closed issue is `done`. `repo` defaults to the current repository and `assignee` is optional (leave it out and any labelled issue qualifies). Keys are `GH-<issue number>`.
 
-**`notion`**: a database with a title (`Name`), a `Status` property (status or select) whose options include the five states, a `Tags` multi-select, an optional `Type` select, a unique-ID property so every page has a key like `TASK-12`, and optionally a `Blocked by` relation to the same database. To show the work on the task itself, add `Branch` and `Pull request` (URL), `QA verdict` (select: pass, fail, not applicable) and `Evidence` (files); the factory fills them in when it opens the PR, and a gallery view with `Evidence` as the cover shows the screenshots. Property names are `sources.notion.properties`.
+**`notion`**: a database with a title (`Name`), a `Status` property (status or select) whose options include the five states, a `Tags` multi-select, an optional `Type` select, a unique-ID property so every page has a key like `TASK-12`, and optionally a `Blocked by` relation to the same database. To show the work on the task itself, add `Branch` and `Pull request` (URL), `QA verdict` (select: pass, fail, not applicable) and `Evidence` (files); the factory fills them in when it opens the PR, and a gallery view with `Evidence` as the cover shows the screenshots. An optional `Assignee` (person) names who a question asks first, with the page's creator. Property names are `sources.notion.properties`. Give the integration the read-comments capability: the preflight reads the comments of a task waiting on a question, so a reply wakes it.
 
 ```json
 {
@@ -427,24 +427,24 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Task sources
 
-| Key                          | Default            | What it does                                                                                                                        |
-| ---------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `sources.local.dir`          | `".factory/tasks"` | Folder of task files, relative to the repository.                                                                                   |
-| `sources.local.keyPrefix`    | `"TASK"`           | Prefix of new local task keys (`TASK-3`).                                                                                           |
-| `sources.local.states`       | `see config.json`  | Status words in the task files for each factory state.                                                                              |
-| `sources.github.repo`        | `null`             | `owner/name` of the issues repository; `null` is the current repository.                                                            |
-| `sources.github.assignee`    | `null`             | Only issues assigned to this user qualify (for example `@me`); `null` means any labelled issue.                                     |
-| `sources.github.keyPrefix`   | `"GH"`             | Prefix of GitHub task keys (`GH-12`).                                                                                               |
-| `sources.github.states`      | `see config.json`  | The labels that mean in progress, in review and reviewed; closed means done.                                                        |
-| `sources.notion.databaseId`  | `null`             | The task database. Required for Notion.                                                                                             |
-| `sources.notion.project`     | `null`             | `owner/name` of the repository. When set, only pages whose Project property is this are listed, and the factory writes it.          |
-| `sources.notion.properties`  | `see config.json`  | The database's property names: title, status, labels, type, id, and the optional branch, pullRequest, evidence, qaVerdict, project. |
-| `sources.notion.states`      | `see config.json`  | Status names for each factory state.                                                                                                |
-| `sources.jira.site`          | `null`             | Your Jira host, for example `yourteam.atlassian.net`. Required for Jira.                                                            |
-| `sources.jira.cloudId`       | `null`             | The Atlassian cloud id. Required for Jira.                                                                                          |
-| `sources.jira.projects`      | `[]`               | Project keys to watch (upper case). Required for Jira.                                                                              |
-| `sources.jira.requireSprint` | `false`            | `true` limits the queue to issues in an open sprint.                                                                                |
-| `sources.jira.states`        | `see config.json`  | Your workflow's status names for each factory state; put every post-review status you want treated as finished in `done`.           |
+| Key                          | Default            | What it does                                                                                                                                  |
+| ---------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sources.local.dir`          | `".factory/tasks"` | Folder of task files, relative to the repository.                                                                                             |
+| `sources.local.keyPrefix`    | `"TASK"`           | Prefix of new local task keys (`TASK-3`).                                                                                                     |
+| `sources.local.states`       | `see config.json`  | Status words in the task files for each factory state.                                                                                        |
+| `sources.github.repo`        | `null`             | `owner/name` of the issues repository; `null` is the current repository.                                                                      |
+| `sources.github.assignee`    | `null`             | Only issues assigned to this user qualify (for example `@me`); `null` means any labelled issue.                                               |
+| `sources.github.keyPrefix`   | `"GH"`             | Prefix of GitHub task keys (`GH-12`).                                                                                                         |
+| `sources.github.states`      | `see config.json`  | The labels that mean in progress, in review and reviewed; closed means done.                                                                  |
+| `sources.notion.databaseId`  | `null`             | The task database. Required for Notion.                                                                                                       |
+| `sources.notion.project`     | `null`             | `owner/name` of the repository. When set, only pages whose Project property is this are listed, and the factory writes it.                    |
+| `sources.notion.properties`  | `see config.json`  | The database's property names: title, status, labels, type, id, and the optional branch, pullRequest, evidence, qaVerdict, project, assignee. |
+| `sources.notion.states`      | `see config.json`  | Status names for each factory state.                                                                                                          |
+| `sources.jira.site`          | `null`             | Your Jira host, for example `yourteam.atlassian.net`. Required for Jira.                                                                      |
+| `sources.jira.cloudId`       | `null`             | The Atlassian cloud id. Required for Jira.                                                                                                    |
+| `sources.jira.projects`      | `[]`               | Project keys to watch (upper case). Required for Jira.                                                                                        |
+| `sources.jira.requireSprint` | `false`            | `true` limits the queue to issues in an open sprint.                                                                                          |
+| `sources.jira.states`        | `see config.json`  | Your workflow's status names for each factory state; put every post-review status you want treated as finished in `done`.                     |
 
 #### Runtime
 
@@ -629,14 +629,16 @@ Every mobile command also gets `{environment}`: the name of the deployed environ
 
 #### Coverage
 
-| Key                        | Default                | What it does                                                                                                                                       |
-| -------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `coverage.command`         | `null`                 | The command that writes the lcov file, run where the tests run (in the container when there is one). `null`: the builder reports test counts only. |
-| `coverage.lcovPath`        | `"coverage/lcov.info"` | Where `scripts/coverage.mjs report` reads the lcov data, relative to the worktree.                                                                 |
-| `coverage.unitGlobs`       | `see config.json`      | Changed files that count as unit tests in the report.                                                                                              |
-| `coverage.functionalGlobs` | `see config.json`      | Changed files that count as functional tests (checked first).                                                                                      |
+| Key                        | Default                  | What it does                                                                                                                                                                                 |
+| -------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `coverage.command`         | `null`                   | The command that writes the lcov file, run where the tests run (in the container when there is one). `null`: the builder reports test counts only.                                           |
+| `coverage.lcovPath`        | `["coverage/lcov.info"]` | Where `scripts/coverage.mjs report` reads the lcov data, relative to the worktree: a path or a glob, or a list of them (a single string still works). Every report found is read and merged. |
+| `coverage.unitGlobs`       | `see config.json`        | Changed files that count as unit tests in the report.                                                                                                                                        |
+| `coverage.functionalGlobs` | `see config.json`        | Changed files that count as functional tests (checked first).                                                                                                                                |
 
 `dev-factory`'s coverage report is about the change, not the repository: `node "$(dev-factory path)/scripts/coverage.mjs" record-tests --kind unit|functional --tests N` keeps the counts the builder reports (shown as reported), and `report` takes the lines the change added from `git diff -U0` and says how many of the executable ones a test run reached and which it did not. When no changed file is in the lcov data it says so plainly instead of a number. The PR body carries it under `## Tests`.
+
+A repository with several packages or test runs lists each report, or a glob such as `packages/*/coverage/lcov.info`. A glob is searched from its folder before the first wildcard (`packages/` here), never inside `node_modules`, `.git`, `dist`, `build`, `.next`, `.venv`, `target` or `.dev-factory`, never through a symbolic link, and for at most 200,000 entries (the report says so when it stops). A path outside the repository, absolute or through `..`, is not read, and the report names it. The hits of one file and line are added up across reports. A relative path in a report is read from its package folder (the parent of its `coverage/` folder, else the report's own folder), so two packages that both write `src/index.ts` stay two files; a path that is not a file there is kept as written and matched by its suffix. When no pattern finds a report, the note names the patterns. `report --json` also lists the reports read (`sources`) and `totals.all`, the reach over every instrumented line, which the text shows as `all instrumented lines reached`.
 
 #### Telemetry limits
 
@@ -936,7 +938,7 @@ The marker line is also how the factory finds its own comments again, which is w
 -   **Fix requests on the ticket.** `dev-factory fix` (`tasks.fixComment`) written as a task comment starts a fix pass while the task's PR is open, as a whole word (`fixed` is not it), and until a factory comment follows it. The PR is found by the `[KEY]` at the end of its title (`KEY-1` does not find `KEY-12`).
 -   **One decision.** Answers, ticket fix requests and the ready queue are fingerprinted together, and a pass is not started twice for the same decision within `caps.frontierRepeatHours`, so a pass that left no marker is not repeated. A task that waits to be stacked adds its blockers' states and PR heads, so a blocker that moved starts a pass again; a stack step on an open PR (retarget, restack, abandoned) is part of the same decision, with the blocker's head (or merge commit) and the dependent's head, so a step is started again when either moves, two stuck steps do not take turns, and steps are looked for on `reviewed` tasks as well as `inReview` ones. With `pr.keepUpToDate` on, an `inReview` PR that conflicts with its base is part of the same decision with its own head, so a conflict a pass could not settle is tried again once someone pushes, and two conflicting PRs do not take turns. A PR that cannot be read is left out and named in the reason (`1 PR unreadable (<KEY>)`). A fingerprint stored by an older version (the queue alone) is still read.
 -   **The breaker** (`caps.breakerThreshold` blocked tasks within `caps.breakerWindowHours` stops new claims) counts failures only: a task that is `done`, or that waits with a question, is not counted, and a finished task's leftover label is cleared in housekeeping.
--   **A source that needs credentials fails loudly.** `tasks.mjs list` exits 21 for Jira without `JIRA_EMAIL` and `JIRA_API_TOKEN` (and for Notion without `NOTION_TOKEN`), because Jira answers an unauthenticated search with an empty list that would read as "no work". Project keys, labels, status names and the stale window are checked before they are put in a Jira query.
+-   **A source that needs credentials fails loudly.** `tasks.mjs list`, and `comments` and `people` where the source's adapter reads them (Jira comments, Notion comments and people), exit 21 for Jira without `JIRA_EMAIL` and `JIRA_API_TOKEN` (and for Notion without `NOTION_TOKEN`), because Jira answers an unauthenticated search with an empty list that would read as "no work". Project keys, labels, status names and the stale window are checked before they are put in a Jira query.
 
 ### Jira over an API token
 

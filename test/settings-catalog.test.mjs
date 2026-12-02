@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { ENV_OVERRIDES } from '../scripts/config.mjs';
-import { optionCatalog } from '../scripts/settings-lib.mjs';
+import { editText, optionCatalog } from '../scripts/settings-lib.mjs';
 
 const read = (f) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 const config = JSON.parse(read('config.json'));
@@ -136,4 +136,11 @@ test('autoMerge.allowDecisions is a project boolean in Git and pull requests, of
 	assert.equal(o.title, 'Auto-merge PRs that carry agent decisions');
 	assert.equal(o.scopeHint, 'project');
 	assert.equal(dig(config, 'autoMerge.allowDecisions'), false);
+});
+
+test('coverage.lcovPath is a list, and an older string value is still shown for editing', () => {
+	assert.equal(catalog.options['coverage.lcovPath'].type, 'list');
+	assert.deepEqual(dig(config, 'coverage.lcovPath'), ['coverage/lcov.info']);
+	assert.equal(editText({ id: 'coverage.lcovPath', type: 'list', value: 'coverage/lcov.info' }), 'coverage/lcov.info');
+	assert.equal(editText({ id: 'coverage.lcovPath', type: 'list', value: ['a/lcov.info', 'b/*.info'] }), 'a/lcov.info, b/*.info');
 });
