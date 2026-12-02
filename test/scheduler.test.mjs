@@ -1067,3 +1067,30 @@ test('improve.sh asks the improve gate, runs on the unscaled budget and keeps it
 	assert.match(logOf(f), /usage: deferred \(/);
 	assert.equal(fs.existsSync(path.join(f.home, 'session-started')), false);
 });
+
+test('a pass with no result line leaves no stale last-pass.json, discards the frontier, records nulls and says so in the log', () => {
+	const f = passFixture(RESULT, { stream: STREAM });
+	assert.equal(f.tick().status, 0, logOf(f));
+	assert.ok(fs.existsSync(path.join(f.state, 'last-pass.json')), 'the first pass left its result');
+	fs.rmSync(f.committed, { force: true });
+	// the next session dies before its result line: only the start of its stream is there
+	const cut = STREAM.split('\n').slice(0, 4).join('\n') + '\n';
+	fs.writeFileSync(path.join(f.home, 'claude-result.json'), cut);
+	const r = f.tick();
+	const log = logOf(f);
+	assert.equal(r.status, 0, `${r.stderr}\n${log}`);
+	assert.equal(fs.existsSync(path.join(f.state, 'last-pass.json')), false, 'no stale last-pass.json');
+	assert.equal(fs.existsSync(f.pending), false, 'the pending frontier is discarded');
+	assert.equal(fs.existsSync(f.committed), false, 'and not remembered');
+	const pass = readRunsOf(f)
+		.filter((x) => x.type === 'pass')
+		.at(-1);
+	assert.deepEqual([pass.costUsd, pass.turns, pass.subtype, pass.durationMs], [null, null, null, null]);
+	assert.match(log, /no result in the stream \(.*\/passes\/[^)]+\.jsonl\)/);
+});
+
+test('the ledger watcher is told the pass it belongs to', () => {
+	const f = passFixture(RESULT, { stream: STREAM });
+	assert.equal(f.tick().status, 0, logOf(f));
+	assert.match(logOf(f), /ledger: watch pid \d+ \(budget 40, owner \d+\)/);
+});

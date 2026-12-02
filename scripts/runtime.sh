@@ -25,7 +25,8 @@
 #                                 pass is deferred (DF_USAGE_REASON says why); with usage.enabled false, no probe and caps.maxConcurrent slots
 #   df_usage_read                 the snapshot as usage.mjs read prints it, or nothing
 #   df_usage_refresher LOG        refresh the snapshot every usage.pollMinutes in the background while the pass runs
-#   df_ledger_watch STREAM STATE BUDGET LOG   usage-ledger.mjs watch on the pass's stream, in the background
+#   df_ledger_watch STREAM STATE BUDGET LOG   usage-ledger.mjs watch on the pass's stream, in the background; it ends by itself once this
+#                                 shell (the pass, $$) is gone, so a pass killed outright leaves no watcher polling forever
 #   df_ledger_unwatch             stop the watcher (SIGTERM) and wait for it
 #   df_usage_stop                 for the EXIT trap: stop the refresher (and its sleep) and the watcher
 #   df_pass_budget N              caps.maxBudgetUsd x N, in decimal
@@ -197,9 +198,9 @@ df_ledger_watch() {
   local stream="$1" state="$2" budget="$3" log="$4"
   # an earlier pass's spend must not be read as this one's before the watcher writes its first figure
   rm -f "$state/pass-spend.json"
-  node "$DIR/scripts/usage-ledger.mjs" watch --stream "$stream" --state "$state" --budget "$budget" >> "$log" 2>&1 &
+  node "$DIR/scripts/usage-ledger.mjs" watch --stream "$stream" --state "$state" --budget "$budget" --owner $$ >> "$log" 2>&1 &
   DF_LEDGER_WATCH=$!
-  echo "$(date -u +%FT%TZ) ledger: watch pid $DF_LEDGER_WATCH (budget $budget)" >> "$log"
+  echo "$(date -u +%FT%TZ) ledger: watch pid $DF_LEDGER_WATCH (budget $budget, owner $$)" >> "$log"
 }
 df_ledger_unwatch() {
   [ -n "${DF_LEDGER_WATCH:-}" ] || return 0

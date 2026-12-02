@@ -125,7 +125,7 @@ df_ledger_unwatch
 # last-pass.json stays the session's result object, as with --output-format json: the last result line of the stream
 rm -f "$STATE/last-pass.json"
 have_result=0; df_stream_result "$STREAM" "$STATE/last-pass.json" && have_result=1
-cat "$STATE/last-pass.json" >> "$LOG" 2>/dev/null
+if [ "$have_result" = 1 ]; then cat "$STATE/last-pass.json" >> "$LOG"; else echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"; fi
 df_stream_throttle "$STREAM" "$LOG"
 node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "$STARTED" >> "$LOG" 2>&1 || true
 df_prune_passes "$STATE/passes" '[0-9]'
