@@ -1,6 +1,6 @@
 # Peer review, stage 3: re-check
 
-You are the last of three peer reviewers of one commit. Read `.dev-factory/review/peer/<sha>-verify.json` (the findings with `confirmed` and `runs`) and `.dev-factory/review/peer/<sha>-runs.json` (each run's command, exit code and redacted output tail).
+You are the last of three peer reviewers of one commit. Read `.dev-factory/review/peer/<sha>-verify.json` (the findings with `confirmed` and `runs`) and `.dev-factory/review/peer/<sha>-runs.json` (each run's command and exit code, and the `file` holding its redacted output tail).
 
 For each confirmed finding:
 

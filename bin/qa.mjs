@@ -14,6 +14,11 @@
 //   qa.mjs show    --run N
 //   qa.mjs review record --axis spec|standards --head SHA --summary TEXT --findings JSON   only as the reviewer run.json names for that axis
 //   qa.mjs review status [--head SHA]
+//   qa.mjs review stage --stage find|verify --head SHA --findings JSON   the peer step's first two stages (review.peer), only as the
+//                                                peer reviewer run.json names for that stage; once per commit, verify after find
+//   qa.mjs review run --head SHA -- CMD ARG...   run one claim's command for the peer step (verify and recheck stages): no shell, in the
+//                                                worktree, under the reviewer's shell rules, with a time limit; logs command, exit code
+//                                                and a redacted tail in .dev-factory/review/peer/<head>-runs.json
 //   qa.mjs debug open --trigger triage|unstick|validate --command CMD [--output-file F]
 //   qa.mjs debug run --id N -- CMD...      run one command under the debugger shell rules
 //   qa.mjs debug record --id N --loop CMD --root-cause TEXT --evidence JSON --fix-plan TEXT [--validation-plan TEXT]
@@ -33,7 +38,7 @@
 //   every command also accepts --worktree DIR; an agent run by a pass always passes it (several agents can be bound at once). Without it the cwd's run.json, then the one worktree a factory agent is bound to, then the git root decides which tree is read; with agents bound to two or more worktrees it stops and asks for --worktree
 //
 // Exit codes: 0 ok, 1 refused or failed, 2 needs_own_case (no case authored for the ticket).
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,6 +57,7 @@ import { normaliseRef, parseBlockedBy } from '../scripts/sources/common.mjs';
 import { parseBase, validName } from '../scripts/worktree.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
 import { workRoot } from '../scripts/run-context.mjs';
+import { evaluate } from '../scripts/guard-lib.mjs';
 
 export const MIN_ASSERTION_CHARS = 8;
 export const MIN_IMAGE_BYTES = 1024;
@@ -820,6 +826,189 @@ export function reviewStatus({ root, head, specialistAxes = {}, base = baseFor(r
 	return out;
 }
 
+// ---- The peer step (review.peer) -------------------------------------------------------------
+// One more axis after the specialist steps, made by three fresh reviewers in turn (scripts/peer-lib.mjs): `find` lists claims, `verify`
+// runs each claim's command through reviewRun and says whether the run shows it, `recheck` records the axis. The first two write their
+// output here, so the reviewer keeps no Write tool and .dev-factory/review/ stays guarded from every agent's own edits.
+export const PEER_AXIS = 'peer';
+const PEER_STAGE_FILES = ['find', 'verify'];
+// A claim's command is stopped after this long. Below the longest shell call an agent can make (ten minutes), so this limit is the one
+// that fires and the run is logged as timed out instead of the call being cut off from outside.
+export const PEER_RUN_TIMEOUT_MS = 540000;
+// The most output kept in memory while a claim runs; the tail written to disk is cut further to MAX_LOG_BYTES after redaction.
+const PEER_RUN_KEEP_BYTES = 64 * 1024;
+const peerDir = (root) => path.join(reviewDir(root), 'peer');
+const peerStageFile = (root, head, stage) => path.join(peerDir(root), `${head}-${stage}.json`);
+const peerRunsFile = (root, head) => path.join(peerDir(root), `${head}-runs.json`);
+
+// The full sha of HEAD when `head` names it (either may be the shorter), else refused.
+function atHead(root, head) {
+	const full = git(root, 'rev-parse', 'HEAD');
+	if (!head || !(full.startsWith(head) || head.startsWith(full)))
+		throw new QaError(`review head ${head ?? '(none)'} is not the current HEAD ${full.slice(0, 9)}`);
+	return full;
+}
+
+function cleanTree(root, what) {
+	const dirty = dirtyFiles(root);
+	if (dirty.length) throw new QaError(`working tree is not clean, ${what} reads committed code: ${dirty.slice(0, 5).join(', ')}`);
+}
+
+// What the verify stage adds to each finding: whether a run showed it, and the ids of the runs that did.
+function checkVerdicts(list) {
+	list.forEach((f, i) => {
+		if (typeof f.confirmed !== 'boolean') throw new QaError(`finding ${i}: confirmed must be true or false`);
+		if (!Array.isArray(f.runs) || !f.runs.every((n) => Number.isInteger(n) && n > 0))
+			throw new QaError(`finding ${i}: runs must be a list of run ids (numbers from qa.mjs review run)`);
+	});
+}
+
+// -> { stage, head, file }: the find or verify stage's findings, written once per commit, verify only after find.
+export function reviewStage({ root, stage, head, findings }) {
+	if (!PEER_STAGE_FILES.includes(stage))
+		throw new QaError('--stage must be find or verify (the recheck stage records with review record --axis peer)');
+	const full = atHead(root, head);
+	cleanTree(root, 'the peer step');
+	const list = parseFindings(findings);
+	if (stage === 'verify') {
+		if (!fs.existsSync(peerStageFile(root, full, 'find')))
+			throw new QaError('the find stage has not been recorded at this commit; it comes before verify');
+		checkVerdicts(list);
+	}
+	const file = peerStageFile(root, full, stage);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	try {
+		fs.writeFileSync(file, JSON.stringify({ stage, head: full, findings: list, at: new Date().toISOString() }, null, 2) + '\n', { flag: 'wx' });
+	} catch (e) {
+		if (e.code === 'EEXIST') throw new QaError(`the ${stage} stage is already recorded at this commit`);
+		throw e;
+	}
+	return { stage, head: full, file: path.relative(root, file) };
+}
+
+// A word as the reviewer's shell rules read it: plain, or in single quotes, where nothing is expanded.
+const shellWord = (w) => (/^[A-Za-z0-9_\-.,/:=@%+]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
+const SHELL_SYNTAX = /[|&;<>()$`\\"'*?{}[\]~!#]/;
+
+// The runs of one commit's peer step, in the order they were made.
+export function peerRuns(root, head) {
+	try {
+		const log = readJson(peerRunsFile(root, head));
+		return Array.isArray(log?.runs) ? log.runs : [];
+	} catch {
+		return [];
+	}
+}
+
+// Runs one claim's command for the peer step and keeps what it did. The command is the program and its words, run without a shell (a
+// word that looks like shell syntax is only text), in the worktree, judged first by the reviewer's own shell rules (scripts/guard-lib.mjs),
+// with a time limit and a bounded output. The log keeps the command, the exit code and a redacted tail; a finding is confirmed only by
+// citing such a run made at the same commit. -> { id, exitCode, ms, file, timedOut }
+export async function reviewRun({ root, head, argv, timeoutMs = PEER_RUN_TIMEOUT_MS, patterns = [], secrets = [], stage = null, ctx = {} }) {
+	let words = (Array.isArray(argv) ? argv : []).map(String);
+	if (words.length === 1 && /\s/.test(words[0])) {
+		if (SHELL_SYNTAX.test(words[0]))
+			throw new QaError(
+				'review run takes the program and its arguments as separate words, with no shell syntax (pipe, redirect, ;, &&, $, quotes): it runs without a shell',
+			);
+		words = words[0].trim().split(/\s+/);
+	}
+	if (!words.length || !words[0]) throw new QaError('review run needs a command after --');
+	const full = atHead(root, head);
+	cleanTree(root, 'a peer run');
+	const command = words.map(shellWord).join(' ');
+	if (words.some((w) => /(^|\/)qa\.mjs$/.test(w))) throw new QaError('review run does not run qa.mjs itself');
+	const verdict = evaluate(command, { role: 'reviewer', cwd: root, root, ...ctx });
+	if (verdict.deny) throw new QaError(verdict.reason);
+	const started = Date.now();
+	const ran = await runBounded(words, { cwd: root, timeoutMs });
+	const ms = Date.now() - started;
+	const tail = logTail(ran.text, patterns, secrets);
+	const id = peerRuns(root, full).reduce((n, r) => Math.max(n, Number(r.id) || 0), 0) + 1;
+	const rel = path.join('.dev-factory', 'review', 'peer', `${full}-run-${id}.txt`);
+	fs.mkdirSync(path.join(root, path.dirname(rel)), { recursive: true });
+	fs.writeFileSync(path.join(root, rel), tail.text, { flag: 'wx' });
+	const entry = {
+		id,
+		head: full,
+		stage,
+		command,
+		exitCode: ran.exitCode,
+		ms,
+		timedOut: ran.timedOut,
+		bytes: ran.bytes,
+		file: rel,
+		sha256: createHash('sha256').update(tail.text).digest('hex'),
+		redactions: tail.redactions,
+		at: new Date().toISOString(),
+	};
+	writeJson(peerRunsFile(root, full), { head: full, runs: [...peerRuns(root, full), entry] });
+	return { id, exitCode: ran.exitCode, ms, file: rel, timedOut: ran.timedOut };
+}
+
+// Runs a program in its own process group, keeping the newest PEER_RUN_KEEP_BYTES of its output (stdout and stderr together). At the
+// time limit, or when this process is told to stop, the whole group is killed, so a test runner's children do not outlive the run.
+function runBounded(words, { cwd, timeoutMs }) {
+	return new Promise((resolve) => {
+		const chunks = [];
+		let kept = 0;
+		let bytes = 0;
+		let timedOut = false;
+		let finished = false;
+		let child;
+		const killGroup = () => {
+			try {
+				process.kill(-child.pid, 'SIGKILL');
+			} catch {
+				try {
+					child.kill('SIGKILL');
+				} catch {
+					/* already gone */
+				}
+			}
+		};
+		const onSignal = (sig) => {
+			killGroup();
+			process.exit(sig === 'SIGINT' ? 130 : 143);
+		};
+		const finish = (exitCode, extra = '') => {
+			if (finished) return;
+			finished = true;
+			clearTimeout(timer);
+			for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeListener(s, onSignal);
+			if (child?.pid) killGroup(); // anything the command left running in its group
+			child?.stdout?.destroy();
+			child?.stderr?.destroy();
+			resolve({ exitCode, timedOut, bytes, text: Buffer.concat(chunks).toString('utf8') + extra });
+		};
+		const take = (b) => {
+			bytes += b.length;
+			chunks.push(b);
+			kept += b.length;
+			while (chunks.length > 1 && kept - chunks[0].length >= PEER_RUN_KEEP_BYTES) kept -= chunks.shift().length;
+		};
+		const timer = setTimeout(() => {
+			timedOut = true;
+			killGroup();
+			// a process that escaped the group may hold the output open: give up waiting for it shortly after
+			setTimeout(() => finish(124, `\n[stopped after ${timeoutMs} ms]\n`), 2000).unref();
+		}, timeoutMs);
+		try {
+			child = spawn(words[0], words.slice(1), { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+		} catch (e) {
+			finish(127, `${e.message}\n`);
+			return;
+		}
+		for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(s, onSignal);
+		child.stdout.on('data', take);
+		child.stderr.on('data', take);
+		child.on('error', (e) => finish(127, `${e.message}\n`));
+		child.on('close', (code, signal) =>
+			finish(timedOut ? 124 : code ?? (signal ? 137 : 1), timedOut ? `\n[stopped after ${timeoutMs} ms]\n` : ''),
+		);
+	});
+}
+
 // The newest finished run of this ticket made at the given head, so a caller never has to know the run number. With a base,
 // a run made earlier on the branch for the same change also counts (reported as carriedFrom).
 export function runForKey(root, key, head, base = null) {
@@ -1116,6 +1305,13 @@ function requireRole(root, role, what) {
 	return run;
 }
 
+// The peer step's stages and runs belong to the reviewer the scheduler dispatched for the peer axis.
+function requirePeer(root, what) {
+	const run = requireRole(root, 'reviewer', what);
+	if (run.axis !== PEER_AXIS) throw new QaError(`only the peer reviewer ${what} (run.json axis ${run.axis ?? 'none'})`);
+	return run;
+}
+
 function debugCommand({ root, args, a }) {
 	const [sub] = a._;
 	const caps = cfg().debug ?? {};
@@ -1264,7 +1460,26 @@ async function main() {
 						throw new QaError(`only the ${a.axis} reviewer records a ${a.axis} review (run.json axis ${run.axis ?? 'none'})`);
 					result = reviewRecord({ root, axis: a.axis, head: a.head, summary: a.summary, findings: a.findings, by: run.role });
 				} else if (a._[0] === 'status') result = reviewStatus({ root, head: a.head, specialistAxes });
-				else throw new QaError('usage: qa.mjs review record|status');
+				else if (a._[0] === 'stage') {
+					const run = requirePeer(root, 'records a peer stage');
+					if (run.stage !== a.stage)
+						throw new QaError(`only the peer reviewer of the ${a.stage} stage records it (run.json stage ${run.stage ?? 'none'})`);
+					result = reviewStage({ root, stage: a.stage, head: a.head, findings: a.findings });
+				} else if (a._[0] === 'run') {
+					const run = requirePeer(root, 'runs a claim (review run)');
+					if (!['verify', 'recheck'].includes(run.stage))
+						throw new QaError(`review run is for the verify and recheck stages (run.json stage ${run.stage ?? 'none'})`);
+					const dash = rest.indexOf('--');
+					result = await reviewRun({
+						root,
+						head: a.head,
+						argv: dash >= 0 ? rest.slice(dash + 1) : [],
+						stage: run.stage,
+						patterns: scrubPatterns(),
+						secrets: qaSecrets(root),
+						ctx: { key: run.key, branch: run.branch },
+					});
+				} else throw new QaError('usage: qa.mjs review record|status|stage|run');
 				break;
 			}
 			case 'ticket': {

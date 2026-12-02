@@ -1961,3 +1961,150 @@ test('qa.mjs ticket criteria prints the parsed criteria file and the run.json de
 		},
 	]);
 });
+
+// ---- the peer step: stages and executed claims ----
+import { PEER_RUN_TIMEOUT_MS, reviewRun, reviewStage } from '../bin/qa.mjs';
+
+const CLAIM = [{ severity: 'High', file: 'a.js', line: 1, note: 'the empty list is not handled; node --test a.test.mjs fails' }];
+function peerRepo(stage = 'find') {
+	const root = makeRepo();
+	fs.writeFileSync(path.join(root, 'a.js'), 'export const a = 1;\n');
+	fs.writeFileSync(path.join(root, 'notes.txt'), 'the token is s3cr3t-value here\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	peerStage(root, stage);
+	return root;
+}
+function peerStage(root, stage, extra = {}) {
+	fs.mkdirSync(path.join(root, '.dev-factory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', role: 'reviewer', axis: 'peer', stage, ...extra }));
+}
+const peerFile = (root, name) => path.join(root, '.dev-factory', 'review', 'peer', name);
+const refusedAsync = async (p, re) => assert.rejects(p, (e) => e instanceof QaError && re.test(e.message));
+
+test('review stage find writes the find file at HEAD', () => {
+	const root = peerRepo();
+	const h = head(root);
+	const r = reviewStage({ root, stage: 'find', head: h.slice(0, 9), findings: JSON.stringify(CLAIM) });
+	assert.equal(r.stage, 'find');
+	assert.equal(r.head, h);
+	assert.equal(r.file, path.join('.dev-factory', 'review', 'peer', `${h}-find.json`));
+	const saved = JSON.parse(fs.readFileSync(peerFile(root, `${h}-find.json`), 'utf8'));
+	assert.deepEqual(saved.findings, CLAIM);
+	refused(() => reviewStage({ root, stage: 'find', head: 'deadbeef', findings: '[]' }), /not the current HEAD/);
+	refused(() => reviewStage({ root, stage: 'recheck', head: h, findings: '[]' }), /--stage must be find or verify/);
+});
+
+test('review stage verify before find is refused', () => {
+	const root = peerRepo('verify');
+	refused(() => reviewStage({ root, stage: 'verify', head: head(root), findings: '[]' }), /the find stage has not been recorded at this commit/);
+});
+
+test('a second find at the same head is refused, and verify findings say whether each claim is confirmed', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	refused(() => reviewStage({ root, stage: 'find', head: h, findings: '[]' }), /already recorded at this commit/);
+	refused(() => reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(CLAIM) }), /confirmed must be true or false/);
+	refused(
+		() => reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify([{ ...CLAIM[0], confirmed: true, runs: ['1'] }]) }),
+		/runs must be a list of run ids/,
+	);
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify([{ ...CLAIM[0], confirmed: false, runs: [] }]) });
+	refused(() => reviewStage({ root, stage: 'verify', head: h, findings: '[]' }), /already recorded at this commit/);
+	const other = peerRepo();
+	fs.writeFileSync(path.join(other, 'stray.txt'), 'x');
+	refused(() => reviewStage({ root: other, stage: 'find', head: head(other), findings: '[]' }), /not clean/);
+});
+
+test('review run records the exit code and a redacted tail and numbers runs from 1', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	const one = await reviewRun({ root, head: h, argv: ['cat', 'notes.txt'], secrets: ['s3cr3t-value'] });
+	assert.equal(one.id, 1);
+	assert.equal(one.exitCode, 0);
+	assert.ok(one.ms >= 0);
+	const tail = fs.readFileSync(path.join(root, one.file), 'utf8');
+	assert.match(tail, /the token is \[redacted:secret\] here/);
+	assert.doesNotMatch(tail, /s3cr3t-value/);
+	const two = await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	assert.equal(two.id, 2);
+	assert.notEqual(two.exitCode, 0);
+	const log = JSON.parse(fs.readFileSync(peerFile(root, `${h}-runs.json`), 'utf8'));
+	assert.deepEqual(
+		log.runs.map((r) => [r.id, r.head, r.command, r.exitCode]),
+		[
+			[1, h, 'cat notes.txt', 0],
+			[2, h, 'ls no-such-file', two.exitCode],
+		],
+	);
+	assert.match(log.runs[0].sha256, /^[0-9a-f]{64}$/);
+	assert.ok(PEER_RUN_TIMEOUT_MS > 0 && PEER_RUN_TIMEOUT_MS <= 600000);
+});
+
+test('review run takes the program and its words without a shell, inside the worktree, under the reviewer rules', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	// one word with spaces and nothing a shell would read is split into words; anything else must come as separate words
+	assert.equal((await reviewRun({ root, head: h, argv: ['cat notes.txt'] })).exitCode, 0);
+	await refusedAsync(reviewRun({ root, head: h, argv: ['cat notes.txt; rm a.js'] }), /separate words/);
+	await refusedAsync(reviewRun({ root, head: h, argv: ['cat notes.txt > x'] }), /separate words/);
+	// a word that looks like shell syntax is only text: nothing is expanded or redirected
+	const literal = await reviewRun({ root, head: h, argv: ['grep', '-c', 'token|$(touch pwned)', 'notes.txt'] });
+	assert.notEqual(literal.exitCode, 0);
+	assert.equal(fs.existsSync(path.join(root, 'pwned')), false);
+	for (const argv of [
+		['rm', '-rf', '.'],
+		['git', 'push'],
+		['bash', '-c', 'ls'],
+		['node', '-e', '1'],
+		['npm', 'install'],
+	])
+		await refusedAsync(reviewRun({ root, head: h, argv }), /dev-factory guard/);
+	await refusedAsync(reviewRun({ root, head: h, argv: [] }), /needs a command/);
+	await refusedAsync(reviewRun({ root, head: 'deadbeef', argv: ['ls'] }), /not the current HEAD/);
+	assert.ok(fs.existsSync(path.join(root, 'a.js')));
+});
+
+test('review run stops a command at its time limit and keeps only a bounded tail of a long output', async () => {
+	const root = peerRepo('verify');
+	fs.writeFileSync(path.join(root, 'big.txt'), 'line of output that repeats\n'.repeat(40000));
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'more');
+	const h = head(root);
+	const slow = await reviewRun({ root, head: h, argv: ['tail', '-f', 'notes.txt'], timeoutMs: 1500 });
+	assert.equal(slow.timedOut, true);
+	assert.notEqual(slow.exitCode, 0);
+	assert.ok(slow.ms < 10000, `stopped after ${slow.ms} ms`);
+	const big = await reviewRun({ root, head: h, argv: ['cat', 'big.txt'] });
+	assert.equal(big.exitCode, 0);
+	assert.ok(fs.statSync(path.join(root, big.file)).size <= 8 * 1024);
+});
+
+test('review run is refused in the find stage, and a non-reviewer or a reviewer of another axis cannot stage or run', () => {
+	const root = peerRepo('find');
+	const h = head(root);
+	const cli = (...args) =>
+		spawnSync('node', [QA, 'review', args[0], '--worktree', root, ...args.slice(1)], {
+			encoding: 'utf8',
+			env: { ...process.env, DF_STATE_DIR: path.join(root, 'state') },
+		});
+	const run = () => cli('run', '--head', h, '--', 'ls');
+	const stage = (s) => cli('stage', '--stage', s, '--head', h, '--findings', '[]');
+	assert.match(run().stderr, /review run is for the verify and recheck stages \(run\.json stage find\)/);
+	assert.match(stage('verify').stderr, /only the peer reviewer of the verify stage records it \(run\.json stage find\)/);
+	const ok = stage('find');
+	assert.equal(ok.status, 0, ok.stderr);
+	peerStage(root, 'verify');
+	const ran = run();
+	assert.equal(ran.status, 0, ran.stderr);
+	assert.equal(JSON.parse(ran.stdout).id, 1);
+	peerStage(root, 'recheck');
+	assert.equal(run().status, 0);
+	for (const other of [{ role: 'builder' }, { role: 'reviewer', axis: 'spec' }, { role: 'debugger' }]) {
+		fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', stage: 'verify', ...other }));
+		assert.notEqual(run().status, 0, JSON.stringify(other));
+		assert.notEqual(stage('verify').status, 0, JSON.stringify(other));
+		assert.match(run().stderr, /only the (reviewer the scheduler dispatched|peer reviewer)/);
+	}
+});
