@@ -786,6 +786,20 @@ export function validate(config, { env = process.env } = {}) {
 		)
 	)
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
+	const publishPartial = dig(config, 'blocked.publishPartial');
+	if (publishPartial !== undefined && typeof publishPartial !== 'boolean') problems.push('blocked.publishPartial must be true or false');
+	const partialLabel = dig(config, 'blocked.partialLabel');
+	if (partialLabel !== undefined && (typeof partialLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(partialLabel)))
+		problems.push('blocked.partialLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		partialLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label'].some(
+			(k) => partialLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push(
+			'blocked.partialLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel and autoMerge.label',
+		);
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');

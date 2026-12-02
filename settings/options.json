@@ -94,6 +94,18 @@
 			"scopeHint": "project",
 			"env": "DF_AGENT_DECIDES"
 		},
+		"blocked.publishPartial": {
+			"group": "Tasks",
+			"title": "Open a [WIP] draft PR for a blocked task",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"blocked.partialLabel": {
+			"group": "Tasks",
+			"title": "Label for a [WIP] draft PR",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"sources.local.dir": {
 			"group": "Sources",
 			"title": "Local tasks folder",

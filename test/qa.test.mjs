@@ -62,6 +62,20 @@ test('start refuses a dirty tree and a ticket with no authored case', () => {
 	);
 });
 
+test('verify refuses a [WIP] title and accepts the same head once retitled; without a title it is unchanged', () => {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'pass', assertion: 'login screen shows the arm button', screenshot: png(root, 'a', 1) });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible after tap', screenshot: png(root, 'b', 2) });
+	done({ root, run: m.run });
+	const head = g(root, 'rev-parse', 'HEAD');
+	for (const t of ['[WIP] Arm button [APP-1]', '  [wip] arm [APP-1]', '[Wip]x'])
+		refused(() => verify({ root, head, run: m.run, prTitle: t }), /the PR is a work-in-progress draft \(\[WIP\] title\)/);
+	assert.equal(verify({ root, head, run: m.run, prTitle: 'Arm button [APP-1]' }).ok, true);
+	assert.equal(verify({ root, head, run: m.run, prTitle: 'Arm button, not [WIP] [APP-1]' }).ok, true);
+	assert.deepEqual(verify({ root, head, run: m.run }), verify({ root, head, run: m.run, prTitle: undefined }));
+});
+
 test('a full walk passes and verify accepts the recorded head', () => {
 	const root = makeRepo();
 	const m = start({ root, key: 'APP-1', profile: 'web' });
@@ -1882,6 +1896,18 @@ test('without --criteria-file ticket lint prints and refuses exactly as before, 
 		assert.equal(no.stdout, '');
 		assert.match(no.stderr, /^qa: ticket lint failed: needs acceptance criteria: add an Acceptance criteria section/);
 	}
+});
+
+test('qa.mjs verify --title-file refuses a [WIP] title before reading anything else', () => {
+	const root = makeRepo();
+	const t = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-qa-title-')), 'title.txt');
+	fs.writeFileSync(t, '[WIP] Add export [APP-1]\n');
+	const r = spawnSync(process.execPath, [QA, 'verify', '--head', 'abc', '--key', 'APP-1', '--worktree', root, '--title-file', t], {
+		cwd: root,
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /the PR is a work-in-progress draft \(\[WIP\] title\)/);
 });
 
 test('ticket lint --criteria-file is refused while tasks.missingCriteria is block (the default) or the settings are unreadable', () => {

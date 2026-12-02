@@ -402,6 +402,29 @@ test('caps.maxAssumed is 2 by default, a non-negative integer, and DF_MAX_ASSUME
 		);
 });
 
+test('blocked.publishPartial is off by default and blocked.partialLabel is a distinct label name', () => {
+	assert.equal(load().blocked.publishPartial, false);
+	assert.equal(load().blocked.partialLabel, 'factory-wip');
+	assert.deepEqual(withSetting('blocked.publishPartial', true), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('blocked.publishPartial', bad).some((p) => /blocked\.publishPartial must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const bad of ['has space', '', 3])
+		assert.ok(
+			withSetting('blocked.partialLabel', bad).some((p) => /blocked\.partialLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of ['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label']) {
+		const same = other.split('.').reduce((o, k) => o[k], load());
+		assert.ok(
+			withSetting('blocked.partialLabel', same).some((p) => /blocked\.partialLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
 test('tasks.questionLabel is a label name that differs from the blocked label', () => {
 	assert.deepEqual(withSetting('tasks.questionLabel', 'needs-answer'), []);
 	for (const bad of ['has space', 'semi;colon', '', 7])

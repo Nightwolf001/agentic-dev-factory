@@ -13,7 +13,8 @@
 // branch the blocker's PR targets). A PR that carries decisions an agent made without a person (a "Decisions made without a
 // person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
 // `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge. A task carrying
-// `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says.
+// `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says, and so is a work-in-progress draft (a
+// `[WIP]` title, or `blocked.partialLabel` on the task or the PR).
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -82,6 +83,11 @@ export function decide(input = {}) {
 	// confirms them by removing the label
 	const confirm = norm(cfg.tasks?.confirmLabel);
 	if (confirm !== '' && have.has(confirm)) refused.push(`it carries assumed criteria nobody confirmed (label ${cfg.tasks.confirmLabel})`);
+	// a draft opened for a blocked task (blocked.publishPartial): its [WIP] title, or the partial label on the task or the PR
+	const partial = norm(cfg.blocked?.partialLabel);
+	const prLabels = labelSet((Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name)));
+	if (/^\s*\[wip\]/i.test(String(pr.title ?? '')) || (partial !== '' && (have.has(partial) || prLabels.has(partial))))
+		refused.push('it is a work-in-progress draft');
 	if (refused.length > 0) return result('refused', via, refused);
 
 	const waiting = [];

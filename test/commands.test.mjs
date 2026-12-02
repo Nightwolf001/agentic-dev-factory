@@ -732,3 +732,17 @@ test('the tick reads replies on tasks with the confirm label as a fix pass and n
 	assert.match(answers, /fix pass with the reply verbatim/);
 	assert.match(answers, /Never remove the confirm label/);
 });
+
+test('the tick opens a [WIP] draft for a block only when blocked.publishPartial is on, and ship verify reads the title', () => {
+	const tick = read('tick.md');
+	const blocked = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(blocked, /config\.mjs" get blocked\.publishPartial` prints `true`; off, the default, nothing below happens/);
+	assert.match(blocked, /rev-list --count origin\/<base>\.\.origin\/<branch>/);
+	assert.match(blocked, /Never for a block before any commit/);
+	assert.match(blocked, /partial-pr\.mjs" body --worktree <worktree> --key <KEY> --reason "<reason>" --decision-file <decision file>/);
+	assert.match(blocked, /gh pr create --draft --base <base> --head <branch>[^\n]*--label <partialLabel>/);
+	assert.match(tick, /verify --head <headRefOid> --key <KEY> --require-review true --worktree <worktree> --title-file <title file>/);
+	assert.match(tick, /--remove-label <partialLabel>/);
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	assert.match(ship, /Retitle it to the title of step 4, without `\[WIP\]`/);
+});

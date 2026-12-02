@@ -450,3 +450,16 @@ test('the confirm label in another case is still found, and without it nothing c
 	assert.equal(decide(base({ labels: [''] })).action, 'merge');
 	assert.equal(decide(base({ cfg: { ...cfg, tasks: { ...cfg.tasks, confirmLabel: '' } }, labels: [''] })).action, 'merge');
 });
+
+const wipCfg = () => ({ ...withCfg({ allowDecisions: true }), blocked: { partialLabel: 'factory-wip' } });
+
+test('auto-merge refuses the partial label and a [WIP] title', () => {
+	const byLabel = decide(base({ cfg: wipCfg(), labels: ['auto-merge', 'Factory-WIP'] }));
+	assert.equal(byLabel.action, 'refused');
+	assert.deepEqual(byLabel.reasons, ['it is a work-in-progress draft']);
+	for (const title of ['[WIP] Add export [APP-1]', ' [wip] x'])
+		assert.deepEqual(decide(withPr({ title, isDraft: true })).reasons, ['it is a work-in-progress draft'], title);
+	// neither: unchanged, and a blank or missing partial label refuses nothing new
+	assert.equal(decide(withPr({ title: 'Add export [APP-1]' }, { cfg: wipCfg() })).action, 'merge');
+	assert.equal(decide(base({ cfg: { ...cfg, blocked: { partialLabel: '' } }, labels: [''] })).action, 'merge');
+});

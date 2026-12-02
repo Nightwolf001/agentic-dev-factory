@@ -9,6 +9,7 @@
 //   qa.mjs done    --run N
 //   qa.mjs mark-na --key KEY --profile web|mobile|service --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
 //   qa.mjs verify  --head SHA (--key KEY | --run N) [--require-review true]   --key finds the run made at that head, or the not-applicable record
+//          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
 //   qa.mjs show    --run N
 //   qa.mjs review record --axis spec|standards --head SHA --summary TEXT --findings JSON   only as the reviewer run.json names for that axis
@@ -923,8 +924,11 @@ export function verify({
 	base = baseFor(root),
 	noAttribution = false,
 	headName = 'the PR head',
+	prTitle,
 }) {
 	if (!head) throw new QaError('verify needs --head');
+	// a draft opened for a blocked task (blocked.publishPartial) is not a finished PR, whatever its QA says
+	if (typeof prTitle === 'string' && /^\s*\[wip\]/i.test(prTitle)) throw new QaError('the PR is a work-in-progress draft ([WIP] title)');
 	if (run == null && !key) throw new QaError('verify needs --run or --key');
 	const problems = [];
 	let full = head;
@@ -1238,6 +1242,7 @@ async function main() {
 					requireReview: a['require-review'] === 'true',
 					specialistAxes: settings.review?.specialistAxes,
 					noAttribution: settings.git?.agentAttribution !== true,
+					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
 				});
 				break;
 			}

@@ -162,6 +162,22 @@ test('the missing-criteria options are project settings in Tasks and Caps, off (
 	}
 });
 
+test('the partial-PR options are project settings in Tasks, off by default', () => {
+	const on = catalog.options['blocked.publishPartial'];
+	assert.ok(on, 'blocked.publishPartial in settings/options.json');
+	assert.equal(on.type, 'boolean');
+	assert.equal(dig(config, 'blocked.publishPartial'), false);
+	const label = catalog.options['blocked.partialLabel'];
+	assert.ok(label, 'blocked.partialLabel in settings/options.json');
+	assert.equal(label.type, 'string');
+	assert.equal(dig(config, 'blocked.partialLabel'), 'factory-wip');
+	for (const o of [on, label]) {
+		assert.equal(o.group, catalog.options['blocked.agentDecides'].group);
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+});
+
 test('coverage.lcovPath is a list, and an older string value is still shown for editing', () => {
 	assert.equal(catalog.options['coverage.lcovPath'].type, 'list');
 	assert.deepEqual(dig(config, 'coverage.lcovPath'), ['coverage/lcov.info']);

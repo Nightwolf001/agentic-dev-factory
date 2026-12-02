@@ -534,9 +534,11 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Blocked tasks
 
-| Key                    | Default | What it does                                                                                                                                                                                                                                                                                              |
-| ---------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `blocked.agentDecides` | `false` | When a build stops on a question (a choice between options, an ambiguity in scope), a fresh-context agent settles it and the build continues, so one open question does not hold up every task that waits on it. Off, the task is labelled and waits for a person. See [Blocked tasks](#blocked-tasks-1). |
+| Key                      | Default         | What it does                                                                                                                                                                                                                                                                                              |
+| ------------------------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `blocked.agentDecides`   | `false`         | When a build stops on a question (a choice between options, an ambiguity in scope), a fresh-context agent settles it and the build continues, so one open question does not hold up every task that waits on it. Off, the task is labelled and waits for a person. See [Blocked tasks](#blocked-tasks-1). |
+| `blocked.publishPartial` | `false`         | On a block, open a draft PR titled `[WIP] <task title> [<KEY>]` with the work the builder pushed, so it can be read while a person answers. Off, nothing is opened. See [Blocked tasks](#blocked-tasks-1).                                                                                                |
+| `blocked.partialLabel`   | `"factory-wip"` | The label on such a PR. Auto-merge refuses a PR with this label (on the PR or the task) or a `[WIP]` title. Must differ from the task labels and `autoMerge.label`.                                                                                                                                       |
 
 #### Models
 
@@ -808,6 +810,8 @@ By default a build that hits a question it cannot answer (two ways to meet the c
 -   `ESCALATE: <reason>`: every option is destructive or irreversible, or involves credentials, production data, spend or a product or legal call only a person can make. The task is blocked as before, with the agent's reason added.
 
 At most `caps.maxDecisions` decisions are made per task. Environment failures, spent budgets, stalls and a task with no acceptance criteria are never decided by an agent; they block as before.
+
+**Work-in-progress draft PR.** With `blocked.publishPartial` on (off by default), after a block the pass opens a draft PR for the work so far, when the builder pushed its branch with commits ahead of the base and the branch has no PR; never for a block before any commit or with no pushed branch. Its title is `[WIP] <task title> [<KEY>]` (`scripts/partial-pr.mjs title`; the key suffix keeps the preflight finding it) and its body (`partial-pr.mjs body --worktree W --key K --reason R --decision-file F`) has the reason, `Decision needed:` with the whole decision on one line, `Done so far:` from `progress-lib.mjs`, and a line saying it is not ready. It carries `blocked.partialLabel`. Auto-merge refuses it (`it is a work-in-progress draft`, for the label on the PR or the task, or the `[WIP]` title) and `qa.mjs verify --title T` (or `--title-file F`) refuses a `[WIP]` title (`the PR is a work-in-progress draft ([WIP] title)`). When the task is built again, the ship phase retitles the same PR without `[WIP]`, and once `verify` passes the pass removes the label.
 
 ## Starting a session
 

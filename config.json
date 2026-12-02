@@ -122,7 +122,9 @@
 		"allowDecisions": false
 	},
 	"blocked": {
-		"agentDecides": false
+		"agentDecides": false,
+		"publishPartial": false,
+		"partialLabel": "factory-wip"
 	},
 	"caps": {
 		"maxOpenPrs": 3,
