@@ -599,6 +599,8 @@ export function validate(config, { env = process.env } = {}) {
 		const v = dig(config, k);
 		if (v != null && (typeof v !== 'string' || !v)) problems.push(`${k} must be a name or null`);
 	}
+	const keepUpToDate = dig(config, 'pr.keepUpToDate');
+	if (keepUpToDate !== undefined && typeof keepUpToDate !== 'boolean') problems.push('pr.keepUpToDate must be true or false');
 	const autoMergeOn = dig(config, 'autoMerge.enabled');
 	if (autoMergeOn !== undefined && typeof autoMergeOn !== 'boolean') problems.push('autoMerge.enabled must be true or false');
 	const autoMergeLabel = dig(config, 'autoMerge.label');

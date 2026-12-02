@@ -37,6 +37,7 @@ export function actionOptions(cfg) {
 		ignoreAuthors: g('tasks.ignoreCommentAuthors') ?? [],
 		bugbot: g('review.bugbot') === true,
 		bugbotAuthor: g('review.bugbotAuthor'),
+		keepUpToDate: g('pr.keepUpToDate') !== false,
 		...stackSettings(cfg),
 	};
 }
@@ -152,12 +153,24 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 		const fp = `st|${key}|${action}|${pr.headRefOid ?? '-'}`;
 		return repeating(fp) ? null : { run: true, reason: `${key} PR ${ACTION_TEXT[action]}`, fingerprint: fp };
 	};
+	// A conflict is remembered the same way, with the PR's own head: a pass that could not settle it (a semantic clash
+	// it turned into a question) is not paid for again until someone pushes or the repeat window passes, and a conflict
+	// already tried does not hide the next PR's change request.
+	const conflictStep = (key, pr) => {
+		const fp = `cf|${key}|${pr.headRefOid ?? '-'}`;
+		return repeating(fp) ? null : { run: true, reason: `${key} PR ${ACTION_TEXT.conflict}`, fingerprint: fp };
+	};
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
 	for (const t of await deps.list({ states: ['inReview'] })) {
 		const pr = await deps.prState(t.key, opts);
 		const action = prNeedsAction(pr, opts);
 		if (STACK_STEPS.includes(action)) {
 			const step = stackStep(t.key, action, pr);
+			if (step) return step;
+			continue;
+		}
+		if (action === 'conflict') {
+			const step = conflictStep(t.key, pr);
 			if (step) return step;
 			continue;
 		}

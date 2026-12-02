@@ -412,6 +412,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"pr.keepUpToDate": {
+			"group": "Git and pull requests",
+			"title": "Keep factory PRs mergeable",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
 		"pr.sizeLabels": {
 			"group": "Git and pull requests",
 			"title": "PR size labels",

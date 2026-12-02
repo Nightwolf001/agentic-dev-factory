@@ -459,7 +459,8 @@ test('an open PR whose mergeable is CONFLICTING answers conflict', () => {
 });
 
 test('mergeable UNKNOWN, MERGEABLE or missing is not a conflict', () => {
-	for (const mergeable of ['UNKNOWN', 'MERGEABLE', undefined, null]) assert.equal(prNeedsAction(conflicting('h1', { mergeable }), keep), null, String(mergeable));
+	for (const mergeable of ['UNKNOWN', 'MERGEABLE', undefined, null])
+		assert.equal(prNeedsAction(conflicting('h1', { mergeable }), keep), null, String(mergeable));
 });
 
 test('with pr.keepUpToDate off a conflicting PR answers nothing, and the setting defaults to on', async () => {
@@ -494,11 +495,18 @@ test('a conflict answer is fingerprinted by head: one session per head, a new he
 });
 
 test('a conflicting PR already tried does not hide a change request on another PR', async () => {
-	const asked = openPr('h9', { author: 'bot', reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }] });
+	const asked = openPr('h9', {
+		author: 'bot',
+		headCommittedAt: '2026-01-01T00:00:00Z',
+		reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }],
+	});
 	const state = { fingerprint: 'cf|R-1|h1', at: new Date().toISOString() };
 	const d = await decide({
 		cfg: load(),
-		deps: deps({ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] }, { 'R-1': conflicting('h1'), 'R-2': asked }),
+		deps: deps(
+			{ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] },
+			{ 'R-1': conflicting('h1'), 'R-2': asked },
+		),
 		state,
 	});
 	assert.equal(d.run, true);

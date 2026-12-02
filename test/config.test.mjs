@@ -910,6 +910,18 @@ test('caps.maxStackedPrs defaults to 10, takes DF_MAX_STACKED_PRS, and must be a
 	assert.deepEqual(validate({ ...c, caps: { ...c.caps, maxStackedPrs: 1 } }), []);
 });
 
+test('pr.keepUpToDate defaults to true and must be true or false', () => {
+	const c = load();
+	assert.equal(c.pr.keepUpToDate, true);
+	for (const bad of ['true', 1, null]) {
+		assert.ok(
+			validate({ ...c, pr: { ...c.pr, keepUpToDate: bad } }).some((p) => /pr\.keepUpToDate must be true or false/.test(p)),
+			String(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, pr: { ...c.pr, keepUpToDate: false } }), []);
+});
+
 // ---- model and effort values ----
 
 const CONFIG_MJS = new URL('../scripts/config.mjs', import.meta.url).pathname;

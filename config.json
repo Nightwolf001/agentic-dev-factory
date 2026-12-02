@@ -95,6 +95,7 @@
 	"pr": {
 		"reviewedOnMergeInto": null,
 		"doneOnMergeInto": null,
+		"keepUpToDate": true,
 		"sizeLabels": {
 			"small": 100,
 			"medium": 500,
