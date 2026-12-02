@@ -20,6 +20,7 @@ import {
 } from '../scripts/frontier.mjs';
 import { merge } from '../scripts/config.mjs';
 import { notionSource } from '../scripts/sources/notion.mjs';
+import { planStack } from '../scripts/stack-lib.mjs';
 
 const cfg = load();
 const task = (key, extra = {}) => ({ key, state: 'ready', updated: '2026-10-15T10:00:00Z', labels: ['dev-factory'], blockedBy: [], ...extra });
@@ -918,20 +919,20 @@ test('prStateFor reads the check rollup and returns checks', () => {
 });
 
 // ---- tasks.stackOnAnyPr: a person's open PR that names the blocker ----
-test('matchesTask: the [KEY] title suffix, the key as a whole word in the title or branch, or a closing keyword in the body', () => {
+test('matchesTask: [KEY] in the title or a closing keyword in the body; a branch or a bare mention is not enough', () => {
 	const m = (pr, key = 'APP-1') => matchesTask({ title: '', headRefName: '', body: '', ...pr }, key);
 	assert.equal(m({ title: 'Add export [APP-1]' }), true);
-	assert.equal(m({ headRefName: 'jo/APP-1-billing' }), true, "a person's open PR whose branch names the blocker");
-	assert.equal(m({ headRefName: 'jo/app-1' }), true, 'case-insensitive');
-	assert.equal(m({ title: 'APP-1: rework billing' }), true);
+	assert.equal(m({ title: '[app-1] Rework billing' }), true, '[KEY] anywhere in the title, case-insensitive');
 	assert.equal(m({ title: 'Rework billing', body: 'Some text.\n\nCloses APP-1' }), true, 'a closing keyword in the body');
 	assert.equal(m({ body: 'fixes: app-1' }), true);
 	assert.equal(m({ body: 'resolved APP-1.' }), true);
-	assert.equal(m({ headRefName: 'jo/APP-12-billing' }), false, 'APP-1 does not match a PR for APP-12');
-	assert.equal(m({ title: 'Add export [APP-12]' }), false);
-	assert.equal(m({ title: 'XAPP-1 work' }), false);
-	assert.equal(m({ body: 'Closes APP-12' }), false);
+	assert.equal(m({ headRefName: 'jo/APP-1-billing' }), false, 'a branch name alone does not match');
+	assert.equal(m({ title: 'APP-1: rework billing' }), false, 'a bare mention in the title does not match');
 	assert.equal(m({ body: 'see APP-1 for context' }), false, 'a mention in the body is not enough');
+	assert.equal(m({ title: 'Add export [APP-12]' }), false, 'APP-1 does not match a PR for APP-12');
+	assert.equal(m({ body: 'Closes APP-12' }), false);
+	assert.equal(m({ title: 'Billing work [OTHER-7]', body: 'Closes APP-1' }), false, "a title ending in another task's [KEY] is that task's PR");
+	assert.equal(m({ title: 'Billing [APP-1] [OTHER-7]' }), false);
 	assert.equal(m({ body: 'Fixes #12' }, 'GH-12'), true, 'a GitHub issue key is closed by #N');
 	assert.equal(m({ body: 'Fixes #123' }, 'GH-12'), false);
 	assert.equal(m({ body: 'Fixes #12' }, 'APP-12'), false, 'only a GitHub key reads #N');
@@ -941,8 +942,8 @@ test('matchesTask: the [KEY] title suffix, the key as a whole word in the title 
 const personPr = (n, extra = {}) => ({
 	number: n,
 	title: 'Rework billing',
-	headRefName: 'jo/APP-1-billing',
-	body: '',
+	headRefName: 'jo/billing',
+	body: 'Closes APP-1',
 	isCrossRepository: false,
 	state: 'OPEN',
 	...extra,
@@ -971,11 +972,11 @@ const ghFor = (open, own = []) => {
 	return { run, calls };
 };
 
-test("with anyPr, prStateFor finds a person's open PR whose branch names the key; off, only the [KEY] title suffix matches", () => {
+test("with anyPr, prStateFor finds a person's open PR that closes the key; off, only the [KEY] title suffix matches", () => {
 	const { run, calls } = ghFor([personPr(8)]);
 	const pr = prStateFor('APP-1', run, { anyPr: true });
 	assert.equal(pr.number, 8);
-	assert.equal(pr.headRefName, 'jo/APP-1-billing');
+	assert.equal(pr.headRefName, 'jo/billing');
 	assert.equal(pr.onOrigin, true);
 	assert.equal(pr.own, false, 'marked as not the factory’s');
 	assert.equal(prStateFor('APP-1', ghFor([personPr(8)]).run), null, 'off: not found');
@@ -986,17 +987,78 @@ test("with anyPr, prStateFor finds a person's open PR whose branch names the key
 test('with anyPr the factory’s own [KEY] PR still wins, and APP-1 does not take a PR for APP-12', () => {
 	const own = [{ number: 3, title: 'Blocker [APP-1]', state: 'OPEN', headRefName: 'task/APP-1-x', body: '' }];
 	assert.equal(prStateFor('APP-1', ghFor([personPr(8)], own).run, { anyPr: true }).number, 3);
-	assert.equal(prStateFor('APP-1', ghFor([personPr(9, { headRefName: 'jo/APP-12-x' })]).run, { anyPr: true }), null);
-	const own12 = prStateFor('APP-1', ghFor([personPr(9, { headRefName: 'jo/APP-12-x' })], []).run, { anyPr: true });
-	assert.equal(own12, null);
+	assert.equal(prStateFor('APP-1', ghFor([personPr(9, { body: 'Closes APP-12' })]).run, { anyPr: true }), null);
 });
 
-test('a cross-repository PR never matches, and a closed one is not looked at', () => {
+test('more than one open PR naming the blocker is ambiguous: the task waits, with the PRs named', () => {
+	const { run, calls } = ghFor([personPr(8), personPr(9, { title: 'Billing, part two [APP-1]' })]);
+	const pr = prStateFor('APP-1', run, { anyPr: true });
+	assert.deepEqual(pr.ambiguous, [8, 9]);
+	assert.notEqual(pr.state, 'OPEN');
+	assert.ok(!calls.some((c) => c.startsWith('pr view')), 'neither is read further');
+	const plan = planStack({
+		blockers: [{ key: 'APP-1', done: false, taskState: 'inProgress', pr }],
+		text: 'Blocked by: APP-1',
+		enabled: true,
+		anyPr: true,
+	});
+	assert.equal(plan.action, 'wait');
+	assert.match(plan.reason, /APP-1 has more than one open PR naming it \(#8, #9\)/);
+});
+
+test('a cross-repository PR never matches, a closed one is not looked at, and the open list is read once per preflight', () => {
 	assert.equal(prStateFor('APP-1', ghFor([personPr(8, { isCrossRepository: true })]).run, { anyPr: true }), null);
-	const { run, calls } = ghFor([personPr(8)]);
-	prStateFor('APP-1', run, { anyPr: true });
-	const listOpen = calls.find((c) => c.startsWith('pr list') && !c.includes('--search'));
-	assert.match(listOpen, /--state open/);
+	const { run, calls } = ghFor([personPr(8), personPr(9, { body: 'Fixes APP-2' })]);
+	const openPrCache = {};
+	prStateFor('APP-1', run, { anyPr: true, openPrCache });
+	prStateFor('APP-2', run, { anyPr: true, openPrCache });
+	const lists = calls.filter((c) => c.startsWith('pr list') && !c.includes('--search'));
+	assert.equal(lists.length, 1, 'one gh pr list for every blocker');
+	assert.match(lists[0], /--state open/);
+});
+
+test('a PR that is not the factory’s own answers no action, whatever it shows', () => {
+	const person = openPr('h1', {
+		own: false,
+		mergeable: 'CONFLICTING',
+		reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }],
+		checks: { failing: [{ name: 't' }], pending: 0 },
+	});
+	assert.equal(prNeedsAction(person, { keepUpToDate: true, fixFailedChecks: true }), null);
+	assert.equal(prNeedsAction({ ...person, own: true }, { keepUpToDate: true, fixFailedChecks: true }), 'conflict');
+});
+
+test('with stackOnAnyPr a blocker still ready is not stacked on: the factory would claim it itself', async () => {
+	const anyCfg = merge(load(), { tasks: { unblockOnPr: true, stackOnAnyPr: true } });
+	const human = { number: 8, state: 'OPEN', headRefName: 'jo/billing', headRefOid: 'h1', onOrigin: true, chain: ['jo/billing'], own: false };
+	const d = {
+		list: async ({ states }) =>
+			states?.[0] === 'ready'
+				? [task('A-1', { blockedBy: [{ key: 'Z-1', done: false }] }), task('B-1', { blockedBy: [{ key: 'A-1', done: false }] })]
+				: [],
+		prState: async (key) => (key === 'A-1' ? human : null),
+	};
+	const r = await decide({ cfg: anyCfg, deps: d, state: null });
+	assert.equal(r.run, false, 'B-1 waits: its blocker A-1 is ready');
+	assert.equal(
+		planStack({ blockers: [{ key: 'A-1', done: false, taskState: 'ready', pr: human }], text: 'Blocked by: A-1', enabled: true, anyPr: true })
+			.reason,
+		'A-1 is ready: the factory would build it itself, so it is not stacked on',
+	);
+});
+
+test('a fix request on the ticket is not hidden by a failing head already tried', async () => {
+	const ciCfg = merge(load(), { review: { fixFailedChecks: true } });
+	const failing = openPr('h1', { author: 'bot', headCommittedAt: '2026-01-01T00:00:00Z', checks: { failing: [{ name: 't' }], pending: 0 } });
+	const d = {
+		list: async ({ states }) => (states?.[0] === 'inReview' ? [task('R-1', { state: 'inReview' })] : []),
+		prState: async () => failing,
+		comments: async () => [{ id: 'c1', author: 'fr', created: '2026-02-01T00:00:00Z', body: 'dev-factory fix rename the helper' }],
+	};
+	const state = { fingerprint: 'x', at: new Date().toISOString(), ciHeads: ['R-1|h1'] };
+	const r = await decide({ cfg: ciCfg, deps: d, state });
+	assert.equal(r.run, true);
+	assert.match(r.reason, /1 fix request\(s\) on the ticket \(R-1\)/);
 });
 
 test('preflight with stackOnAnyPr: a task blocked by an inProgress task with a person’s open PR is claimable', async () => {

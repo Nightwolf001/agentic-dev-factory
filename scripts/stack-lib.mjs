@@ -49,11 +49,14 @@ export function dependsOn({ text, key, files = [] }) {
 	return files.some((f) => mine.includes(f));
 }
 
-const stateOk = (b, anyPr) => (anyPr ? !b.done && b.taskState !== 'done' : ['inReview', 'reviewed'].includes(b.taskState));
+// With anyPr a blocker in any state but done or ready: a ready blocker is the factory's to claim, and building it would race the PR.
+const stateOk = (b, anyPr) => (anyPr ? !b.done && !['done', 'ready'].includes(b.taskState) : ['inReview', 'reviewed'].includes(b.taskState));
 const stackable = (b, anyPr) => stateOk(b, anyPr) && b.pr?.state === 'OPEN' && b.pr.onOrigin === true;
 
 const why = (b, anyPr) => {
+	if (anyPr && b.taskState === 'ready') return `${b.key} is ready: the factory would build it itself, so it is not stacked on`;
 	if (!stateOk(b, anyPr)) return `${b.key} is ${b.taskState ?? 'not started'}`;
+	if (b.pr?.ambiguous) return `${b.key} has more than one open PR naming it (${b.pr.ambiguous.map((n) => `#${n}`).join(', ')})`;
 	if (!b.pr) return `${b.key} has no PR`;
 	if (b.pr.state === 'MERGED') return `${b.key} is merged but not done yet`;
 	if (b.pr.state !== 'OPEN') return `${b.key} has a closed PR`;
