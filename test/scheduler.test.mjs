@@ -905,7 +905,7 @@ test('a pass exports the slots and writes the stream and last-pass.json', () => 
 	assert.equal(new Set(usage.map((x) => x.pass)).size, 1, 'one ingest, one pass id');
 	assert.equal(usage.filter((x) => x.role === 'orchestrator').length, 1, 'ingested once');
 	const pass = runs.filter((x) => x.type === 'pass').at(-1);
-	assert.equal(pass.costUsd, 0.176, 'the pass record reads the result line');
+	assert.equal(pass.costUsd, 0.41049, 'the pass record reads the result line');
 	assert.equal(pass.usage5hStart, 10);
 	assert.equal(typeof pass.usage5hEnd, 'number');
 	assert.equal(pass.outcome, undefined);

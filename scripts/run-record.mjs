@@ -27,7 +27,9 @@ const TOKEN_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite'];
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
 // What the ticket's own usage records add up to (records with this key only: the orchestrator and unattributed records have none).
-// -> null when there is no record for the key. An approx record has no token split, so it adds cost and time but no tokens.
+// -> null when there is no record for the key. A record with no token split (an old approx one: a total only) adds cost and time but no tokens.
+// Information only: the ticket record is written inside the pass, before that pass's own usage records are ingested, so it misses its own
+// pass. The scheduler's per-task estimate sums the usage records itself (usage-lib.mjs estimatePerTask).
 export function ticketUsage(key, records) {
 	const mine = key ? records.filter((r) => r?.type === 'usage' && r.key === key) : [];
 	if (!mine.length) return null;
@@ -35,7 +37,7 @@ export function ticketUsage(key, records) {
 	return {
 		costUsd: sum((r) => r.costEquivUsd),
 		durationS: sum((r) => r.durationMs) / 1000,
-		tokens: Object.fromEntries(TOKEN_FIELDS.map((f) => [f, sum((r) => (r.approx ? 0 : r.tokens?.[f]))])),
+		tokens: Object.fromEntries(TOKEN_FIELDS.map((f) => [f, sum((r) => r.tokens?.[f])])),
 		approx: mine.some((r) => r.approx),
 	};
 }

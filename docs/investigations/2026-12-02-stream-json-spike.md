@@ -195,3 +195,40 @@ The first thing tried worked, so no further search of `claude --help` or the bin
 -   One single-turn subagent in the foreground. A multi-turn subagent (with tool calls) may stream `assistant` lines with `parent_tool_use_id`; not tested. Do not depend on them; the `tool_result`/`task_notification` route works either way.
 -   A background subagent (`run_in_background: true`) was not tested; its usage would arrive on a later `task_notification` and its `tool_use_result` is likely just an async-launch stub. Confirm before relying on it.
 -   Two parallel subagents of different models were not tested; the mapping by `agentId` should hold.
+
+## Multi-turn subagents (final review C2)
+
+The first spike used a one-turn subagent, so it could not tell whether `tool_use_result.usage` and `totalTokens` cover the whole subagent or only its last turn. A second billed session (Claude Code 2.1.334, haiku, `--max-budget-usd 1`, a scratch folder, run once) dispatched one foreground subagent told to read three files one at a time and reply DONE:
+
+```
+claude -p "Use the Agent tool exactly once ... read a.txt, b.txt and c.txt one at a time ... then reply DONE ..." \
+  --output-format stream-json --verbose --no-session-persistence --model haiku --max-budget-usd 1 --allowedTools "Read,Agent"
+```
+
+Result: 27 lines, exit 0, `total_cost_usd` 0.01506. The subagent made 4 model calls (3 Read calls, then DONE).
+
+**Verdict: `tool_use_result.usage`, `totalTokens` and `task_notification.usage.total_tokens` are the subagent's last turn only.** None of them is cumulative. A cumulative per-agent figure exists, but only by adding things up:
+
+| Source                                                                      | input | output | cacheRead | cacheWrite | Note                                                                   |
+| --------------------------------------------------------------------------- | ----: | -----: | --------: | ---------: | ---------------------------------------------------------------------- |
+| `modelUsage` (whole session)                                                |    12 |    955 |   165,530 |     80,233 | `costUSD` = `total_cost_usd` = 0.015055                                |
+| `result.usage` (the orchestrator, cumulative)                               |     4 |    445 |    50,226 |     38,564 | equals the orchestrator's 2 streamed messages for input and cache      |
+| `modelUsage` minus `result.usage` (= the subagent, cumulative)              |     8 |    510 |   115,304 |     41,669 | exact for one subagent                                                 |
+| the subagent's streamed `assistant` lines, deduplicated by `message.id` (3) |     6 |     34 |    73,832 |     41,472 | the first 3 turns; output counted before the reply finished            |
+| `tool_use_result.usage` (the final turn, not streamed)                      |     2 |      5 |    41,472 |        197 | `totalTokens` 41,676 = these four added                                |
+| streamed lines + final turn                                                 |     8 |     39 |   115,304 |     41,669 | input and cache exact; output far too low                              |
+| `task_notification.usage.total_tokens`                                      |       |        |           |            | 41,676: the same last-turn figure, not cumulative                      |
+| `task_progress.usage.total_tokens` (3 lines, new in this run)               |       |        |           |            | 32,818, 41,320, 41,513: each the latest turn's context, not cumulative |
+
+Findings:
+
+-   **A multi-turn subagent's turns do stream** as `assistant` lines with `parent_tool_use_id` (the Agent call) and `agent_id` (the agent id), each with `message.usage`, every turn but the last. The last turn is not streamed; it is in `tool_use_result.usage`. The orchestrator's own turns stream with `parent_tool_use_id: null`, and one message can appear on several lines (a thinking block and a tool_use block share one `message.id` and one usage), so lines are deduplicated by `message.id`.
+-   **Streamed output tokens are a snapshot taken before the reply finished** (the orchestrator streamed 8 output tokens against 445 in `result.usage`; the subagent 39 against 510). Input and cache figures are exact.
+-   **`result.usage` is the orchestrator's cumulative use** (the main thread, every model call), not the last message. So `modelUsage` minus `result.usage` is what all subagents used together, exactly, per model.
+-   `modelUsage.costUSD` is priced with the 1-hour cache write at twice the input price (here 38,564 of the 80,233 written tokens were 1-hour writes, the orchestrator's); the price table prices every write at the 5-minute price, so the ledger's figures differ from `total_cost_usd` by that, and the signed reconcile record carries the difference.
+
+What the ledger does with it (`scripts/usage-ledger.mjs`):
+
+-   The orchestrator record is `result.usage` (exact). Per model, what `modelUsage` has beyond the orchestrator is split across the subagents of that model, per token kind, in proportion to each agent's streamed turns plus its final turn (a background agent with nothing streamed: its notification total). One subagent on a model gets the remainder exactly; two or more share it, and their records are marked `approx`. The records add up to `total_cost_usd` within $0.01, with the signed reconcile record as before.
+-   The live pass spend (`pass-spend.json`, before the result line exists) is every streamed message, the orchestrator's and the subagents', deduplicated by `message.id` and priced, plus each finished subagent's final turn. It errs low: streamed output tokens are counted before the reply finished.
+-   Not tested: a background subagent's streamed lines (assumed to stream the same way, joined by `agent_id`), and parallel subagents of different models.
