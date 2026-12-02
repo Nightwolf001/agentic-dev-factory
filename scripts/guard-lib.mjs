@@ -1132,12 +1132,12 @@ export function hitsTrackerHost(inv, ctx = {}, vars = {}) {
 // `node <plugin>/scripts/<script>`, `node <plugin>/scripts/cli.mjs <command>` or `dev-factory <command>` (the launcher, by any path,
 // also through bash), each with the subcommand the shell hands over after quotes are removed. A word built at run time ($cmd,
 // $(...), a brace list) is not a read. `mcp write-config` writes the pass's server file, which is the scheduler's step.
-const CONFIG_READS = new Set(['get', 'agent', 'validate']);
+const CONFIG_READS = new Set(['get', 'agent', 'models', 'validate']);
 const FACTORY_WRITERS = {
 	'config.mjs': {
 		cli: 'config',
 		reads: (a) => CONFIG_READS.has(a[0]),
-		what: `config writes (write-from-env) fill ${PROJECT_DIR}/ from the owner's environment; a factory run reads the configuration only (get, agent, validate)`,
+		what: `config writes (write-from-env) fill ${PROJECT_DIR}/ from the owner's environment; a factory run reads the configuration only (get, agent, models, validate)`,
 	},
 	'settings.mjs': {
 		cli: 'settings',

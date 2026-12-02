@@ -194,3 +194,41 @@ test('doctor says which engines to start when the docker daemon does not answer'
 	assert.match(out, /FAIL {2}docker daemon unreachable: start OrbStack or Docker Desktop/);
 	assert.match(out, /FAIL {2}docker compose missing/, 'the docker checks ran');
 });
+
+// ---- models ----
+
+test('doctor prints the model and effort of every operation with their sources, and warns where effort may be lowered', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { reviewer: 'opus', efforts: { reviewer: 'max' } } }));
+	const r = m.run();
+	assert.match(r.stdout, /ok {4}scheduled pass: model sonnet \(default\), effort high \(default\)/);
+	assert.match(r.stdout, /ok {4}reviewer: model opus \(project\), effort max \(project\)/);
+	assert.match(r.stdout, /ok {4}blocked-task decision: model sonnet \(default\), effort low \(default\)/);
+	assert.match(r.stdout, /warn {2}reviewer: effort max .*Claude Code/);
+	assert.doesNotMatch(r.stdout, /FAIL {2}.*(model|effort)/);
+});
+
+test('a bad model is a doctor FAIL whose first line names the key, its value and its layer', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { builder: 'fabel' } }));
+	const r = m.run('--ci');
+	assert.equal(r.status, 1);
+	assert.match(r.stdout, /FAIL {2}config\.json invalid: models\.builder is "fabel" \(project\)/);
+	m.env.DF_EFFORT = 'ultra';
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), '{}');
+	assert.match(m.run('--ci').stdout, /FAIL {2}config\.json invalid: DF_EFFORT=ultra \(models\.effort\)/);
+});
+
+test('a bad models.effort is reported by exactly one FAIL line', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { effort: 'ultra' } }));
+	const r = m.run('--ci');
+	assert.equal(r.status, 1);
+	const fails = r.stdout.split('\n').filter((l) => l.startsWith('FAIL') && /ultra|models\.effort/.test(l));
+	assert.equal(fails.length, 1, fails.join('\n'));
+	assert.match(fails[0], /config\.json invalid: models\.effort is "ultra" \(project\)/);
+	assert.match(r.stdout, /ok {4}debugger: model sonnet \(default\), effort high \(default\)/, 'the rows that are fine are still shown');
+});

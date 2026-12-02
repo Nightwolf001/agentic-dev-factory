@@ -6,7 +6,10 @@
 //   4. env       the DF_* variables of ENV_OVERRIDES, applied by get()
 // The plugin carries no organisation: a team's tracker, branches and environments live in its repository.
 //   config.mjs get <dotted.path>        print one value (JSON for objects and arrays)
-//   config.mjs agent <role>             print the model and effort a role runs with
+//   config.mjs agent <role>             print the model and effort a role runs with (also orchestrator, the scheduled pass,
+//                                       and improve-scan, the improvement scan); exit 1 naming the role on an invalid value
+//   config.mjs models [--doctor]        print the model and effort of every operation and where each comes from; --doctor
+//                                       prints doctor lines (ok, warn, FAIL); exit 1 when any value is invalid
 //   config.mjs validate                 exit 1 and list problems; each notice is printed as `note: ...` on stderr
 //   config.mjs write-from-env [--if-set] [--force]
 //                                       write .devfactory/config.json from DF_PROJECT_CONFIG and .devfactory/qa.yaml from
@@ -29,6 +32,49 @@ export const SOURCES = ['local', 'github', 'notion', 'jira'];
 export const SCHEDULERS = ['auto', 'launchd', 'github-actions', 'routine', 'none'];
 export const REPO_SKILL_PHASES = ['implement', 'qa', 'review', 'ship', 'diagnose'];
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
+
+// The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
+// The two paths differ: the Agent tool takes only the four aliases, while `claude -p --model` (the scheduled pass and the
+// improvement scan) also takes best, opusplan, the long-context [1m] forms and a full model id. A value outside these is
+// refused before any session starts: `claude -p` ignores an unknown effort with a warning and fails at the first API call on
+// an unknown model, and the Agent tool refuses either, after the orchestrating session has been paid for.
+export const AGENT_MODELS = ['sonnet', 'opus', 'haiku', 'fable'];
+export const SESSION_ALIASES = [...AGENT_MODELS, 'best', 'opusplan'];
+export const LONG_CONTEXT_ALIASES = ['sonnet', 'opus', 'fable'];
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// A full id in any provider's form: claude-opus-5-5, a Bedrock profile or ARN (us.anthropic.claude-...-v1:0, arn:aws:...),
+// a Vertex id (claude-opus-4-1@20250805) or a gateway name (anthropic/claude-...). Only its shape is checked, so a new model
+// or provider needs no release.
+const FULL_ID = /^[A-Za-z0-9._:/@[\]-]+$/;
+const isFullId = (v) => v.includes('claude') && FULL_ID.test(v);
+export const isAgentModel = (v) => AGENT_MODELS.includes(v);
+export const isSessionModel = (v) =>
+	typeof v === 'string' && (SESSION_ALIASES.includes(v) || LONG_CONTEXT_ALIASES.some((a) => v === `${a}[1m]`) || isFullId(v));
+// Full ids Claude Code lowers effort for without a message (its built-in fallback list; for an alias Claude Code decides).
+const NO_XHIGH = /^claude-(3-|opus-4-[0156]\b|sonnet-4-[056]\b|haiku-4-5\b)/;
+const NO_MAX = /^claude-(3-|opus-4-[015]\b|sonnet-4-[05]\b|haiku-4-5\b)/;
+
+// The two sessions the factory starts itself, beside the agent roles. The improvement scan shares the improver's keys.
+export const SESSION_ROLES = ['orchestrator', 'improve-scan'];
+const MODEL_KEYS = [...ROLES, 'orchestrator'];
+const EFFORT_ROLES = [...ROLES, 'orchestrator'];
+const modelKeyOf = (role) => (role === 'improve-scan' ? 'improver' : role);
+// The session key takes what `claude --model` takes; every other model key is passed to the Agent tool.
+const modelKind = (key) => (key === 'models.orchestrator' ? 'session' : 'agent');
+
+const show = (v) => (v === undefined ? 'unset' : JSON.stringify(v));
+// Why a value is refused for `kind`, or null when it is fine.
+function refusal(kind, v) {
+	if (kind === 'effort') return EFFORTS.includes(v) ? null : `not an effort level (${EFFORTS.join(', ')})`;
+	if (kind === 'session')
+		return isSessionModel(v)
+			? null
+			: `not a model claude --model takes (${SESSION_ALIASES.join(', ')}, ${LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`).join(', ')} or a full model id that contains claude)`;
+	if (isAgentModel(v)) return null;
+	return isSessionModel(v)
+		? 'the Agent tool takes only sonnet, opus, haiku or fable (a full id, best, opusplan or a [1m] form works only for models.orchestrator)'
+		: `not a model the Agent tool takes (${AGENT_MODELS.join(', ')})`;
+}
 
 export const ENV_OVERRIDES = {
 	'caps.maxOpenPrs': 'DF_MAX_OPEN_PRS',
@@ -75,6 +121,7 @@ const REQUIRED = [
 	'models.debugger',
 	'models.researcher',
 	'models.improver',
+	'models.promoter',
 	'caps.maxResumes',
 	'caps.frontierRepeatHours',
 	'caps.stallMinutes',
@@ -281,14 +328,128 @@ export function setIn(layer, dotted, value, { from = process.cwd(), env = proces
 	return file;
 }
 
+// One operation's model and effort: the value, the key it was read from and where that key's value comes from (the DF_*
+// variable, a layer, or 'config' for a configuration handed in without its layers). The effort is models.efforts.<role>,
+// else models.effort. `problem` names the first invalid value, null when both are fine.
+function resolve(role, { config, env, ls }) {
+	const key = modelKeyOf(role);
+	const from = (dotted) => {
+		const name = ENV_OVERRIDES[dotted];
+		if (name && env[name] !== undefined && env[name] !== '') return name;
+		return ls ? sourceFrom(ls, dotted, env) : 'config';
+	};
+	const modelKey = `models.${key}`;
+	const ownEffort = get(`models.efforts.${key}`, { config, env });
+	const effortKey = ownEffort != null ? `models.efforts.${key}` : 'models.effort';
+	const model = get(modelKey, { config, env });
+	const effort = get(effortKey, { config, env });
+	const out = { role, model, modelKey, modelSource: from(modelKey), effort, effortKey, effortSource: from(effortKey) };
+	const describe = (dotted, source, v) =>
+		ENV_OVERRIDES[dotted] === source ? `${source}=${v} (${dotted})` : `${dotted} is ${show(v)}${source === 'config' ? '' : ` (${source})`}`;
+	const kind = role === 'orchestrator' ? 'session' : 'agent';
+	out.problem =
+		model == null
+			? `${modelKey} is not set`
+			: (refusal(kind, model) && `${describe(modelKey, out.modelSource, model)}: ${refusal(kind, model)}`) ||
+				(refusal('effort', effort) && `${describe(effortKey, out.effortSource, effort)}: ${refusal('effort', effort)}`) ||
+				null;
+	return out;
+}
+
 // The model and effort an agent of `role` runs with: models.<role>, and models.efforts.<role> over models.effort. Commands
 // pass these to every Agent dispatch, so the settings reach the agents; an agent's own frontmatter is only the fallback.
-export function agentSettings(role, { config = load(), env = process.env } = {}) {
-	if (!ROLES.includes(role)) throw new Error(`no such agent role: ${role} (one of ${ROLES.join(', ')})`);
-	return {
-		model: get(`models.${role}`, { config, env }) ?? get('models.builder', { config, env }),
-		effort: get(`models.efforts.${role}`, { config, env }) ?? get('models.effort', { config, env }),
+// `orchestrator` is the scheduled pass and `improve-scan` the improvement scan (the improver's keys). An invalid value, or a
+// model that is not set, throws an error that names the role: a command stops there instead of dispatching without it.
+export function agentSettings(role, { config, env = process.env, ls } = {}) {
+	if (!ROLES.includes(role) && !SESSION_ROLES.includes(role))
+		throw new Error(`no such agent role: ${role} (one of ${[...ROLES, ...SESSION_ROLES].join(', ')})`);
+	if (!config) {
+		ls ??= layers({ env });
+		config = ls.reduce((acc, l) => merge(acc, l.data), {});
+	}
+	const r = resolve(role, { config, env, ls });
+	if (r.problem) throw new Error(`${role}: ${r.problem}`);
+	return { model: r.model, effort: r.effort };
+}
+
+// A warning, never a failure: Claude Code lowers xhigh and max to high, without a message, on a model that does not support
+// them. Which model an alias is and what it supports is Claude Code's to decide, so only a full id is known to be lowered.
+function effortWarning(model, effort) {
+	if (effort !== 'xhigh' && effort !== 'max') return null;
+	const lowered = typeof model === 'string' && (effort === 'max' ? NO_MAX : NO_XHIGH).test(model);
+	return lowered
+		? `effort ${effort} on ${model}: Claude Code lowers it to high without a message, since this model does not support ${effort}`
+		: `effort ${effort} on ${model}: Claude Code lowers it to high without a message on a model that does not support ${effort}`;
+}
+
+// Every operation that runs on a model the settings choose, in the order a pass meets them. The blocked-task decision
+// (blocked.agentDecides) is the researcher agent run on the builder's model with the researcher's effort.
+export const OPERATIONS = [
+	{ operation: 'scheduled pass', role: 'orchestrator' },
+	{ operation: 'improve scan', role: 'improve-scan' },
+	{ operation: 'builder', role: 'builder' },
+	{ operation: 'reviewer', role: 'reviewer' },
+	{ operation: 'debugger', role: 'debugger' },
+	{ operation: 'researcher', role: 'researcher' },
+	{ operation: 'blocked-task decision', role: 'researcher', modelRole: 'builder' },
+	{ operation: 'improver', role: 'improver' },
+	{ operation: 'promoter', role: 'promoter' },
+];
+
+// One row per operation: model, effort, the source of each, the problem (null when fine) and a warning (null when none).
+export function modelRows({ from = process.cwd(), env = process.env } = {}) {
+	const ls = layers({ from, env });
+	const config = ls.reduce((acc, l) => merge(acc, l.data), {});
+	return OPERATIONS.map(({ operation, role, modelRole }) => {
+		const r = resolve(role, { config, env, ls });
+		const m = modelRole ? resolve(modelRole, { config, env, ls }) : r;
+		const row = {
+			operation,
+			role: modelRole ? `${role} (${modelRole} model)` : role,
+			model: m.model,
+			modelSource: m.modelSource,
+			effort: r.effort,
+			effortSource: r.effortSource,
+			problem: modelRole ? m.problem || r.problem : r.problem,
+		};
+		row.warning = row.problem ? null : effortWarning(row.model, row.effort);
+		return row;
+	});
+}
+
+// Problems with the model and effort keys of `config`, and with the DF_* variables that override them.
+function modelProblems(config, env, ls) {
+	const problems = [];
+	const models = dig(config, 'models');
+	if (!isObject(models)) return problems;
+	const where = (dotted) => {
+		if (!ls) return '';
+		const source = sourceFrom(ls, dotted, { DF_CONFIG: env.DF_CONFIG });
+		return source === 'default' ? ' (default)' : ` (${source})`;
 	};
+	const known = [...MODEL_KEYS, 'effort', 'efforts'];
+	for (const k of Object.keys(models)) if (!known.includes(k)) problems.push(`models.${k} is not a setting (models takes ${known.join(', ')})`);
+	for (const k of MODEL_KEYS) {
+		const v = models[k];
+		if (v == null) continue; // a missing key is reported by the required list
+		const why = refusal(modelKind(`models.${k}`), v);
+		if (why) problems.push(`models.${k} is ${show(v)}${where(`models.${k}`)}: ${why}`);
+	}
+	if (models.effort != null && refusal('effort', models.effort))
+		problems.push(`models.effort is ${show(models.effort)}${where('models.effort')}: ${refusal('effort', models.effort)}`);
+	if (models.efforts !== undefined && !isObject(models.efforts)) problems.push('models.efforts must map roles to effort levels');
+	else
+		for (const [role, v] of Object.entries(models.efforts ?? {})) {
+			if (!EFFORT_ROLES.includes(role)) problems.push(`models.efforts.${role} is not a role (one of ${EFFORT_ROLES.join(', ')})`);
+			else if (v != null && refusal('effort', v))
+				problems.push(`models.efforts.${role} is ${show(v)}${where(`models.efforts.${role}`)}: ${refusal('effort', v)}`);
+		}
+	for (const [dotted, name] of Object.entries(ENV_OVERRIDES)) {
+		if (!dotted.startsWith('models.') || env[name] === undefined || env[name] === '') continue;
+		const why = refusal(dotted === 'models.effort' ? 'effort' : modelKind(dotted), env[name]);
+		if (why) problems.push(`${name}=${env[name]} (${dotted}): ${why}`);
+	}
+	return problems;
 }
 
 export function requiredFor(config) {
@@ -340,12 +501,14 @@ const nonEmptyNames = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => 
 
 // With no argument the configuration in effect is checked, and so is each layer on its own: a required server turned off
 // in the user's file is a mistake even where the project's file turns it back on.
-export function validate(config) {
+// The DF_* model and effort variables in `env` are checked too, and in the layered form each bad model or effort names its layer.
+export function validate(config, { env = process.env } = {}) {
 	const layered = config === undefined;
-	if (layered) config = load();
+	const ls = layered ? layers({ env }) : null;
+	if (layered) config = ls.reduce((acc, l) => merge(acc, l.data), {});
 	const source = dig(config, 'tasks.source');
 	const problems = [];
-	const offered = layered ? layers().map((l) => l.data) : [config];
+	const offered = layered ? ls.map((l) => l.data) : [config];
 	for (const p of offered.flatMap((data) => togglesProblems(data, config))) if (!problems.includes(p)) problems.push(p);
 	if (!SOURCES.includes(source)) problems.push(`tasks.source must be one of ${SOURCES.join(', ')}`);
 	for (const k of requiredFor(config)) {
@@ -582,6 +745,7 @@ export function validate(config) {
 			problems.push(`telemetry.scrubPatterns has an invalid pattern: ${pat}`);
 		}
 	}
+	problems.push(...modelProblems(config, env, ls));
 	return problems;
 }
 
@@ -659,12 +823,53 @@ if (isMain(import.meta.url)) {
 		}
 		console.log(typeof v === 'object' ? JSON.stringify(v) : v);
 	} else if (cmd === 'agent') {
+		if (!ROLES.includes(arg) && !SESSION_ROLES.includes(arg)) {
+			console.error(`config: no such agent role: ${arg} (one of ${[...ROLES, ...SESSION_ROLES].join(', ')})`);
+			process.exit(3);
+		}
 		try {
 			console.log(JSON.stringify(agentSettings(arg)));
 		} catch (e) {
+			// an invalid value: nothing on stdout, so a command or a pass script has nothing to pass on
 			console.error(`config: ${e.message}`);
-			process.exit(3);
+			process.exit(1);
 		}
+	} else if (cmd === 'models') {
+		const rows = modelRows();
+		if (flag('--doctor')) {
+			for (const r of rows) {
+				if (r.problem) console.log(`FAIL ${r.operation}: ${r.problem}`);
+				else console.log(`ok   ${r.operation}: model ${r.model} (${r.modelSource}), effort ${r.effort} (${r.effortSource})`);
+				if (r.warning) console.log(`warn ${r.operation}: ${r.warning}`);
+			}
+		} else {
+			const head = ['operation', 'role', 'model', 'source', 'effort', 'source', 'status'];
+			const cells = rows.map((r) => [
+				r.operation,
+				r.role,
+				String(r.model),
+				r.modelSource,
+				String(r.effort),
+				r.effortSource,
+				r.problem ? 'FAIL' : 'ok',
+			]);
+			const widths = head.map((h, i) => Math.max(h.length, ...cells.map((c) => c[i].length)));
+			for (const line of [head, ...cells])
+				console.log(
+					line
+						.map((c, i) => c.padEnd(widths[i]))
+						.join('  ')
+						.trimEnd(),
+				);
+			for (const r of rows) {
+				if (r.problem) console.log(`FAIL ${r.operation}: ${r.problem}`);
+				if (r.warning) console.log(`warn ${r.operation}: ${r.warning}`);
+			}
+			console.log(
+				"interactive commands (/build, /quick, /improve, /validate, /plan run by a person) and Claude Code routines run on the person's or the routine's own session model; the agents they dispatch use the rows above",
+			);
+		}
+		if (rows.some((r) => r.problem)) process.exit(1);
 	} else if (cmd === 'validate') {
 		for (const n of notices()) console.error(`note: ${n}`);
 		const problems = validate();
@@ -694,7 +899,7 @@ if (isMain(import.meta.url)) {
 		for (const m of messages) console.error(`config: ${m}`);
 		process.exit(code);
 	} else {
-		console.error('usage: config.mjs get <path> | agent <role> | validate | write-from-env [--if-set] [--force]');
+		console.error('usage: config.mjs get <path> | agent <role> | models [--doctor] | validate | write-from-env [--if-set] [--force]');
 		process.exit(3);
 	}
 }

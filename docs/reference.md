@@ -307,6 +307,7 @@ The old `dev-factory.config.json` at the repository root is still read when `.de
 dev-factory config get debug                  # what is in effect now, defaults and your file merged
 dev-factory config get source.states.inProgress   # `source.` reads from the active task source
 dev-factory config validate                   # lists every problem; also part of `dev-factory doctor`
+dev-factory config models                     # the model and effort of every operation, and where each comes from
 ```
 
 `/dev-factory:setup` and [the settings page](#settings-page) write these files for you. Edits take effect on the next command or pass; a scheduled pass reads the files fresh each time, and a cloud run writes `.devfactory/` from its variables first (see [Cloud and Claude environments](#cloud-and-claude-environments)). A mistake is caught by `dev-factory config validate` before it can do harm (wrong source name, missing Jira site, a negative number, an invalid scrub pattern).
@@ -504,17 +505,29 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Models
 
-| Key                   | Default           | What it does                                                                        |
-| --------------------- | ----------------- | ----------------------------------------------------------------------------------- |
-| `models.orchestrator` | `"sonnet"`        | Model of the scheduled pass.                                                        |
-| `models.builder`      | `"sonnet"`        | Model of the builder agent.                                                         |
-| `models.reviewer`     | `"sonnet"`        | Model of the reviewers.                                                             |
-| `models.debugger`     | `"sonnet"`        | Model of the debugger.                                                              |
-| `models.researcher`   | `"haiku"`         | Model of the researcher.                                                            |
-| `models.improver`     | `"sonnet"`        | Model of the improver.                                                              |
-| `models.promoter`     | `"sonnet"`        | Model of the promoter.                                                              |
-| `models.effort`       | `"high"`          | Default effort level.                                                               |
-| `models.efforts`      | `see config.json` | Effort per role (`debugger`, `researcher`, `improver`), overriding `models.effort`. |
+| Key                   | Default           | What it does                                                                                                                   |
+| --------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `models.orchestrator` | `"sonnet"`        | Model of the scheduled pass (the `claude -p` session of `tick.sh`).                                                            |
+| `models.builder`      | `"sonnet"`        | Model of the builder agent, and of the researcher agent that settles a blocked task (`blocked.agentDecides`).                  |
+| `models.reviewer`     | `"sonnet"`        | Model of the reviewers.                                                                                                        |
+| `models.debugger`     | `"sonnet"`        | Model of the debugger.                                                                                                         |
+| `models.researcher`   | `"haiku"`         | Model of the researcher.                                                                                                       |
+| `models.improver`     | `"sonnet"`        | Model of the improver agent, and of the improvement scan session (`improve.sh`), which shares the improver's keys.             |
+| `models.promoter`     | `"sonnet"`        | Model of the promoter. Required: it no longer falls back to the builder's model.                                               |
+| `models.effort`       | `"high"`          | Effort of every operation without an entry in `models.efforts`, the scheduled pass included.                                   |
+| `models.efforts`      | `see config.json` | Effort per role, overriding `models.effort`: `orchestrator` (the scheduled pass) and any of the six agent roles; no other key. |
+
+What each key accepts depends on where its value goes, so `dev-factory config validate` checks it before any session is paid for:
+
+-   Agent models: `sonnet` `opus` `haiku` `fable`. Every key but `models.orchestrator` is passed to the Agent tool, which takes only these four.
+-   Session models: `sonnet` `opus` `haiku` `fable` `best` `opusplan` `sonnet[1m]` `opus[1m]` `fable[1m]`. Also any full model id that contains `claude` and only letters, digits and `. _ : / @ [ ] -`, so a provider's own form works: `claude-opus-5-5` (with or without `[1m]`), a Bedrock profile or ARN (`us.anthropic.claude-opus-4-5-20251101-v1:0`), a Vertex id (`claude-opus-4-1@20250805`) or a gateway name. Only `models.orchestrator` (`DF_MODEL`) takes these, since only `claude -p --model` accepts them.
+-   Effort levels: `low` `medium` `high` `xhigh` `max`. They hold for `models.effort` and every `models.efforts` entry; `med` and `ultracode` are refused too, so one value is valid on both paths.
+
+The check covers each layer's value, naming the layer (`models.builder is "fabel" (project): ...`), the `DF_*` variables that override a model or effort (`DF_EFFORT=ultra (models.effort): not an effort level ...`), an empty string or a number, and an unknown key under `models` or `models.efforts`. `dev-factory config agent <role>` checks the pair it prints and exits 1 naming the role, so an interactive `/build` or `/quick` stops before a dispatch; `tick.sh` (`agent orchestrator`) and `improve.sh` (`agent improve-scan`) refuse to start `claude` the same way, and a scheduled pass records the reason as its alert. The lists were read from Claude Code 2.1.334; a newer model id or provider form still passes on the session path, since only its shape is checked.
+
+The shipped `models.efforts` entries for `debugger`, `researcher` and `improver` win over `models.effort` and `DF_EFFORT`, which reach only the roles without an entry (and the scheduled pass). To change those three, set their own entry. Claude Code lowers `xhigh` and `max` to `high`, without a message, on a model that does not support them: the doctor shows that as a warning, never a failure.
+
+`dev-factory config models` prints one row per operation (scheduled pass, improve scan, builder, reviewer, debugger, researcher, blocked-task decision, improver, promoter) with its model, effort and where each comes from (`default`, `user`, `project`, `file` or the `DF_*` variable); `dev-factory doctor` prints the same rows. Interactive commands and Claude Code routines run on the person's or the routine's own session model, and their dispatched agents use these rows.
 
 #### Environment
 
@@ -774,7 +787,7 @@ A scheduled job runs in a real environment: `TERM=xterm-256color` (project scrip
 
 A pass that cannot reach a tool it needs (the task source, GitHub) waits for MCP servers still connecting, then ends with `tick: aborted <reason>` and claims, comments and blocks nothing. The scheduler does not remember that queue as looked at, so the next pass reads it again. The open-PR cap counts only the factory's own PRs (`scripts/open-prs.mjs`): those whose title or branch carries, as a whole word, the key of a task in progress or in review. A count that fails is "unknown", and unknown never claims.
 
-Every agent a command dispatches runs with the model and effort its settings name: `dev-factory config agent <role>` prints `{"model","effort"}` from `models.<role>`, `models.efforts.<role>` and `models.effort`, and the commands pass both to the Agent tool, so `models.reviewer` and the others take effect. A pass record (`~/.dev-factory/runs/runs.jsonl`) carries `wallMs`, the clock time of the whole pass (`durationMs` covers only the last session), and `subtype`, how the session ended.
+Every agent a command dispatches runs with the model and effort its settings name: `dev-factory config agent <role>` prints `{"model","effort"}` from `models.<role>`, `models.efforts.<role>` and `models.effort`, and the commands pass both to the Agent tool, so `models.reviewer` and the others take effect. It exits 1 on an invalid value, and the command then stops instead of dispatching without them. `agent orchestrator` and `agent improve-scan` are the pair the two pass scripts start `claude` with. A pass record (`~/.dev-factory/runs/runs.jsonl`) carries `wallMs`, the clock time of the whole pass (`durationMs` covers only the last session), and `subtype`, how the session ended.
 
 In a Claude session the same thing is `/dev-factory:scheduler on|off|status`. `off` keeps the jobs and the configuration; `on` restores them. What each scheduler does:
 

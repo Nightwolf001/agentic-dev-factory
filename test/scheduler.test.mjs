@@ -688,3 +688,115 @@ test('the pause switch is kept in the machine folder, and one an older install l
 	assert.equal(spawnSync('bash', [SCRIPT, 'on', 'improve'], { encoding: 'utf8', env, cwd: f.repo }).status, 0);
 	assert.equal(paused('improve'), 'no');
 });
+
+// ---- the pass runs with the validated model and effort ----
+
+// A copy of the plugin whose doctor always passes, so the pass script's own check is what is tested.
+function pluginWithoutDoctor() {
+	const copy = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-plugin-'))), 'plugin');
+	fs.cpSync(ROOT, copy, { recursive: true, filter: (src) => !/\/(\.git|node_modules)$/.test(src) });
+	fs.writeFileSync(path.join(copy, 'scripts/doctor.sh'), '#!/usr/bin/env bash\necho "ok    doctor stand-in"\nexit 0\n');
+	return copy;
+}
+
+for (const script of ['tick', 'improve']) {
+	const role = script === 'tick' ? 'orchestrator' : 'improve-scan';
+	test(`${script}.sh starts claude with the ${role} model and effort`, () => {
+		const f = passFixture(RESULT);
+		f.env.DF_LOG = path.join(f.home, `${script}.log`);
+		fs.writeFileSync(
+			path.join(f.repo, 'dev-factory.config.json'),
+			JSON.stringify({
+				tasks: { source: 'local' },
+				sources: { local: { dir: '.factory/tasks' } },
+				models: { orchestrator: 'opus[1m]', efforts: { orchestrator: 'max', improver: 'medium' } },
+			}),
+		);
+		const { args, log } = runPass(f, script);
+		const at = (flag) => args[args.indexOf(flag) + 1];
+		assert.equal(at('--model'), script === 'tick' ? 'opus[1m]' : 'sonnet', log);
+		assert.equal(at('--effort'), script === 'tick' ? 'max' : 'medium', log);
+	});
+
+	test(`${script}.sh refuses to start claude on an invalid model or effort and logs why`, () => {
+		const plugin = pluginWithoutDoctor();
+		const f = passFixture(RESULT);
+		const log = path.join(f.home, `${script}.log`);
+		const env = { ...f.env, DF_LOG: log, ...(script === 'tick' ? { DF_MODEL: 'fabel' } : {}) };
+		if (script === 'improve')
+			fs.writeFileSync(
+				path.join(f.repo, 'dev-factory.config.json'),
+				JSON.stringify({
+					tasks: { source: 'local' },
+					sources: { local: { dir: '.factory/tasks' } },
+					models: { efforts: { improver: 'ultra' } },
+				}),
+			);
+		const r = spawnSync('bash', [path.join(plugin, 'scripts', `${script}.sh`)], { encoding: 'utf8', env, cwd: f.repo, timeout: 90000 });
+		assert.notEqual(r.status, 0);
+		assert.equal(fs.existsSync(path.join(f.home, 'claude-args')), false, 'claude was never started');
+		const text = fs.readFileSync(log, 'utf8');
+		const why =
+			script === 'tick' ? /orchestrator: DF_MODEL=fabel \(models\.orchestrator\)/ : /improve-scan: models\.efforts\.improver is "ultra"/;
+		assert.match(text, why);
+		if (script === 'tick') assert.match(JSON.parse(fs.readFileSync(path.join(f.state, 'preflight-alert.json'), 'utf8')).reason, why);
+	});
+}
+
+test('a bad model stops the pass at the doctor, and the alert names the key', () => {
+	const f = passFixture(RESULT);
+	f.env.DF_MODEL = 'fabel';
+	const r = f.tick();
+	assert.equal(r.status, 1);
+	const args = path.join(f.home, 'claude-args');
+	assert.equal(fs.existsSync(args) && fs.readFileSync(args, 'utf8').split('\n').includes('-p'), false, 'no session was started');
+	assert.match(
+		JSON.parse(fs.readFileSync(path.join(f.state, 'preflight-alert.json'), 'utf8')).reason,
+		/^doctor: config\.json invalid: DF_MODEL=fabel/,
+	);
+});
+
+// config.mjs in a plugin copy answers `agent` from DF_TEST_AGENT: "noise" prints a warning on stderr before valid JSON,
+// "empty" prints a pair with no values and exits 0.
+function pluginWithAgentStandIn() {
+	const copy = pluginWithoutDoctor();
+	const file = path.join(copy, 'scripts/config.mjs');
+	const standIn = `if (process.argv[2] === 'agent' && process.env.DF_TEST_AGENT) {
+	if (process.env.DF_TEST_AGENT === 'noise') console.error('(node) warning: something unrelated');
+	console.log(process.env.DF_TEST_AGENT === 'noise' ? JSON.stringify({ model: 'opus', effort: 'low' }) : '{}');
+	process.exit(0);
+}
+`;
+	// first in the file, so it answers before the real command line runs (import declarations are hoisted above it)
+	fs.writeFileSync(file, standIn + fs.readFileSync(file, 'utf8'));
+	return copy;
+}
+
+for (const script of ['tick', 'improve']) {
+	test(`${script}.sh reads the model and effort from stdout only, and refuses an empty one`, () => {
+		const plugin = pluginWithAgentStandIn();
+		const run = (mode) => {
+			const f = passFixture(RESULT);
+			const log = path.join(f.home, `${script}.log`);
+			const listing = path.join(f.home, 'listing.txt');
+			fs.writeFileSync(listing, '');
+			const env = { ...f.env, DF_LOG: log, DF_TEST_AGENT: mode, DF_MCP_LISTING: listing };
+			const r = spawnSync('bash', [path.join(plugin, 'scripts', `${script}.sh`)], { encoding: 'utf8', env, cwd: f.repo, timeout: 90000 });
+			const argsFile = path.join(f.home, 'claude-args');
+			return {
+				r,
+				log: fs.readFileSync(log, 'utf8'),
+				args: fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8').trim().split('\n') : [],
+			};
+		};
+		const noisy = run('noise');
+		const at = (flag) => noisy.args[noisy.args.indexOf(flag) + 1];
+		assert.equal(at('--model'), 'opus', noisy.log);
+		assert.equal(at('--effort'), 'low', noisy.log);
+		assert.match(noisy.log, /warning: something unrelated/, 'stderr goes to the log');
+		const empty = run('empty');
+		assert.notEqual(empty.r.status, 0);
+		assert.deepEqual(empty.args, [], 'claude was never started');
+		assert.match(empty.log, /refused to start: no model or effort/);
+	});
+}
