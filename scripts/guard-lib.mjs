@@ -1243,6 +1243,9 @@ export function hitsTrackerHost(inv, ctx = {}, vars = {}) {
 // also through bash), each with the subcommand the shell hands over after quotes are removed. A word built at run time ($cmd,
 // $(...), a brace list) is not a read. `mcp write-config` writes the pass's server file, which is the scheduler's step.
 const CONFIG_READS = new Set(['get', 'agent', 'models', 'validate']);
+const TASK_READS = new Set(['list', 'get', 'comments', 'people']);
+// the sub-commands that write: a script whose name is built at run time is refused when one of these follows it
+const WRITER_SUBS = new Set(['set-state', 'comment', 'status', 'label', 'link', 'block', 'unblock', 'create', 'init', 'publish']);
 const FACTORY_WRITERS = {
 	'config.mjs': {
 		cli: 'config',
@@ -1281,13 +1284,26 @@ const FACTORY_WRITERS = {
 		what: 'usage-ledger writes the pass ledger and the machine usage snapshot; tick.sh runs it around the pass, a factory run never does',
 	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
+	'tasks.mjs': {
+		cli: 'tasks',
+		reads: (a) => TASK_READS.has(a[0]),
+		what: 'the task tracker is written only by the scheduler, not by a factory agent: a factory run only reads it (tasks.mjs list, get, comments, people)',
+	},
+	'report.mjs': {
+		reads: (a) => a[0] !== 'publish',
+		what: 'the QA report is published only by the scheduler, not by a factory agent (report.mjs publish; building it is fine)',
+	},
 	'install.sh': {
 		cli: 'install',
 		reads: () => false,
 		what: "installing changes the person's launchers, servers, plugins and scheduler: a factory run does not run the installer, not even its plan",
 	},
 };
-const BY_CLI = new Map(Object.entries(FACTORY_WRITERS).map(([script, w]) => [w.cli, script]));
+const BY_CLI = new Map(
+	Object.entries(FACTORY_WRITERS)
+		.filter(([, w]) => w.cli)
+		.map(([script, w]) => [w.cli, script]),
+);
 const RUNTIMES = new Set(['node', 'nodejs', 'bash', 'sh', 'zsh', 'dash', 'ksh']);
 
 // Whether a script named like one of the factory's is the factory's: in the plugin's own folder, or in a folder named `scripts` of a
@@ -1365,7 +1381,19 @@ function denyFactoryWrite(inv, st) {
 			const n = base(a).toLowerCase();
 			return n === 'dev-factory' || n === 'cli.mjs' || Object.hasOwn(FACTORY_WRITERS, n);
 		});
-		if (i < 0) return null;
+		if (i < 0) {
+			// a script named at run time ($S, $(...), a backtick) followed by a tracker or report write could be tasks.mjs or report.mjs
+			const word = scriptWord(cmd, args);
+			const at = word === null ? -1 : args.indexOf(word);
+			if (at >= 0 && WRITER_SUBS.has(args[at + 1])) {
+				const names = candidates(word, st.vars).map((c) => base(c).toLowerCase());
+				if (names.some((n) => n === 'tasks.mjs' || n === 'report.mjs'))
+					return FACTORY_WRITERS[names.find((n) => n === 'tasks.mjs' || n === 'report.mjs')].what;
+				if (/[$`]/.test(base(word)) || names.some((n) => /[$`]/.test(n)))
+					return 'the script is named at run time and is followed by a tracker or report write, so it cannot be told from tasks.mjs or report.mjs; write its path out';
+			}
+			return null;
+		}
 		const name = base(args[i]).toLowerCase();
 		if (name === 'dev-factory') viaCli(args.slice(i + 1));
 		else if (!factoryScript(args[i], st)) return null;
@@ -1698,11 +1726,7 @@ function judge(command, ctx) {
 			});
 		if (!reason && hitsTrackerHost(inv, ctx, st.vars) && (FACTORY_ROLES.has(ctx.role) || !notionUpload(cmd, args)))
 			reason = 'direct task-tracker access is reserved for the scheduler, which sends only QA screenshots to a Notion upload URL';
-		if (!reason && FACTORY_ROLES.has(ctx.role) && /^node\s+\S*tasks\.mjs"?\s+(set-state|comment|status|label|link|block|create|init)\b/.test(seg))
-			reason = 'the task tracker is written only by the scheduler, not by a factory agent (tasks.mjs ' + seg.split(/\s+/)[2] + ')';
-		// publishing the QA report is the scheduler's too: in command mode it runs report.command (building the report is not refused)
-		if (!reason && FACTORY_ROLES.has(ctx.role) && /^node\s+\S*report\.mjs"?\s+publish\b/.test(seg))
-			reason = 'the QA report is published only by the scheduler, not by a factory agent (report.mjs publish)';
+		// tasks.mjs writes and report.mjs publish are refused with the other factory writers (FACTORY_WRITERS), in every launcher form
 		// merging is the scheduler's: automerge.mjs calls gh itself, where no hook sees it, so the one door is closed here
 		const merge = !reason && FACTORY_ROLES.has(ctx.role) ? runsAutoMerge(inv, st.vars, command) : null;
 		if (merge === 'named') reason = "merging is the scheduler's alone, not a factory agent's (automerge.mjs)";

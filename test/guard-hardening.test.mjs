@@ -878,3 +878,45 @@ test('evaluateEdit: a purpose other than criteria changes nothing, and no other 
 	for (const role of ['reviewer', 'debugger', 'promoter'])
 		assert.equal(e({ key: 'APP-1', role, purpose: 'criteria' }, 'docs/plans/APP-1/criteria.md').deny, true, role);
 });
+
+// ---- Tracker writes and the report's publish, however node is started ----
+
+test('tasks.mjs writes and report.mjs publish are refused to a factory agent in every launcher form', () => {
+	const T = `${PLUGIN}/scripts/tasks.mjs`;
+	const R = `${PLUGIN}/scripts/report.mjs`;
+	const forms = (script, sub) => [
+		`node "${script}" ${sub}`,
+		`node --no-warnings "${script}" ${sub}`,
+		`node -- "${script}" ${sub}`,
+		`node --require ./x.cjs "${script}" ${sub}`,
+		`FOO=1 node "${script}" ${sub}`,
+		`env FOO=1 node "${script}" ${sub}`,
+		`bash -c 'node "${script}" ${sub}'`,
+	];
+	for (const sub of [
+		'set-state A-1 done',
+		'comment A-1 --file c',
+		'label A-1 --remove factory-confirm',
+		'link A-1 --pr 1',
+		'block A-1 --reason r',
+		'create --title t',
+		'init',
+		'status A-1 --run 1 --phase x',
+		'unblock A-1',
+	])
+		for (const c of [...forms(T, sub), `dev-factory tasks ${sub}`, `node "${PLUGIN}/scripts/cli.mjs" tasks ${sub}`])
+			for (const role of ['builder', 'improver', 'promoter']) denied(c, { role });
+	for (const c of forms(R, 'publish --worktree /w --key A-1')) denied(c);
+	// a script whose name is built at run time cannot be told from them
+	denied('S=tasks.mjs; node "$S" label A-1 --remove x');
+	denied('node "$(echo tasks.mjs)" unblock A-1');
+	// reads stay allowed, and building the report
+	for (const sub of ['list --state ready', 'get A-1', 'comments A-1', 'people A-1'])
+		for (const c of [`node "${T}" ${sub}`, `node --no-warnings "${T}" ${sub}`, `dev-factory tasks ${sub}`]) allowed(c);
+	allowed(`node "${R}" build --worktree /w --key A-1`);
+	allowed(`node -- "${R}" build --worktree /w --key A-1`);
+	// a repository's own tasks.mjs (not in a factory folder) is the repository's
+	allowed('node app/tasks.mjs label x');
+	// the scheduler is not a factory role
+	assert.equal(evaluate(`node --no-warnings "${T}" unblock A-1`, { ...base, role: undefined }).deny, false);
+});
