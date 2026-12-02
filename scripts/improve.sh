@@ -29,17 +29,38 @@ if [ "$rc" != 0 ]; then
   [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run skipped: another pass holds the lock (log: $LOG)" >&2
   exit $rc
 fi
-trap 'df_lock_release "$STATE"' EXIT
+# the usage refresher and the ledger watcher (started below) end with the scan, whatever way it ends
+trap 'df_usage_stop; df_lock_release "$STATE"' EXIT
 
 # the old pointer only; agent bindings stay, since interactive sessions share this folder (a binding expires on its own)
 rm -f "$STATE/active-run.json"
 cd "$REPO" || exit 1
-echo "$(date -u +%FT%TZ) improve start" >> "$LOG"
+STARTED="$(date -u +%FT%TZ)"
+echo "$STARTED improve start" >> "$LOG"
 bash "$DIR/scripts/doctor.sh" --ci >> "$LOG" 2>&1 || {
   echo "$(date -u +%FT%TZ) preflight failed" >> "$LOG"
   [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run stopped: the doctor failed (log: $LOG)" >&2
   exit 1
 }
+# the model and effort the scan runs with (the improver's keys), checked: an invalid value stops the scan before any session
+# stdout is the JSON pair; stderr goes to the log, and its last line is the reason when the value is refused
+agent_err="$STATE/agent-improve-scan.err"
+if ! scan="$(node "$DIR/scripts/config.mjs" agent improve-scan 2> "$agent_err")"; then
+  cat "$agent_err" >> "$LOG" 2>/dev/null
+  why="$(tail -n 1 "$agent_err" 2>/dev/null)"; why="${why#config: }"; rm -f "$agent_err"
+  echo "$(date -u +%FT%TZ) refused to start: $why" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run stopped: $why (log: $LOG)" >&2
+  exit 1
+fi
+cat "$agent_err" >> "$LOG" 2>/dev/null; rm -f "$agent_err"
+MODEL="$(node -e 'const p = JSON.parse(process.argv[1]); process.stdout.write(String(p.model ?? ""))' "$scan" 2>> "$LOG")"
+EFFORT="$(node -e 'const p = JSON.parse(process.argv[1]); process.stdout.write(String(p.effort ?? ""))' "$scan" 2>> "$LOG")"
+if [ -z "$MODEL" ] || [ -z "$EFFORT" ]; then
+  why="no model or effort for improve-scan (config.mjs agent improve-scan printed: $scan)"
+  echo "$(date -u +%FT%TZ) refused to start: $why" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run stopped: $why (log: $LOG)" >&2
+  exit 1
+fi
 # a dry run changes nothing, so it does not fetch
 [ "$DF_DRY_RUN" = 1 ] || git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
@@ -53,6 +74,21 @@ node "$DIR/scripts/factory-settings.mjs" "$STATE/settings.json" || {
 # the MCP servers this pass starts from: the generated .devfactory/mcp.json, with the flags write-config chose
 df_mcp_args "$REPO" "$LOG"
 
+# the usage gate, as in tick.sh: the scan needs twice a task's headroom and takes one slot at most (usage.mjs gate --improve)
+if ! df_usage_gate "$STATE" "$LOG" --improve; then
+  echo "$(date -u +%FT%TZ) usage: deferred ($DF_USAGE_REASON)" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run deferred: $DF_USAGE_REASON (log: $LOG)" >&2
+  echo "$(date -u +%FT%TZ) improve end: deferred" >> "$LOG"
+  exit 0
+fi
+[ "$DF_USAGE_ON" = 1 ] && df_usage_refresher "$LOG"
+# the scan runs one slot, so its budget is caps.maxBudgetUsd unscaled
+BUDGET="$(df_pass_budget 1)"
+mkdir -p "$STATE/passes"
+STREAM="$STATE/passes/improve-$STARTED.jsonl"
+: > "$STREAM"
+df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
+
 PROMPT="/dev-factory:improve"; [ "$DF_DRY_RUN" = 1 ] && PROMPT="$PROMPT --dry-run"
 run_claude() {
   claude -p "$PROMPT" \
@@ -60,14 +96,28 @@ run_claude() {
     ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
     --settings "$STATE/settings.json" \
     --permission-prompts none \
-    --model "$(node "$DIR/scripts/config.mjs" get models.improver)" \
-    --effort "$(node "$DIR/scripts/config.mjs" get models.efforts.improver)" \
-    --max-budget-usd "$(node "$DIR/scripts/config.mjs" get caps.maxBudgetUsd)" \
-    --output-format json \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
+    --max-budget-usd "$BUDGET" \
+    --output-format stream-json --verbose \
     --no-session-persistence
 }
-# a dry run is read by a person: its output goes to the terminal as well as the log (pipefail keeps rc claude's)
-if [ "$DF_DRY_RUN" = 1 ]; then run_claude 2>&1 | tee -a "$LOG"; else run_claude >> "$LOG" 2>&1; fi
+run_claude > "$STREAM" 2>> "$LOG"
 rc=$?
+df_ledger_unwatch
+# the log gets the session's result object, as with --output-format json; a dry run is read by a person, so its answer goes to the
+# terminal too
+result="$STATE/last-improve.json"
+rm -f "$result"
+if df_stream_result "$STREAM" "$result"; then
+  cat "$result" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(String(r.result ?? ""))' "$result"
+else
+  echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && echo "improve: the scan gave no result (log: $LOG)" >&2
+fi
+df_stream_throttle "$STREAM" "$LOG"
+node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "improve-$STARTED" >> "$LOG" 2>&1 || true
+df_prune_passes "$STATE/passes" 'improve-'
 echo "$(date -u +%FT%TZ) improve end rc=$rc" >> "$LOG"
 exit $rc

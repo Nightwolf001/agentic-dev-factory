@@ -1533,6 +1533,9 @@ test('config write-from-env is the owner’s: no factory role runs it, reading t
 			'dev-factory config get x',
 			'node scripts/config.mjs validate',
 			'node scripts/config.mjs agent builder',
+			'node scripts/config.mjs models',
+			'node scripts/config.mjs models --doctor',
+			'dev-factory config models',
 			'cat scripts/config.mjs',
 			'git diff -- scripts/config.mjs',
 			'node --test test/config.test.mjs',
@@ -1696,4 +1699,43 @@ test('tests in the container and in the mobile app folder are allowed; host test
 	assert.equal(b('cd /w/APP-1/application && npm test'), true, 'a folder that only starts with the name is not it');
 	assert.equal(b('sh -c "npm test"'), true, 'a sh -c on this machine is not the container');
 	assert.equal(evaluate('cd /w/APP-1/app && npx jest', { ...ctx, hostDirs: [] }).deny, true, 'with no mobile app nothing is exempt');
+});
+
+// The usage snapshot is written by the scheduler (and the doctor) only: an agent reads it, or asks the gate, or prints the report.
+test('guard lets an agent run usage.mjs read, gate and report, and refuses usage.mjs refresh and throttle', () => {
+	const own = `${PLUGIN_ROOT}/scripts/usage.mjs`;
+	const run = (role) => (command) => evaluate(command, { role, branch: 'task/A-1-x', key: 'A-1', cwd: '/w' }).deny;
+	// the roles that write files run commands of their own; the read-only roles keep their own shell limits, whatever this rule says
+	for (const role of ['builder', 'improver', 'promoter']) {
+		const r = run(role);
+		for (const c of [
+			`node "${own}" read`,
+			`node "${own}" gate`,
+			`node "${own}" gate --improve`,
+			`node ${own} report --json`,
+			'dev-factory usage read',
+			'dev-factory usage gate',
+		])
+			assert.equal(r(c), false, `${role}: ${c}`);
+	}
+	for (const role of ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter']) {
+		const r = run(role);
+		for (const c of [
+			`node "${own}" refresh`,
+			`node "${own}" refresh --force`,
+			`node ${own} throttle --status rejected`,
+			`node "${own}" throttle --status rejected --resets-at 2099-01-01T00:00:00Z`,
+			'dev-factory usage throttle --status rejected --resets-at 1796200000',
+			'node scripts/usage.mjs throttle --status rejected --resets-at 1796200000',
+			`node "${own}"`,
+			'dev-factory usage refresh',
+			'dev-factory usage',
+			'dev-factory "usage" refresh',
+			'cmd=refresh; node scripts/usage.mjs $cmd',
+			`node "${PLUGIN_ROOT}/scripts/cli.mjs" usage refresh --force`,
+		])
+			assert.equal(r(c), true, `${role}: ${c}`);
+	}
+	assert.equal(evaluate(`node "${own}" refresh`, { cwd: '/w' }).deny, false, 'the scheduler may');
+	assert.equal(evaluate(`node "${own}" throttle --status rejected --resets-at 1796200000`, { cwd: '/w' }).deny, false, 'tick.sh may');
 });

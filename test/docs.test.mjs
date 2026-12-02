@@ -95,3 +95,22 @@ test('the README names every script a command or skill tells an agent to run, an
 	}
 	assert.deepEqual(missing, []);
 });
+
+test('the reference lists the models and efforts config.mjs accepts', async () => {
+	const { AGENT_MODELS, EFFORTS, SESSION_ALIASES, LONG_CONTEXT_ALIASES } = await import('../scripts/config.mjs');
+	const ref = text('docs/reference.md');
+	const line = (label) => ref.split('\n').find((l) => l.includes(label)) ?? '';
+	// the list is the line's first sentence; the rest explains it
+	const listed = (l) => [...l.split('. ')[0].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+	assert.deepEqual(listed(line('Agent models:')), AGENT_MODELS);
+	assert.deepEqual(listed(line('Session models:')), [...SESSION_ALIASES, ...LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`)]);
+	assert.deepEqual(listed(line('Effort levels:')), EFFORTS);
+});
+
+test('reference.md says where usage.json lives and to turn usage off for cloud and API-key runs', () => {
+	const ref = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	assert.match(ref, /`usage\.json` lives in the machine folder/);
+	assert.match(ref, /API key or in a cloud environment[^\n]*no rate limits[^\n]*`usage\.enabled: false`/);
+	assert.match(ref, /errs low/);
+	assert.doesNotMatch(ref, /it errs high/);
+});

@@ -126,6 +126,13 @@ fi
 alert="$(node "$DIR/scripts/preflight-alert.mjs" show 2>/dev/null)"
 [ -z "$alert" ] || warn "$alert"
 
+# the subscription usage the scheduler sizes passes by: a doctor run is the owner's, so it may probe (usage.mjs refresh, which skips a snapshot
+# younger than usage.pollMinutes), then reads what is on record. Only warnings: with no usage figure the scheduler runs one task at a time.
+[ "$(cfg usage.enabled)" = false ] || node "$DIR/scripts/usage.mjs" refresh >/dev/null 2>&1
+while IFS= read -r line; do
+  case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; esac
+done < <(node "$DIR/scripts/usage.mjs" report --doctor 2>/dev/null)
+
 # MCP servers are all optional: report what is in use, wherever it is configured, and say what a missing one costs
 MCP_FILE="${DF_MCP_FILE:-$REPO/.mcp.json}"
 MCP_ARGS=(); [ "$LENIENT" = 1 ] && MCP_ARGS=(--lenient)
@@ -138,11 +145,23 @@ done < <(DF_MCP_FILE="$MCP_FILE" node "$DIR/scripts/mcp.mjs" doctor ${MCP_ARGS[@
 while IFS= read -r line; do
   case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
 done < <(node "$DIR/scripts/mcp.mjs" secrets --lines ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
-vout="$(node "$DIR/scripts/config.mjs" validate 2>&1)" && ok "config.json valid" || bad "config.json invalid (dev-factory config validate)"
+# the first problem goes in the FAIL line itself, so a pass alert (which quotes the first FAIL) names the bad key
+vout="$(node "$DIR/scripts/config.mjs" validate 2>&1)"; vrc=$?
+vproblems="$(printf '%s\n' "$vout" | grep -v '^note: ' | grep -v '^config: ok$' | grep -v '^$')"
+if [ "$vrc" -eq 0 ]; then ok "config.json valid"
+else
+  bad "config.json invalid: $(printf '%s\n' "$vproblems" | head -n 1) (dev-factory config validate)"
+  printf '%s\n' "$vproblems" | tail -n +2 | while IFS= read -r line; do [ -n "$line" ] && printf 'FAIL  config: %s\n' "$line"; done
+fi
 while IFS= read -r line; do
   case "$line" in note:*) warn "${line#note: }" ;; esac
 done <<EOF
 $vout
 EOF
+# the model and effort of every operation and where each comes from; xhigh or max is a warning, since Claude Code may lower it.
+# When validate failed it has named every bad value already, so the rows that repeat it are left out.
+while IFS= read -r line; do
+  case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) [ "$vrc" -eq 0 ] && bad "${line#FAIL }" ;; esac
+done < <(node "$DIR/scripts/config.mjs" models --doctor 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
 bash "$DIR/scripts/lint-vocabulary.sh" >/dev/null && ok "vocabulary lint" || bad "vocabulary lint"
 exit $fail

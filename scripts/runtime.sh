@@ -19,6 +19,20 @@
 #   df_interval_minutes           minutes between scheduled ticks: DF_SCHEDULER_INTERVAL_MINUTES, else scheduler.intervalMinutes
 #   df_load_env           secrets: <state>/.env.local, else the machine folder's, never a file inside the plugin directory
 #   df_mcp_args REPO LOG  into DF_MCP_ARGS: the Claude arguments for the MCP servers of a pass (from mcp.mjs write-config)
+# The usage of a pass (tick.sh and improve.sh; see "Usage-aware scheduling" in docs/reference.md):
+#   df_setting KEY DEFAULT        one setting through config.mjs, else DEFAULT
+#   df_usage_gate STATE LOG [--improve]   refresh the usage snapshot and ask the gate: 0 to start (DF_USAGE_SLOTS exported), 1 when the
+#                                 pass is deferred (DF_USAGE_REASON says why); with usage.enabled false, no probe and caps.maxConcurrent slots
+#   df_usage_read                 the snapshot as usage.mjs read prints it, or nothing
+#   df_usage_refresher LOG        refresh the snapshot every usage.pollMinutes in the background while the pass runs
+#   df_ledger_watch STREAM STATE BUDGET LOG   usage-ledger.mjs watch on the pass's stream, in the background; it ends by itself once this
+#                                 shell (the pass, $$) is gone, so a pass killed outright leaves no watcher polling forever
+#   df_ledger_unwatch             stop the watcher (SIGTERM) and wait for it
+#   df_usage_stop                 for the EXIT trap: stop the refresher (and its sleep) and the watcher
+#   df_pass_budget N              caps.maxBudgetUsd x N, in decimal
+#   df_stream_result STREAM OUT   the last {"type":"result"} line of the stream into OUT as one JSON object; 1 when there is none
+#   df_stream_throttle STREAM LOG a stream whose last rate limit is `rejected` leaves the throttle in the snapshot (usage.mjs throttle)
+#   df_prune_passes DIR PREFIX    keep the 20 newest PREFIX*.jsonl streams in DIR
 # DIR is the plugin directory and must be set by the caller.
 df_runtime() {
   case "${DF_RUNTIME:-}" in local|cloud) echo "$DF_RUNTIME"; return ;; esac
@@ -113,5 +127,145 @@ EOF
     DF_MCP_ARGS=(); [ -f "$repo/.mcp.json" ] && DF_MCP_ARGS=(--mcp-config "$repo/.mcp.json")
   fi
   [ "$err" = /dev/null ] || rm -f "$err"
+  return 0
+}
+
+# ---- the usage of a pass ----
+df_setting() {
+  local v; v="$(node "$DIR/scripts/config.mjs" get "$1" 2>/dev/null)" && [ -n "$v" ] && { printf '%s' "$v"; return 0; }
+  printf '%s' "$2"
+}
+df_usage_gate() {
+  # The gate decides only whether this pass starts and how many new tasks it may take. A gate that breaks (an exit that is not 0, an
+  # answer that is not its JSON) never blocks the factory: the pass starts with one slot, as when the usage is unknown. A refresh that
+  # fails is not fatal either: it records its error in the snapshot and the gate reads that snapshot as stale or unknown.
+  local state="$1" log="$2" flag="${3:-}" out rc why parsed start slots reason
+  DF_USAGE_ON=0; DF_USAGE_REASON=""
+  if [ "$(df_setting usage.enabled true)" = false ]; then
+    DF_USAGE_SLOTS="$(df_setting caps.maxConcurrent 1)"; export DF_USAGE_SLOTS
+    return 0
+  fi
+  DF_USAGE_ON=1
+  node "$DIR/scripts/usage.mjs" refresh > /dev/null 2>> "$log" \
+    || echo "$(date -u +%FT%TZ) usage: refresh failed; the gate reads the snapshot as it is" >> "$log"
+  out="$(node "$DIR/scripts/usage.mjs" gate $flag 2> "$state/usage-gate.err")"; rc=$?
+  why="$(tail -n 1 "$state/usage-gate.err" 2>/dev/null)"; cat "$state/usage-gate.err" >> "$log" 2>/dev/null; rm -f "$state/usage-gate.err"
+  if [ "$rc" -ne 0 ]; then
+    parsed=""; why="exit $rc${why:+: $why}"
+  elif ! parsed="$(node -e '
+    const g = JSON.parse(process.argv[1]);
+    if (typeof g?.start !== "boolean") throw new Error("no start");
+    const n = Number.isInteger(g.slots) && g.slots >= 0 ? g.slots : 1;
+    process.stdout.write(`${g.start}|${n}|${String(g.reason ?? "").replace(/\s+/g, " ")}`);
+  ' "$out" 2>/dev/null)"; then
+    parsed=""; why="not JSON: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-120)"
+  fi
+  if [ -z "$parsed" ]; then
+    echo "$(date -u +%FT%TZ) usage: gate failed ($why)" >> "$log"
+    DF_USAGE_SLOTS=1; export DF_USAGE_SLOTS
+    return 0
+  fi
+  IFS='|' read -r start slots reason <<GATE
+$parsed
+GATE
+  DF_USAGE_REASON="$reason"
+  [ "$start" = true ] || return 1
+  DF_USAGE_SLOTS="$slots"; export DF_USAGE_SLOTS
+  echo "$(date -u +%FT%TZ) usage: start ($reason; slots=$slots)" >> "$log"
+  return 0
+}
+df_usage_read() { node "$DIR/scripts/usage.mjs" read 2>/dev/null || true; }
+df_usage_refresher() {
+  # One loop for the life of the pass. It stops by itself once the pass is gone (a pass killed outright runs no trap); on SIGTERM it
+  # stops its sleep and exits, and a refresh already running finishes first (it holds the machine lock for 20 seconds at most).
+  local log="$1" poll secs owner=$$
+  poll="$(df_setting usage.pollMinutes 3)"
+  secs="$(awk -v m="$poll" 'BEGIN { s = m * 60; if (!(s >= 0.1)) s = 180; printf "%g", s }')"
+  (
+    sp=""
+    trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null; exit 0' TERM
+    while kill -0 "$owner" 2>/dev/null; do
+      sleep "$secs" & sp=$!
+      wait "$sp"; sp=""
+      kill -0 "$owner" 2>/dev/null || break
+      node "$DIR/scripts/usage.mjs" refresh > /dev/null 2>&1
+    done
+  ) > /dev/null 2>&1 &
+  DF_USAGE_REFRESHER=$!
+  echo "$(date -u +%FT%TZ) usage: refresher pid $DF_USAGE_REFRESHER (every ${secs}s)" >> "$log"
+}
+df_ledger_watch() {
+  local stream="$1" state="$2" budget="$3" log="$4"
+  # an earlier pass's spend must not be read as this one's before the watcher writes its first figure
+  rm -f "$state/pass-spend.json"
+  node "$DIR/scripts/usage-ledger.mjs" watch --stream "$stream" --state "$state" --budget "$budget" --owner $$ >> "$log" 2>&1 &
+  DF_LEDGER_WATCH=$!
+  echo "$(date -u +%FT%TZ) ledger: watch pid $DF_LEDGER_WATCH (budget $budget, owner $$)" >> "$log"
+}
+df_ledger_unwatch() {
+  [ -n "${DF_LEDGER_WATCH:-}" ] || return 0
+  kill -TERM "$DF_LEDGER_WATCH" 2>/dev/null
+  wait "$DF_LEDGER_WATCH" 2>/dev/null
+  DF_LEDGER_WATCH=""
+  return 0
+}
+df_usage_stop() {
+  # The loop first: its trap stops its own sleep. A sleep it had running when it went goes by its parent's id.
+  if [ -n "${DF_USAGE_REFRESHER:-}" ]; then
+    kill -TERM "$DF_USAGE_REFRESHER" 2>/dev/null
+    pkill -TERM -P "$DF_USAGE_REFRESHER" sleep 2>/dev/null
+    DF_USAGE_REFRESHER=""
+  fi
+  if [ -n "${DF_LEDGER_WATCH:-}" ]; then kill -TERM "$DF_LEDGER_WATCH" 2>/dev/null; DF_LEDGER_WATCH=""; fi
+  return 0
+}
+df_pass_budget() {
+  local b; b="$(df_setting caps.maxBudgetUsd 40)"
+  node -e '
+    const b = Number(process.argv[1]); const n = Number(process.argv[2]);
+    if (!(b > 0)) process.exit(1);
+    process.stdout.write(String(Number((b * (n >= 1 ? n : 1)).toFixed(2))));
+  ' "$b" "$1" 2>/dev/null || printf '%s' "$b"
+}
+df_stream_result() {
+  node -e '
+    const fs = require("fs");
+    let last = null;
+    for (const t of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
+      if (!t.trim()) continue;
+      try { const l = JSON.parse(t); if (l && l.type === "result") last = l; } catch {}
+    }
+    if (!last) process.exit(1);
+    fs.writeFileSync(process.argv[2], JSON.stringify(last) + "\n");
+  ' "$1" "$2" 2>/dev/null
+}
+df_stream_throttle() {
+  # Only the last rate limit the stream reports counts (a later `allowed` means the stop was lifted), from a rate_limit_event or from a
+  # result or error that carries rate_limit_info. Only `rejected` is a throttle; its reset (epoch seconds there) goes in as given and
+  # usage.mjs stores it as ISO. The pass's watcher has usually recorded the same throttle already: then this writes nothing.
+  local stream="$1" log="$2" resets
+  resets="$(node -e '
+    const fs = require("fs");
+    let last = null;
+    for (const t of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
+      let l; try { l = JSON.parse(t); } catch { continue; }
+      const info = l?.rate_limit_info ?? l?.error?.rate_limit_info;
+      if (info && typeof info === "object") last = info;
+    }
+    if (last?.status !== "rejected") process.exit(1);
+    const r = last.resetsAt ?? last.unifiedWindows?.[last.rateLimitType]?.resetsAt;
+    if (r === undefined || r === null) process.exit(1);
+    process.stdout.write(String(r));
+  ' "$stream" 2>/dev/null)" || return 0
+  echo "$(date -u +%FT%TZ) usage: the pass hit the usage limit (resets $resets)" >> "$log"
+  node "$DIR/scripts/usage.mjs" throttle --status rejected --resets-at "$resets" > /dev/null 2>> "$log" \
+    || echo "$(date -u +%FT%TZ) usage: could not record the throttle" >> "$log"
+  return 0
+}
+df_prune_passes() {
+  # PREFIX is a glob without spaces ([0-9] for the tick, improve- for the scan); names are timestamps, so ls is safe (no mapfile in 3.2)
+  local dir="$1" prefix="$2" f
+  [ -d "$dir" ] || return 0
+  ( cd "$dir" && ls -t -- $prefix*.jsonl 2>/dev/null | tail -n +21 ) | while IFS= read -r f; do rm -f "$dir/$f"; done
   return 0
 }

@@ -170,6 +170,14 @@
 	"scheduler": {
 		"intervalMinutes": 5
 	},
+	"usage": {
+		"enabled": true,
+		"factoryShare": 85,
+		"mode": "standard",
+		"pollMinutes": 3,
+		"taskEstimatePct": 8,
+		"taskEstimateWeekPct": 1.5
+	},
 	"evidence": {
 		"maxAttachmentMb": 9
 	},

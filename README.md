@@ -71,6 +71,10 @@ Just a small change and no task? `/dev-factory:quick "make the banner text match
 
 `dev-factory` is on the PATH inside Claude's shell. To use it from your own terminal, run `/dev-factory:setup` once and add `~/.dev-factory/bin` to your PATH.
 
+## Scheduled passes and your subscription
+
+Unattended passes run on your Claude subscription, so they are sized by what is left of its 5-hour and weekly limits, not by a fixed count. The factory uses at most 85% of each limit (`usage.factoryShare`) and leaves the rest to you. A pass that finds no room is deferred and tries again on the next one. `/dev-factory:status` shows the usage and what each task cost; [Usage-aware scheduling](docs/reference.md#usage-aware-scheduling) has the details.
+
 ## A good task
 
 The description is the contract. `/dev-factory:plan` writes it for you; by hand it needs a **Summary** and checkable **Acceptance criteria**. Without criteria the factory parks the task rather than guess.

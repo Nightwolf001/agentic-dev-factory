@@ -13,7 +13,7 @@ const OPTIONAL = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'plugins.json'), '
 	.map((p) => p.id);
 
 // A machine for doctor.sh to look at: a repository, a home, and stand-ins for `claude` and `gh` that answer from files.
-function machine({ installed = [], ghFailures = 0 } = {}) {
+function machine({ installed = [], ghFailures = 0, usage = null } = {}) {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-doctor-')));
 	const repo = path.join(root, 'repo');
 	const home = path.join(root, 'home');
@@ -28,7 +28,18 @@ function machine({ installed = [], ghFailures = 0 } = {}) {
 	const stub = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
 	const plugins = path.join(root, 'plugins.txt');
 	fs.writeFileSync(plugins, installed.join('\n') + '\n');
-	stub('claude', `case "$*" in "--version") echo "2.1.0 (Claude Code)" ;; "plugin list") cat "${plugins}" ;; *) exit 0 ;; esac`);
+	// the usage probe speaks stream-json: it answers the get_usage request with the payload given, or not at all
+	const usageFile = path.join(root, 'usage-payload.json');
+	if (usage)
+		fs.writeFileSync(
+			usageFile,
+			JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: 'u1', response: usage } }) + '\n',
+		);
+	const probe = usage ? `read -r _; cat "${usageFile}"` : 'exit 0';
+	stub(
+		'claude',
+		`case "$*" in "--version") echo "2.1.0 (Claude Code)" ;; "plugin list") cat "${plugins}" ;; *stream-json*) ${probe} ;; *) exit 0 ;; esac`,
+	);
 	const ghCalls = path.join(root, 'gh-calls');
 	stub('gh', `n=$(cat "${ghCalls}" 2>/dev/null || echo 0); echo $((n+1)) > "${ghCalls}"; [ "$n" -ge ${ghFailures} ]`);
 	const env = {
@@ -38,6 +49,7 @@ function machine({ installed = [], ghFailures = 0 } = {}) {
 		DF_STATE_DIR: path.join(home, '.dev-factory'),
 		DF_GH_RETRY_SECONDS: '0',
 		DF_REPO: repo,
+		TZ: 'UTC',
 	};
 	delete env.DF_TAKEOVER;
 	const slug = execFileSync('bash', ['-c', `DIR="${PLUGIN}"; . "${PLUGIN}/scripts/runtime.sh"; df_slug "${repo}"`], { encoding: 'utf8' });
@@ -193,4 +205,118 @@ test('doctor says which engines to start when the docker daemon does not answer'
 	const out = m.run().stdout;
 	assert.match(out, /FAIL {2}docker daemon unreachable: start OrbStack or Docker Desktop/);
 	assert.match(out, /FAIL {2}docker compose missing/, 'the docker checks ran');
+});
+
+// ---- models ----
+
+test('doctor prints the model and effort of every operation with their sources, and warns where effort may be lowered', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { reviewer: 'opus', efforts: { reviewer: 'max' } } }));
+	const r = m.run();
+	assert.match(r.stdout, /ok {4}scheduled pass: model sonnet \(default\), effort high \(default\)/);
+	assert.match(r.stdout, /ok {4}reviewer: model opus \(project\), effort max \(project\)/);
+	assert.match(r.stdout, /ok {4}blocked-task decision: model sonnet \(default\), effort low \(default\)/);
+	assert.match(r.stdout, /warn {2}reviewer: effort max .*Claude Code/);
+	assert.doesNotMatch(r.stdout, /FAIL {2}.*(model|effort)/);
+});
+
+test('a bad model is a doctor FAIL whose first line names the key, its value and its layer', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { builder: 'fabel' } }));
+	const r = m.run('--ci');
+	assert.equal(r.status, 1);
+	assert.match(r.stdout, /FAIL {2}config\.json invalid: models\.builder is "fabel" \(project\)/);
+	m.env.DF_EFFORT = 'ultra';
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), '{}');
+	assert.match(m.run('--ci').stdout, /FAIL {2}config\.json invalid: DF_EFFORT=ultra \(models\.effort\)/);
+});
+
+test('a bad models.effort is reported by exactly one FAIL line', () => {
+	const m = machine();
+	fs.mkdirSync(path.join(m.repo, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(m.repo, '.devfactory', 'config.json'), JSON.stringify({ models: { effort: 'ultra' } }));
+	const r = m.run('--ci');
+	assert.equal(r.status, 1);
+	const fails = r.stdout.split('\n').filter((l) => l.startsWith('FAIL') && /ultra|models\.effort/.test(l));
+	assert.equal(fails.length, 1, fails.join('\n'));
+	assert.match(fails[0], /config\.json invalid: models\.effort is "ultra" \(project\)/);
+	assert.match(r.stdout, /ok {4}debugger: model sonnet \(default\), effort high \(default\)/, 'the rows that are fine are still shown');
+});
+
+// ---- subscription usage ----
+
+const hours = (h) => new Date(Date.now() + h * 3600000);
+const usagePayload = (over = {}) => ({
+	subscription_type: 'max',
+	rate_limits_available: true,
+	rate_limits: {
+		five_hour: { utilization: 11, resets_at: hours(1).toISOString() },
+		seven_day: { utilization: 45, resets_at: hours(72).toISOString() },
+	},
+	limits: [],
+	...over,
+});
+const hhmm = (d) => d.toISOString().slice(11, 16);
+const weekday = (d) => d.toLocaleDateString('en-GB', { weekday: 'short', timeZone: 'UTC' });
+const usageLines = (out) => out.split('\n').filter((l) => /usage/i.test(l) && /^(ok|warn|FAIL) /.test(l));
+
+test('doctor prints the usage line and warns, not fails, without rate limits', () => {
+	const five = hours(1);
+	const week = hours(72);
+	const payload = usagePayload({
+		rate_limits: { five_hour: { utilization: 11, resets_at: five.toISOString() }, seven_day: { utilization: 45, resets_at: week.toISOString() } },
+	});
+	const good = machine({ usage: payload }).run().stdout;
+	assert.match(
+		good,
+		new RegExp(
+			`ok {4}usage: 5h 11% \\(resets ${hhmm(five)}\\) · week 45% \\(resets ${weekday(week)} ${hhmm(week)}\\) · factory share 85% · mode standard · slots 1`,
+		),
+	);
+	assert.match(good, /ok {4}usage: hooks-off probe works/);
+	assert.match(good, /ok {4}usage: get_usage reachable/);
+	assert.equal(usageLines(good).filter((l) => /^(warn|FAIL)/.test(l)).length, 0, good);
+
+	// no rate limits in the account: a warning, never a FAIL
+	const none = machine({ usage: { subscription_type: 'pro', rate_limits_available: false } }).run().stdout;
+	assert.match(none, /warn {2}usage: get_usage reports no rate limits \(rate_limits_available is false\)/);
+	assert.match(none, /usage: unknown \(no rate limits reported\)/);
+	assert.doesNotMatch(none, /FAIL {2}usage/);
+
+	// claude gives no answer: unreachable, a warning
+	const down = machine().run().stdout;
+	assert.match(down, /warn {2}usage: get_usage unreachable \(no get_usage response\)/);
+	assert.match(down, /usage: unknown \(no get_usage response\)/);
+	assert.doesNotMatch(down, /ok {4}usage: hooks-off probe works/);
+	assert.doesNotMatch(down, /FAIL {2}usage/);
+});
+
+test('doctor warns when the usage snapshot is older than 3 poll intervals', () => {
+	const m = machine();
+	fs.mkdirSync(m.env.DF_STATE_DIR, { recursive: true });
+	const old = new Date(Date.now() - 3600000).toISOString();
+	fs.writeFileSync(
+		path.join(m.env.DF_STATE_DIR, 'usage.json'),
+		JSON.stringify({
+			fetchedAt: old,
+			source: 'get_usage',
+			fiveHour: { pct: 5, resetsAt: hours(1).toISOString() },
+			week: { pct: 5, resetsAt: hours(70).toISOString() },
+			scoped: [],
+			throttle: null,
+		}),
+	);
+	const out = m.run().stdout;
+	assert.match(out, /warn {2}usage: snapshot is 60 minutes old \(older than 3 x usage\.pollMinutes\)/);
+	assert.doesNotMatch(out, /FAIL {2}usage/);
+});
+
+test('doctor skips the usage probe when usage.enabled is false', () => {
+	const m = machine({ usage: usagePayload() });
+	m.env.DF_USAGE_ENABLED = 'false';
+	const out = m.run().stdout;
+	assert.match(out, /ok {4}usage: scheduling is off \(usage\.enabled is false\)/);
+	assert.equal(fs.existsSync(path.join(m.env.DF_STATE_DIR, 'usage.json')), false, 'nothing was probed');
 });
