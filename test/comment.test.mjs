@@ -24,7 +24,7 @@ import {
 	renderHtml,
 	tagLine,
 } from '../scripts/comment-lib.mjs';
-import { parseStatus, statusBody } from '../scripts/status-lib.mjs';
+import { parseStatus, phaseHistory, statusBody } from '../scripts/status-lib.mjs';
 
 test('a comment is a tag line, one short paragraph and a marker line that is always last', () => {
 	const c = compose({
@@ -841,4 +841,112 @@ test('the decision count for the cap counts every decision marker, a malformed o
 	const r = spawnSync(process.execPath, [bin, 'decisions', '--file', f, '--count'], { encoding: 'utf8' });
 	assert.equal(r.status, 0, r.stderr);
 	assert.equal(r.stdout.trim(), '2');
+});
+
+const TLDR = {
+	verdict: 'QA pass on run 3 at abc1234: 4/4 cases passed; review clean.',
+	bullets: ['Cases: ui 3/3, api 1/1', 'Changed lines reached by tests: 41 of 50 (82%)', 'Review: clean'],
+	numbers: 'cases 4/4 · changed lines reached 82% · findings 0 high, 0 medium, 0 low · decisions 0',
+	link: 'https://example.test/pr/3#issuecomment-1',
+};
+
+test('a tldr comment is tags, a verdict, bullets, a numbers line, a link and the marker last', () => {
+	assert.equal(
+		compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3', assignee: '@jane' }),
+		[
+			'@jane',
+			TLDR.verdict,
+			TLDR.bullets.map((b) => `- ${b}`).join('\n'),
+			`${TLDR.numbers}\nReport: ${TLDR.link}`,
+			'[dev-factory] tldr: run 3',
+		].join('\n\n'),
+	);
+	assert.equal(markerLine('tldr'), '[dev-factory] tldr');
+	const html = composeHtml({ kind: 'tldr', tldr: TLDR });
+	assert.match(html, /^<p>QA pass on run 3/);
+	assert.match(html, /<p>- Cases: ui 3\/3, api 1\/1<br>- Changed lines/);
+	assert.match(html, /Report: <a href="https:\/\/example\.test\/pr\/3#issuecomment-1">/);
+	assert.match(html, /<p>\[dev-factory\] tldr<\/p>$/);
+	const adf = composeAdf({ kind: 'tldr', tldr: TLDR });
+	assert.equal(adf.content.at(-1).content[0].text, '[dev-factory] tldr');
+	assert.throws(() => compose({ kind: 'tldr', tldr: { bullets: ['x'] } }), /a TL;DR needs a verdict/);
+});
+
+test('a bullet over 100 characters is cut', () => {
+	const c = compose({ kind: 'tldr', tldr: { ...TLDR, bullets: ['b'.repeat(300), 'two @jane [dev-factory] blocked: question', 'three'] } });
+	const bullets = c.split('\n').filter((l) => l.startsWith('- '));
+	assert.equal(bullets.length, 3);
+	assert.ok(bullets[0].length <= 102, String(bullets[0].length));
+	assert.match(bullets[0], /…$/);
+	assert.match(bullets[1], /`@jane`/, 'a bare @name pings nobody');
+	assert.equal(c.match(/\[dev-factory\]/g).length, 1);
+	const six = compose({ kind: 'tldr', tldr: { ...TLDR, bullets: ['1', '2', '3', '4', '5', '6'] } });
+	assert.equal(six.split('\n').filter((l) => l.startsWith('- ')).length, 5, 'at most five bullets');
+	assert.ok(compose({ kind: 'tldr', tldr: { ...TLDR, verdict: 'v '.repeat(400) } }).split('\n\n')[0].length <= 280);
+});
+
+test('a link that is not https is left out', () => {
+	for (const link of ['http://example.test/x', 'javascript:alert(1)', 'https://a b', '', null])
+		assert.doesNotMatch(compose({ kind: 'tldr', tldr: { ...TLDR, link } }), /Report:/, String(link));
+	assert.doesNotMatch(composeHtml({ kind: 'tldr', tldr: { ...TLDR, link: 'http://example.test/x' } }), /href/);
+});
+
+test('the tldr marker is not read as a reply or a fix request', () => {
+	const t = compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3' });
+	assert.deepEqual(markerOf(t), { name: 'tldr', rest: 'run 3', key: 'tldr' });
+	const question = compose({ kind: 'question', text: 'Which one?', ask: 'A or B' });
+	// a person answered, the factory took it up and later posted its TL;DR: the answer was taken up, nothing is waiting
+	const answered = [
+		{ id: '1', author: 'bot', body: question },
+		{ id: '2', author: 'jane', body: 'B please' },
+		{ id: '3', author: 'bot', body: t },
+	];
+	assert.deepEqual(findReplies(answered).replies, []);
+	assert.deepEqual(findReplies([{ id: '1', author: 'bot', body: t }]), { question: null, replies: [], cancelled: false });
+	// the TL;DR is a factory comment: a fix request before it was answered, one after it stands
+	assert.equal(
+		findFixRequest(
+			[
+				{ id: '1', body: 'dev-factory fix rename it' },
+				{ id: '2', body: t },
+			],
+			{ prOpen: true },
+		),
+		null,
+	);
+	assert.equal(
+		findFixRequest(
+			[
+				{ id: '2', body: t },
+				{ id: '3', body: 'dev-factory fix rename it' },
+			],
+			{ prOpen: true },
+		)?.id,
+		'3',
+	);
+	// and it is not a phase: resume counting reads the phases around it only
+	const status = statusBody({ key: 'TASK-1', runId: '9', phases: [{ text: 'ship done head=abc1234' }] });
+	assert.deepEqual(
+		phaseHistory([
+			{ id: 's', body: status },
+			{ id: 't', body: t },
+		]).map((p) => p.text),
+		['ship done head=abc1234'],
+	);
+});
+
+test('comment.mjs compose --kind tldr reads --tldr-file, takes --link, and renders html', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-tldr-'));
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const f = path.join(dir, 'tldr.json');
+	fs.writeFileSync(f, JSON.stringify({ ...TLDR, link: null }));
+	const text = run('compose', '--kind', 'tldr', '--tldr-file', f, '--detail', 'run 3', '--link', TLDR.link);
+	assert.equal(text.status, 0, text.stderr);
+	assert.equal(text.stdout.trim(), compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3' }));
+	const html = run('compose', '--format', 'html', '--kind', 'tldr', '--tldr-file', f);
+	assert.equal(html.stdout.trim(), composeHtml({ kind: 'tldr', tldr: { ...TLDR, link: null } }), html.stderr);
+	const adf = run('compose-adf', '--kind', 'tldr', '--tldr-file', f);
+	assert.deepEqual(JSON.parse(adf.stdout), composeAdf({ kind: 'tldr', tldr: { ...TLDR, link: null } }), adf.stderr);
+	assert.equal(run('compose', '--kind', 'tldr').status, 1, 'a tldr needs its file');
 });
