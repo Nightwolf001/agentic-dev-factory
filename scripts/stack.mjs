@@ -2,9 +2,10 @@
 //
 //   stack.mjs plan --file TICKET --blockers KEY:state,KEY:state    print {action, base, pr, depth} or {action:'wait', reason}
 //   stack.mjs note --pr N --branch B                               print the line a stacked PR's body carries
-//   stack.mjs sync --worktree DIR --ref origin/BRANCH              merge the ref into the checked-out branch; exit 4 on a conflict (aborted)
+//   stack.mjs sync --worktree DIR --ref origin/BRANCH              merge the ref into the checked-out branch and push it; exit 4 on a conflict (aborted)
 //   stack.mjs retarget --pr N --worktree DIR --to BRANCH           point the PR at BRANCH (gh pr edit --base), then sync with origin/BRANCH
 //
+// sync and retarget refuse a protected or detached branch before changing anything, and print {status, pushed}.
 // plan is read-only. state is the blocker's logical task state (ready, inProgress, inReview, reviewed, done). The
 // tick calls it only when tasks.unblockOnPr is on; the result is a decision, never a block: 'wait' leaves the task in ready.
 import { execFileSync } from 'node:child_process';
@@ -12,7 +13,7 @@ import fs from 'node:fs';
 import { load } from './config.mjs';
 import { prStateFor } from './frontier.mjs';
 import { isMain } from './is-main.mjs';
-import { planStack, stackNote, stackSettings, syncBranch } from './stack-lib.mjs';
+import { planStack, pushableBranch, pushBranch, stackNote, stackSettings, syncBranch } from './stack-lib.mjs';
 import { validName } from './worktree.mjs';
 
 export const CONFLICT = 4;
@@ -62,10 +63,18 @@ function main() {
 	} else if ((cmd === 'sync' && a.worktree && a.ref) || (cmd === 'retarget' && a.pr && a.worktree && a.to)) {
 		const ref = cmd === 'sync' ? a.ref : `origin/${a.to}`;
 		if (!validName(ref.replace(/^origin\//, ''))) throw new Error(`'${ref}' is not a usable ref`);
+		// a protected or detached branch fails here, before the PR is retargeted or anything is merged
+		pushableBranch({ repo: a.worktree });
 		if (cmd === 'retarget') gh(['pr', 'edit', String(a.pr), '--base', a.to]);
 		const r = syncBranch({ repo: a.worktree, ref });
-		console.log(JSON.stringify(r));
-		if (r.status === 'conflict') process.exit(CONFLICT);
+		if (r.status === 'conflict') {
+			console.log(JSON.stringify(r));
+			process.exit(CONFLICT);
+		}
+		// a merged branch is pushed here because a scheduled pass runs no agent that may `git push`; a current one
+		// may still be unpushed after an earlier failed push, which pushBranch finds by commits ahead of origin
+		const { pushed } = pushBranch({ repo: a.worktree });
+		console.log(JSON.stringify({ ...r, pushed }));
 	} else {
 		throw new Error('usage: stack.mjs plan|note|sync|retarget (see the header of this file)');
 	}

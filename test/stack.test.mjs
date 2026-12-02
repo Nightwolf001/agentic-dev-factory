@@ -1,6 +1,6 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +8,17 @@ import { test } from 'node:test';
 import { load, validate } from '../scripts/config.mjs';
 import { decide, prNeedsAction, prStateFor } from '../scripts/frontier.mjs';
 import { notionSource } from '../scripts/sources/notion.mjs';
-import { parseStackNote, pathsIn, planStack, stackAction, stackNote, stackSettings, syncBranch } from '../scripts/stack-lib.mjs';
+import {
+	parseStackNote,
+	pathsIn,
+	planStack,
+	pushableBranch,
+	pushBranch,
+	stackAction,
+	stackNote,
+	stackSettings,
+	syncBranch,
+} from '../scripts/stack-lib.mjs';
 
 const pr = (n, head, over = {}) => ({ number: n, state: 'OPEN', headRefName: head, baseRefName: 'develop', onOrigin: true, chain: [head], ...over });
 const blocker = (key, over = {}) => ({ key, done: false, taskState: 'inReview', pr: pr(1, `task/${key}-x`), ...over });
@@ -344,7 +354,7 @@ function fixture() {
 	write('base.txt', 'one\ntwo\nthree\n');
 	commit('base');
 	sh(w, 'push', '-q', 'origin', 'develop');
-	return { w, write, commit };
+	return { w, write, commit, origin, dir };
 }
 
 test('syncBranch after a squash merge of the blocker leaves only the dependent changes in the diff', () => {
@@ -406,6 +416,131 @@ test('syncBranch never resolves a conflict: it aborts, names the files and leave
 	assert.deepEqual(r.files, ['base.txt']);
 	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
 	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+// ---- pushing the branch that was merged into: a scheduled pass has no agent to run `git push`, so the script does it
+const STACK_CLI = path.join(import.meta.dirname, '../scripts/stack.mjs');
+const stackCli = (...a) => spawnSync(process.execPath, [STACK_CLI, ...a], { encoding: 'utf8' });
+
+test('pushBranch pushes a merged branch and reports pushed:true', () => {
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', 'task/a');
+	write('a2.txt', '2\n');
+	commit('a2');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', 'task/b');
+	assert.equal(syncBranch({ repo: w, ref: 'origin/task/a' }).status, 'merged');
+	assert.notEqual(sh(w, 'rev-parse', 'HEAD'), sh(origin, 'rev-parse', 'task/b'));
+	assert.deepEqual(pushBranch({ repo: w }), { pushed: true, branch: 'task/b' });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+});
+
+test('pushBranch reports pushed:false when origin has everything', () => {
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	assert.deepEqual(pushBranch({ repo: w }), { pushed: false, branch: 'task/b' });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip);
+});
+
+test('pushBranch pushes a branch origin does not have yet', () => {
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/new');
+	write('n.txt', 'n\n');
+	commit('n1');
+	assert.deepEqual(pushBranch({ repo: w }), { pushed: true, branch: 'task/new' });
+	assert.equal(sh(origin, 'rev-parse', 'task/new'), sh(w, 'rev-parse', 'HEAD'));
+});
+
+test('pushableBranch refuses main, develop and a detached HEAD', () => {
+	const { w, write, commit } = fixture();
+	assert.throws(() => pushableBranch({ repo: w }), /develop.*protected/);
+	for (const name of ['main', 'master', 'trunk', 'release/1.2']) {
+		sh(w, 'checkout', '-q', '-B', name);
+		assert.throws(() => pushableBranch({ repo: w }), /protected/, name);
+	}
+	sh(w, 'checkout', '-q', '-b', 'task/ok');
+	assert.equal(pushableBranch({ repo: w }), 'task/ok');
+	sh(w, 'checkout', '-q', '--detach');
+	assert.throws(() => pushableBranch({ repo: w }), /detached/);
+	write('x.txt', 'x\n');
+	commit('x');
+	assert.throws(() => pushBranch({ repo: w }), /detached/);
+});
+
+test('pushBranch never force-pushes (a diverged origin makes it throw)', () => {
+	const { w, write, commit, origin, dir } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	// someone else moves origin's task/b on
+	const other = path.join(dir, 'other');
+	execFileSync('git', ['clone', '-q', origin, other], { stdio: 'ignore' });
+	for (const [k, v] of [
+		['user.email', 'o@example.com'],
+		['user.name', 'o'],
+		['commit.gpgsign', 'false'],
+	])
+		sh(other, 'config', k, v);
+	sh(other, 'checkout', '-q', 'task/b');
+	fs.writeFileSync(path.join(other, 'theirs.txt'), 'theirs\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'theirs');
+	sh(other, 'push', '-q', 'origin', 'task/b');
+	const theirs = sh(origin, 'rev-parse', 'task/b');
+	write('mine.txt', 'mine\n');
+	commit('mine');
+	assert.throws(() => pushBranch({ repo: w }));
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), theirs);
+});
+
+test('stack.mjs sync refuses a protected branch before merging anything', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', 'develop');
+	const before = sh(w, 'rev-parse', 'HEAD');
+	const r = stackCli('sync', '--worktree', w, '--ref', 'origin/task/a');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /protected/);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
+});
+
+test('stack.mjs sync merges, pushes and prints pushed:true; a second run pushes nothing', () => {
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', 'task/a');
+	write('a2.txt', '2\n');
+	commit('a2');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', 'task/b');
+	const r = stackCli('sync', '--worktree', w, '--ref', 'origin/task/a');
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout), { status: 'merged', pushed: true });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+	const again = stackCli('sync', '--worktree', w, '--ref', 'origin/task/a');
+	assert.deepEqual(JSON.parse(again.stdout), { status: 'current', pushed: false });
 });
 
 // ---- settings
