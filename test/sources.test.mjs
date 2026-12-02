@@ -613,3 +613,12 @@ test('a parentId is ignored by github and local', async () => {
 	const a = await local.create({ title: 'A', body: 'Body' });
 	assert.deepEqual(await local.comment(a.key, 'x', { parentId: '99' }), { id: `${a.key}#0` });
 });
+
+test('github self is the login gh is signed in as, read once', async () => {
+	const calls = [];
+	const gh = (args) => (calls.push(args), 'factory-bot\n');
+	const src = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	assert.equal(await src.self(), 'factory-bot');
+	assert.equal(await src.self(), 'factory-bot');
+	assert.deepEqual(calls, [['api', 'user', '--jq', '.login']]);
+});

@@ -11,18 +11,20 @@
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
 //   comment.mjs fix --file COMMENTS.json [--pr-open true]            the fix request on the ticket, or null
 //   comment.mjs status --file COMMENTS.json --key K --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
-//                      [--format text|html] [--repo-url URL] [--task-url URL]
+//                      [--format text|html] [--repo-url URL] [--task-url URL] [--limit N] [--self ACCOUNT]
 //                                                                    the run's status comment (scripts/status-lib.mjs) for a tracker
 //                                                                    written through an MCP server: {action: create|edit, id, body},
 //                                                                    the body linked (PRs and heads to --repo-url, keys to --task-url
-//                                                                    with {key}) and in the chosen format. Comments need editId to be
-//                                                                    edited
+//                                                                    with {key}) and in the chosen format, and within --limit (the
+//                                                                    tracker's own limit, default 30000) as posted. Comments need
+//                                                                    editId to be edited; with --self only that account's are. A
+//                                                                    section file the scrub rule refuses is an error
 //   comment.mjs phases --file COMMENTS.json                          every phase on the task, oldest first: [{text, runId, commentId}]
 import fs from 'node:fs';
 import { get, load } from './config.mjs';
 import { compose, composeAdf, composeHtml, findFixRequest, findReplies, linkify, renderHtml } from './comment-lib.mjs';
 import { isMain } from './is-main.mjs';
-import { SECTIONS, phaseHistory, updateStatus } from './status-lib.mjs';
+import { SECTIONS, phaseHistory, scrubSections, updateStatus } from './status-lib.mjs';
 
 // compose reads its options by name: a token that starts with -- at a name position is an option name, and the token after a known
 // name is its value, taken as it is whatever it looks like, so a reason that quotes a flag ("--format=html") is plain text. An unknown
@@ -137,11 +139,23 @@ if (isMain(import.meta.url)) {
 				throw new Error('status needs --file, --key, --run and --phase');
 			const format = val('format') ?? 'text';
 			if (format !== 'text' && format !== 'html') throw new Error('--format must be text or html');
+			const limit = val('limit') === undefined ? 30000 : Number(val('limit'));
+			if (!Number.isInteger(limit) || limit < 1000) throw new Error('--limit must be a whole number of characters, at least 1000');
 			const sections = {};
 			for (const s of SECTIONS) if (typeof val(`${s}-file`) === 'string') sections[s] = fs.readFileSync(val(`${s}-file`), 'utf8');
-			const next = updateStatus(JSON.parse(fs.readFileSync(file, 'utf8')), { key, runId, phase, sections });
-			const linked = linkify(next.body, { repoUrl: val('repo-url'), taskUrl: val('task-url'), key });
-			console.log(JSON.stringify({ action: next.action, id: next.id, body: format === 'html' ? renderHtml(linked) : linked }));
+			let patterns = [];
+			try {
+				patterns = get('telemetry.scrubPatterns', { config: load() }) ?? [];
+			} catch {
+				/* no readable settings: the built-in rules */
+			}
+			scrubSections(sections, patterns);
+			// the bound is measured on the text as posted: linking and HTML can make it several times longer
+			const link = (b) => linkify(b, { repoUrl: val('repo-url'), taskUrl: val('task-url'), key });
+			const finish = format === 'html' ? (b) => renderHtml(link(b)) : link;
+			const self = typeof val('self') === 'string' && !val('self').startsWith('--') ? val('self') : null;
+			const next = updateStatus(JSON.parse(fs.readFileSync(file, 'utf8')), { key, runId, phase, sections, finish, maxBody: limit, self });
+			console.log(JSON.stringify({ action: next.action, id: next.id, body: next.body }));
 		} else if (cmd === 'phases') {
 			console.log(JSON.stringify(phaseHistory(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
 		} else throw new Error('usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases (see the header of this file)');

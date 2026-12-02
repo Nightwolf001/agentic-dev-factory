@@ -18,6 +18,7 @@
 // request), the next phase is a new comment that carries the run's phases forward, so the factory is seen to speak after the person
 // and findReplies and findFixRequest read the order of events as they always did.
 import { defang, markerLine, markerOf, quietMentions } from './comment-lib.mjs';
+import { scrubFindings } from './scrub-lib.mjs';
 
 export const MAX_SECTION = 6000;
 export const MAX_PHASES = 50;
@@ -32,8 +33,28 @@ const LOOKS_LIKE_HEADING = /^(\s*#{1,6}\s*(?:phases|summary|coverage|evidence)\s
 const LINK = /\[([^\]\n]+)\]\(https:\/\/[^)\s]+\)/g;
 
 const oneLine = (t) => defang(t).replace(/\s+/g, ' ').trim();
-// a phase line reads back without the links linkify put in it, and a bare @name in it pings nobody
-const phaseText = (t) => quietMentions(oneLine(t).replace(LINK, '$1')).slice(0, MAX_PHASE_TEXT);
+const KV = /^[A-Za-z][\w-]*=/;
+
+// A Jira mention token ([~accountid:ID], @[ID|Name]) becomes a real mention wherever the text is turned into a Jira document, even
+// inside code, so in a status comment it is bracketed differently everywhere: the id stays readable and nobody is pinged.
+export const neutraliseTokens = (text) =>
+	String(text ?? '')
+		.replace(/\[(~accountid:[^\]\n]*)\]/gi, '‹$1›')
+		.replace(/@\[([^\]|\n]*\|[^\]\n]*)\]/g, '@‹$1›');
+
+// Over MAX_PHASE_TEXT, the name and state and every name=value word (head=, pr=, qa=) are kept whole and the free words go first,
+// from the end, so a reader of the marker line never loses a value; only a text of values alone is cut.
+function fitPhase(t) {
+	if (t.length <= MAX_PHASE_TEXT) return t;
+	const words = t.split(' ');
+	const free = words.map((w, i) => (i > 1 && !KV.test(w) ? i : -1)).filter((i) => i >= 0);
+	const drop = new Set();
+	const text = () => words.filter((_, i) => !drop.has(i)).join(' ');
+	while (text().length > MAX_PHASE_TEXT && free.length) drop.add(free.pop());
+	return text().slice(0, MAX_PHASE_TEXT);
+}
+// a phase line reads back without the links linkify put in it, and a bare @name or a Jira token in it pings nobody
+const phaseText = (t) => fitPhase(quietMentions(neutraliseTokens(oneLine(t).replace(LINK, '$1'))));
 
 // run=<id> goes after the phase name, its state and any notes in parentheses, before the first name=value (head=...), as the
 // standalone phase comments have always been written; a text that already names a run keeps it
@@ -47,13 +68,14 @@ export function withRun(text, runId) {
 }
 
 function sectionText(text) {
-	const lines = quietMentions(defang(String(text ?? '').replace(/\r\n/g, '\n')))
+	const lines = quietMentions(neutraliseTokens(defang(String(text ?? '').replace(/\r\n/g, '\n'))))
 		.split('\n')
 		.map((l) => (LOOKS_LIKE_HEADING.test(l) ? `\\${l}` : l));
-	let t = lines.join('\n').trim();
-	if (t.length > MAX_SECTION) t = `${t.slice(0, MAX_SECTION - CUT_NOTE.length - 1).trimEnd()}\n${CUT_NOTE}`;
-	return t;
+	return cutSection(lines.join('\n').trim(), MAX_SECTION);
 }
+
+const cutSection = (t, max) => (t.length > max ? `${t.slice(0, max - CUT_NOTE.length - 1).trimEnd()}\n${CUT_NOTE}` : t);
+const MIN_SECTION = 500; // below this a shrunk section says too little to keep
 
 function render({ key, runId, lines, omitted, sections, last }) {
 	const parts = [`**dev-factory run ${runId}** ${key}`];
@@ -64,7 +86,9 @@ function render({ key, runId, lines, omitted, sections, last }) {
 }
 
 // phases: [{ text }] oldest first, the text without run= ("claim started head=abc1234"). sections: { summary, coverage, evidence }.
-export function statusBody({ key, runId, phases, sections = {}, maxBody = 30000, omitted = 0 }) {
+// finish(body) is the text as it will be posted (linked, rendered as HTML): the bound is measured on it, since links and markup can
+// make a body several times longer, and it is what is returned. maxBody is the tracker's limit for that text.
+export function statusBody({ key, runId, phases, sections = {}, maxBody = 30000, omitted = 0, finish = (b) => b }) {
 	const k = oneLine(key);
 	const r = String(runId ?? '').replace(/\s+/g, '');
 	if (!k || /\s/.test(k)) throw new Error('a status comment needs the task key');
@@ -78,20 +102,23 @@ export function statusBody({ key, runId, phases, sections = {}, maxBody = 30000,
 		if (t) secs[s] = t;
 	}
 	let skipped = Number(omitted) || 0;
-	const body = () => render({ key: k, runId: r, lines, omitted: skipped, sections: secs, last });
-	// over the bound: Evidence goes first, then Coverage, then Summary, then all but the last MAX_PHASES phases, then more phases
+	const body = () => finish(render({ key: k, runId: r, lines, omitted: skipped, sections: secs, last }));
+	const over = () => body().length > maxBody;
+	// over the bound: Evidence is halved until it fits or says too little and then goes, then Coverage, then Summary; then all but
+	// the last MAX_PHASES phases, then more phases
 	for (const s of [...SECTIONS].reverse()) {
-		if (body().length <= maxBody) break;
-		delete secs[s];
+		while (secs[s] && over() && secs[s].length / 2 >= MIN_SECTION) secs[s] = cutSection(secs[s], Math.floor(secs[s].length / 2));
+		if (secs[s] && over()) delete secs[s];
 	}
-	if (body().length > maxBody && lines.length > MAX_PHASES) {
+	if (over() && lines.length > MAX_PHASES) {
 		skipped += lines.length - MAX_PHASES;
 		lines = lines.slice(-MAX_PHASES);
 	}
-	while (body().length > maxBody && lines.length > 1) {
+	while (over() && lines.length > 1) {
 		skipped += 1;
 		lines = lines.slice(1);
 	}
+	if (over()) throw new Error(`a status comment cannot be kept within ${maxBody} characters`);
 	return body();
 }
 
@@ -141,12 +168,26 @@ export function parseStatus(body) {
 	return { runId, key: first[2], phases, sections, omitted };
 }
 
+// The scrub rule for the sections, which come from files the run wrote: a section holding an email address, a token or a long
+// identifier is refused (the finding masked) before anything is posted. patterns: telemetry.scrubPatterns.
+export function scrubSections(sections, patterns = []) {
+	for (const s of SECTIONS) {
+		if (typeof sections?.[s] !== 'string') continue;
+		const found = scrubFindings(sections[s], patterns);
+		if (found.length)
+			throw new Error(`the ${s} section fails the scrub rule: ${found.map((f) => `line ${f.line}: ${f.rule} (${f.sample})`).join('; ')}`);
+	}
+}
+
 // comments: [{ id, editId?, author, created, body }] oldest first. -> { action: 'create' | 'edit', id, body }
-export function updateStatus(comments, { key, runId, phase, sections = {}, maxBody = 30000 }) {
+// self is the account the factory writes as, when the source can say: a status-looking comment by anyone else is a person's and
+// is neither edited nor carried forward. finish and maxBody are as for statusBody, and body is the finished text.
+export function updateStatus(comments, { key, runId, phase, sections = {}, maxBody = 30000, finish, self = null }) {
 	const list = comments ?? [];
 	let at = -1;
 	let prev = null;
 	for (let i = list.length - 1; i >= 0; i--) {
+		if (self != null && String(list[i]?.author ?? '') !== String(self)) continue;
 		const p = parseStatus(list[i]?.body);
 		if (p && p.runId === String(runId) && p.key === String(key)) {
 			at = i;
@@ -163,6 +204,7 @@ export function updateStatus(comments, { key, runId, phase, sections = {}, maxBo
 		sections: merged,
 		omitted: prev?.omitted ?? 0,
 		maxBody,
+		...(finish ? { finish } : {}),
 	});
 	const editId = at >= 0 ? list[at].editId : null;
 	if (at >= 0 && at === list.length - 1 && editId) return { action: 'edit', id: String(editId), body };

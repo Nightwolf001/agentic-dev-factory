@@ -391,9 +391,10 @@ test('tools/list describes each tool’s input as a typed schema with its requir
 
 const runStatus = (runId, ...texts) => statusBody({ key: 'APP-1', runId, phases: texts.map((text) => ({ text })) });
 
-function commentServer(existing, { me = 'factory-acc' } = {}) {
+function commentServer(existing, { me = 'factory-acc', newest = '10' } = {}) {
 	return server([
 		[/^GET \/myself$/, () => ok({ accountId: me })],
+		[/^GET \/issue\/APP-1\/comment\?orderBy=-created&maxResults=1$/, () => ok({ comments: [{ id: newest }], total: 12 })],
 		[/^GET \/issue\/APP-1\/comment\/10$/, () => (existing ? ok(existing) : ok({}, 404))],
 		[/^PUT \/issue\/APP-1\/comment\/10$/, (m, init) => ok({ id: '10', body: JSON.parse(init.body).body })],
 	]);
@@ -452,4 +453,44 @@ test('editJiraIssueComment refuses a non-numeric comment id', async () => {
 		/issue key/,
 	);
 	assert.equal(seen.length, 0, 'nothing is read or sent for a bad id');
+});
+
+test('editJiraIssueComment refuses when a newer comment follows the status comment, so a person’s reply stays below it', async () => {
+	const { tools, seen } = commentServer(
+		{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) },
+		{ newest: '11' },
+	);
+	await assert.rejects(
+		tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: runStatus('17', 'claim started', 'build done') }),
+		/newest comment/,
+	);
+	assert.equal(puts(seen).length, 0);
+	assert.ok(
+		seen.some((s) => s.url === '/issue/APP-1/comment?orderBy=-created&maxResults=1'),
+		'the newest comment was read',
+	);
+});
+
+test('getJiraIssue reads every comment page, so the newest reply on a long thread is seen', async () => {
+	const mk = (from, n) =>
+		Array.from({ length: n }, (_, i) => ({ id: String(from + i), author: { accountId: 'a' }, created: 'c', body: `c${from + i}` }));
+	const { tools, seen } = server([
+		[/^GET \/issue\/APP-1\?/, () => ok({ key: 'APP-1', fields: { summary: 'S', comment: { comments: mk(0, 20), total: 205, maxResults: 20 } } })],
+		[
+			/^GET \/issue\/APP-1\/comment\?orderBy=created&maxResults=100&startAt=(\d+)$/,
+			(m) => {
+				const at = Number(m[1]);
+				return ok({ comments: mk(at, Math.min(100, 205 - at)), total: 205, startAt: at });
+			},
+		],
+	]);
+	const i = await tools.getJiraIssue.run({ issueIdOrKey: 'APP-1' });
+	assert.equal(i.comments.length, 205);
+	assert.equal(i.comments.at(-1).body, 'c204');
+	assert.equal(i.comments.at(-1).editId, '204');
+	assert.equal(seen.filter((s) => s.url.includes('/comment?')).length, 3);
+	// an issue whose embedded comments are all of them is read once
+	const one = server([[/^GET \/issue\/APP-2\?/, () => ok({ key: 'APP-2', fields: { comment: { comments: mk(0, 2), total: 2 } } })]]);
+	assert.equal((await one.tools.getJiraIssue.run({ issueIdOrKey: 'APP-2' })).comments.length, 2);
+	assert.equal(one.seen.length, 1);
 });
