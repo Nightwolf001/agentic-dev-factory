@@ -168,28 +168,46 @@ function worktree(key = 'APP-1') {
 const upload = (extra = {}) => [/^POST \/issue\/APP-1\/attachments/, (m, init) => ((extra.log ??= []).push(init), ok([{ id: '1' }]))];
 const attachments = (list) => [/^GET \/issue\/APP-1\?fields=attachment/, () => ok({ fields: { attachment: list } })];
 
-test('an evidence file of this ticket is uploaded once, by bare name, with the header Jira requires', async () => {
+test('an evidence file of this ticket is uploaded once, under its upload name, with the header Jira requires', async () => {
 	const w = worktree();
 	const log = [];
 	const { tools } = server([attachments([]), [/^POST \/issue\/APP-1\/attachments/, (m, init) => (log.push(init), ok([{}]))]]);
 	const r = await tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' });
-	assert.deepEqual(r, { attached: 'login-1.png', size: 2048 });
+	assert.deepEqual(r, { attached: 'APP-1-run-1-login-1.png', size: 2048 });
 	assert.equal(log[0].headers['X-Atlassian-Token'], 'no-check');
 	assert.ok(log[0].body instanceof FormData);
-	assert.equal(log[0].body.get('file').name, 'login-1.png');
-	// the same name and size: not uploaded again
-	const again = server([attachments([{ filename: 'login-1.png', size: 2048 }]), [/attachments$/, () => assert.fail('uploaded twice')]]);
-	assert.deepEqual(await again.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' }), {
-		skipped: 'already attached',
-		fileName: 'login-1.png',
-		size: 2048,
-	});
-	// the same name with a different size is a different file
-	const changed = server([attachments([{ filename: 'login-1.png', size: 1 }]), [/^POST \/issue\/APP-1\/attachments/, () => ok([{}])]]);
+	assert.equal(log[0].body.get('file').name, 'APP-1-run-1-login-1.png');
+	// a different size under the same upload name is a different file
+	const changed = server([attachments([{ filename: 'APP-1-run-1-login-1.png', size: 1 }]), [/^POST \/issue\/APP-1\/attachments/, () => ok([{}])]]);
 	assert.equal(
 		(await changed.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' })).attached,
-		'login-1.png',
+		'APP-1-run-1-login-1.png',
 	);
+});
+
+test("the same run's file is still skipped when already attached", async () => {
+	const w = worktree();
+	const again = server([attachments([{ filename: 'APP-1-run-1-login-1.png', size: 2048 }]), [/attachments$/, () => assert.fail('uploaded twice')]]);
+	assert.deepEqual(await again.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' }), {
+		skipped: 'already attached',
+		fileName: 'APP-1-run-1-login-1.png',
+		size: 2048,
+	});
+});
+
+test('a same-size screenshot from a later run is uploaded, not skipped', async () => {
+	const w = worktree();
+	const run2 = path.join(w.dir, '.dev-factory/evidence/APP-1/run-2');
+	fs.mkdirSync(run2, { recursive: true });
+	fs.writeFileSync(path.join(run2, 'home-1.png'), Buffer.alloc(2048, 9));
+	const log = [];
+	const { tools } = server([
+		attachments([{ filename: 'APP-1-run-1-home-1.png', size: 2048 }]),
+		[/^POST \/issue\/APP-1\/attachments/, (m, init) => (log.push(init), ok([{}]))],
+	]);
+	const r = await tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 2, fileName: 'home-1.png' });
+	assert.deepEqual(r, { attached: 'APP-1-run-2-home-1.png', size: 2048 });
+	assert.equal(log.length, 1);
 });
 
 test('an attachment is refused when it is not the ticket’s own evidence, however the path is written', async () => {
