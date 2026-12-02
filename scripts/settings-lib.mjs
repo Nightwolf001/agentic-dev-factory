@@ -373,6 +373,7 @@ export function parseInput(row, text) {
 export function editText(row) {
 	const v = row.value;
 	if (v === undefined || v === null) return '';
+	if (row.type === 'list' && !Array.isArray(v)) return String(v); // an older single value of a setting that became a list
 	if (row.type === 'list') return v.every((x) => typeof x === 'string' || typeof x === 'number') ? v.join(', ') : JSON.stringify(v);
 	if (row.type === 'map') return JSON.stringify(v);
 	return String(v);

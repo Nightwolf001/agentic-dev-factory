@@ -628,14 +628,16 @@ Every mobile command also gets `{environment}`: the name of the deployed environ
 
 #### Coverage
 
-| Key                        | Default                | What it does                                                                                                                                       |
-| -------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `coverage.command`         | `null`                 | The command that writes the lcov file, run where the tests run (in the container when there is one). `null`: the builder reports test counts only. |
-| `coverage.lcovPath`        | `"coverage/lcov.info"` | Where `scripts/coverage.mjs report` reads the lcov data, relative to the worktree.                                                                 |
-| `coverage.unitGlobs`       | `see config.json`      | Changed files that count as unit tests in the report.                                                                                              |
-| `coverage.functionalGlobs` | `see config.json`      | Changed files that count as functional tests (checked first).                                                                                      |
+| Key                        | Default                  | What it does                                                                                                                                                                                 |
+| -------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `coverage.command`         | `null`                   | The command that writes the lcov file, run where the tests run (in the container when there is one). `null`: the builder reports test counts only.                                           |
+| `coverage.lcovPath`        | `["coverage/lcov.info"]` | Where `scripts/coverage.mjs report` reads the lcov data, relative to the worktree: a path or a glob, or a list of them (a single string still works). Every report found is read and merged. |
+| `coverage.unitGlobs`       | `see config.json`        | Changed files that count as unit tests in the report.                                                                                                                                        |
+| `coverage.functionalGlobs` | `see config.json`        | Changed files that count as functional tests (checked first).                                                                                                                                |
 
 `dev-factory`'s coverage report is about the change, not the repository: `node "$(dev-factory path)/scripts/coverage.mjs" record-tests --kind unit|functional --tests N` keeps the counts the builder reports (shown as reported), and `report` takes the lines the change added from `git diff -U0` and says how many of the executable ones a test run reached and which it did not. When no changed file is in the lcov data it says so plainly instead of a number. The PR body carries it under `## Tests`.
+
+A repository with several packages or test runs lists each report, or a glob such as `packages/*/coverage/lcov.info` (`node_modules` and `.git` are never searched). The hits of one file and line are added up across reports. A relative path in a report is read from its package folder (the parent of its `coverage/` folder, else the report's own folder), so two packages that both write `src/index.ts` stay two files; a path that is not a file there is kept as written and matched by its suffix. When no pattern finds a report, the note names the patterns. `report --json` also lists the reports read (`sources`) and `totals.all`, the reach over every instrumented line, which the text shows as `all instrumented lines reached`.
 
 #### Telemetry limits
 
