@@ -59,15 +59,41 @@ WEB_BASE_URL="$(cfg webBaseUrl)"
 PROCESS_CHECK="$(cfg processCheck)"
 # seconds to wait for a fresh stack to answer: DF_READY_TIMEOUT, else environment.readyTimeout, else 900 (a first start installs dependencies)
 READY_TIMEOUT="${DF_READY_TIMEOUT:-$(cfg readyTimeout)}"; READY_TIMEOUT="${READY_TIMEOUT:-900}"
+# seconds one run of the process check may take (bounded only where a `timeout` command exists), and the pause between runs
+CHECK_TIMEOUT="$(cfg checkTimeout)"; CHECK_TIMEOUT="${CHECK_TIMEOUT:-120}"
+CHECK_INTERVAL="${DF_CHECK_INTERVAL:-5}"
 # `exec -T [-u user] service` as an array, so a user or service name with an odd character stays one word. Every call also
 # gets </dev/null where it is not meant to read: `exec -T` reads standard input, and a loop over steps feeds it the steps.
 EXEC_ARGS=(exec -T)
 [ -n "$SERVICE_USER" ] && EXEC_ARGS+=(-u "$SERVICE_USER")
 EXEC_ARGS+=("$SERVICE")
 
-die()  { echo "e2e-env: $*" >&2; exit 1; }
+# While `up` runs, a failure also leaves .dev-factory/env-failure.json: {step, exitCode, reason, tail}. The pass compares its step
+# and reason to tell a repeated failure from a new one; the last line of the output cannot, as the teardown always prints last.
+# STEP names the phase, FAIL_CODE the exit code behind the failure (1 when none) and FAIL_TAIL a file whose last lines are the tail.
+UP_RUNNING=0; STEP=""; FAIL_CODE=""; FAIL_TAIL=""; TAIL_LINES=30; SETUP_FAILED=""
+write_failure() { # write_failure STEP CODE REASON [TAILFILE]
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 0
+  DF_F_FILE="$RUN_DIR/env-failure.json" DF_F_STEP="$1" DF_F_CODE="$2" DF_F_REASON="$3" DF_F_TAIL="${4:-}" DF_F_LINES="$TAIL_LINES" node -e '
+    const fs = require("fs"), e = process.env;
+    let tail = "";
+    try { if (e.DF_F_TAIL) tail = fs.readFileSync(e.DF_F_TAIL, "utf8").replace(/\n+$/, "").split("\n").slice(-Number(e.DF_F_LINES)).join("\n"); } catch (x) {}
+    const code = /^[0-9]+$/.test(e.DF_F_CODE) ? Number(e.DF_F_CODE) : null;
+    fs.writeFileSync(e.DF_F_FILE, JSON.stringify({ step: e.DF_F_STEP || "up", exitCode: code, reason: e.DF_F_REASON, tail }, null, 2));' 2>/dev/null || true
+}
+die()  { echo "e2e-env: $*" >&2; [ "$UP_RUNNING" = 1 ] && write_failure "$STEP" "${FAIL_CODE:-1}" "$*" "$FAIL_TAIL"; exit 1; }
 refuse() { echo "e2e-env: $*" >&2; exit 75; }
 log()  { echo "e2e-env: $*" >&2; }
+# exit_meaning CODE: what an exit code says about how a command ended
+exit_meaning() {
+  case "$1" in
+    137) printf 'killed (likely out of memory)' ;;
+    143) printf 'terminated' ;;
+    130) printf 'interrupted' ;;
+    124) printf 'timed out' ;;
+    *) printf 'exit %s' "$1" ;;
+  esac
+}
 
 cmd="${1:-}"; [ -n "$cmd" ] && shift
 WORKTREE="$(pwd)"; KEY=""; DEVICE=0; PORTS=none; PORTS_FLAG=""; REMOTE=""; ACCOUNT=""
@@ -192,15 +218,45 @@ init_submodules() {
 }
 
 # The ping inside the service, with whichever client the image has: curl, else wget (Alpine and BusyBox images), else node's fetch.
-PING_SH='u="$1"; if command -v curl >/dev/null 2>&1; then exec curl -ksf -o /dev/null "$u"; elif command -v wget >/dev/null 2>&1; then exec wget -q -O /dev/null "$u"; else exec node -e "fetch(process.argv[1]).then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))" "$u"; fi'
+PING_SH='u="$1"; if command -v curl >/dev/null 2>&1; then exec curl -ksf --max-time 30 -o /dev/null "$u"; elif command -v wget >/dev/null 2>&1; then exec wget -q -O /dev/null "$u"; else exec node -e "fetch(process.argv[1]).then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))" "$u"; fi'
 ping_in_service() { compose "$1" "${EXEC_ARGS[@]}" sh -c "$PING_SH" ping "$PING_URL" </dev/null; }
 
-wait_ping() { # inside the service, as the stack's own hostnames resolve there
-  local project="$1" end=$((SECONDS + READY_TIMEOUT))
-  [ -n "$PING_URL" ] || return 0
-  until ping_in_service "$project"; do
-    [ "$SECONDS" -ge "$end" ] && return 1
-    sleep 5
+# run_check PROJECT OUTFILE: one run of environment.processCheck inside the service, its output in OUTFILE, bounded by
+# environment.checkTimeout where a `timeout` command exists (macOS has none unless coreutils is installed). Returns its exit code.
+run_check() {
+  local project="$1" out="$2" t files=(-f "$COMPOSE_FILE")
+  [ -f "$OVERRIDE" ] && files+=(-f "$OVERRIDE")
+  t="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
+  if [ -n "$t" ]; then "$t" "$CHECK_TIMEOUT" docker compose "${files[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1
+  else docker compose "${files[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1; fi
+}
+
+# wait_verified PROJECT: until the stack is ready or READY_TIMEOUT passes. Ready is the ping inside the service (as the stack's own
+# host names resolve there) and then the process check. The check's contract: exit 0 healthy, exit 100 it will never come up (stop
+# at once), any other exit still starting (try again). On a failure STEP, FAIL_CODE and FAIL_TAIL say which and why, for die.
+wait_verified() {
+  local project="$1" end=$((SECONDS + READY_TIMEOUT)) rc=0 out="$RUN_DIR/check.out" what=ping
+  : > "$out"
+  while :; do
+    what=ping
+    if [ -z "$PING_URL" ] || ping_in_service "$project" >"$out" 2>&1; then
+      what="process check"
+      [ -n "$PROCESS_CHECK" ] || return 0
+      run_check "$project" "$out"; rc=$?
+      [ "$rc" = 0 ] && return 0
+      if [ "$rc" = 100 ]; then
+        STEP="process check"; FAIL_CODE=100; FAIL_TAIL="$out"
+        log "the process check says the stack will never come up (exit 100); its last lines:"; tail -n 20 "$out" >&2
+        die "the process check says the stack will never come up (exit 100): $PROCESS_CHECK"
+      fi
+    else rc=$?; fi
+    if [ "$SECONDS" -ge "$end" ]; then
+      STEP="$what"; FAIL_CODE="$rc"; FAIL_TAIL="$out"
+      if [ "$what" = ping ]; then die "timed out waiting for the ping URL ($(url_shown "$PING_URL"), last: $(exit_meaning "$rc"))"; fi
+      log "the process check's last lines:"; tail -n 20 "$out" >&2
+      die "the process check did not pass within ${READY_TIMEOUT}s (last: $(exit_meaning "$rc")): $PROCESS_CHECK"
+    fi
+    sleep "$CHECK_INTERVAL"
   done
 }
 
@@ -309,7 +365,13 @@ do_verify() {
   [ -n "$svc_report" ] && add "$svc_report"
 
   if [ -n "$PROCESS_CHECK" ]; then
-    compose "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >/dev/null 2>&1 || add "process check failed: $PROCESS_CHECK"
+    local check_rc check_out; check_out="$(mktemp "${TMPDIR:-/tmp}/df-check.XXXXXX")"
+    run_check "$project" "$check_out"; check_rc=$?
+    if [ "$check_rc" != 0 ]; then
+      add "process check failed ($(exit_meaning "$check_rc")): $PROCESS_CHECK"
+      [ -s "$check_out" ] && add "$(tail -n 20 "$check_out" | sed 's/^/    /')"
+    fi
+    rm -f "$check_out"
   fi
   if [ -n "$PING_URL" ]; then
     ping_in_service "$project" || add "ping failed: $(url_shown "$PING_URL")"
@@ -377,8 +439,10 @@ setup_field() { # setup_field INDEX run|user
     const v = typeof e === "string" ? (process.argv[3] === "run" ? e : "") : (e && e[process.argv[3]]) || "";
     process.stdout.write(String(v));' "$(cfg setup)" "$1" "$2"
 }
+# A failing step is named with what its exit code means (137 is usually the out-of-memory killer), the last lines of its output and
+# `compose ps -a`, and sets STEP, FAIL_CODE and FAIL_TAIL for die.
 run_setup() {
-  local project="$1" count i step user args
+  local project="$1" count i step user args rc out="$RUN_DIR/setup.out" first
   count="$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]||"[]").length))' "$(cfg setup)")"
   i=0
   while [ "$i" -lt "$count" ]; do
@@ -387,8 +451,18 @@ run_setup() {
     [ -n "$step" ] || continue
     args=("${EXEC_ARGS[@]}")
     if [ -n "$user" ]; then args=(exec -T -u "$user" "$SERVICE"); fi
-    log "setup: $(printf '%s' "$step" | head -n 1)$([ "$(printf '%s' "$step" | wc -l)" -gt 0 ] && echo ' ...')"
-    compose "$project" "${args[@]}" bash -c "$step" </dev/null >&2 || { log "step $i failed: $(printf '%s' "$step" | head -n 1)"; return 1; }
+    first="$(printf '%s' "$step" | head -n 1)"
+    log "setup: $first$([ "$(printf '%s' "$step" | wc -l)" -gt 0 ] && echo ' ...')"
+    compose "$project" "${args[@]}" bash -c "$step" </dev/null 2>&1 | tee "$out" >&2
+    rc="${PIPESTATUS[0]}"
+    if [ "$rc" != 0 ]; then
+      STEP="setup $i"; FAIL_CODE="$rc"; FAIL_TAIL="$out"
+      log "step $i failed ($(exit_meaning "$rc")): $first"
+      log "its last $TAIL_LINES lines:"; tail -n "$TAIL_LINES" "$out" >&2
+      log "compose ps -a:"; compose "$project" ps -a </dev/null >&2 2>&1 || true
+      SETUP_FAILED="step $i failed ($(exit_meaning "$rc")): $first"
+      return 1
+    fi
   done
 }
 
@@ -425,7 +499,10 @@ do_up_remote() {
 
 do_up() {
   [ -n "$KEY" ] || die "up needs --key KEY"
-  [ -n "$REMOTE" ] && { do_up_remote; return 0; }
+  # a record of an earlier start's failure is not this one's
+  rm -f "$RUN_DIR/env-failure.json"
+  UP_RUNNING=1; STEP=settings
+  [ -n "$REMOTE" ] && { STEP=remote; do_up_remote; return 0; }
   [ "$ENV_TYPE" = none ] && { do_up_none; return 0; }
   [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
   local project; project="$(project_for "$KEY")"
@@ -456,7 +533,8 @@ do_up() {
     rm -f "$ENV_JSON"
     recorded=""
   fi
-  if [ "$recorded" = "$project" ] && ( do_verify ) >/dev/null 2>&1; then
+  if [ "$recorded" = "$project" ] && ( UP_RUNNING=0; do_verify ) >/dev/null 2>&1; then
+    STEP="mobile lane"
     mark_live "$project"
     case "$(env_get mode)" in
       device|canonical) [ "$(env_get ports)" = direct ] || { mkdir -p "$PORTS_DIR/ports.lock"; echo "${DF_OWNER_PID:-$PPID}" > "$PORTS_DIR/ports.lock/owner"; } ;;
@@ -499,14 +577,24 @@ do_up() {
   trap '[ "$ok" = 1 ] || { log "up failed, tearing down $project"; do_down_quiet "$project"; }' EXIT
   # files the ticket itself already changed (an adopted worktree) are not the environment's rewrites: note them before anything runs
   node "$SELF_DIR/env-build-files.mjs" snapshot --worktree "$WORKTREE" >&2 || true
+  STEP=submodules
   init_submodules || die "could not populate the submodules listed in environment.submodules"
   log "starting $project (ports $PORTS$([ "$DEVICE" = 1 ] && echo ", device"))"
-  compose "$project" build >&2 || die "compose build failed"
-  compose "$project" up -d >&2 || die "compose up failed"
-  run_setup "$project" || die "setup step failed"
+  local out="$RUN_DIR/compose.out"
+  STEP=build
+  compose "$project" build 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose build failed ($(exit_meaning "$rc"))"; }
+  STEP=up
+  compose "$project" up -d 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose up failed ($(exit_meaning "$rc"))"; }
+  STEP=setup
+  run_setup "$project" || die "setup $SETUP_FAILED"
+  FAIL_CODE=""; FAIL_TAIL=""
   # setup steps may refresh lockfiles: seal them so QA does not read them as the ticket's edits
   node "$SELF_DIR/env-build-files.mjs" seal --worktree "$WORKTREE" >&2 || true
-  wait_ping "$project" || die "timed out waiting for the ping URL"
+  wait_verified "$project"
+  FAIL_CODE=""; FAIL_TAIL=""
+  STEP="direct address"
   if [ "$PORTS" = direct ]; then
     local shown; shown="$(url_shown "$direct")"
     log "probing the direct address from this machine: $shown"
@@ -516,6 +604,7 @@ do_up() {
     fi
     if [ "$DEVICE" = 1 ]; then
       local ip ipurl ipshown
+      STEP="container address"
       ip="$(container_ip "$project")" || die "could not read the IP address of the service $SERVICE (docker inspect): an Android emulator reaches a direct stack only by that address"
       ipurl="$(ip_url "$WEB_BASE_URL" "$ip")"; ipshown="$(url_shown "$ipurl")"
       log "probing the container address from this machine: $ipshown"
@@ -527,8 +616,10 @@ do_up() {
     fi
   fi
   if [ "$DEVICE" = 1 ]; then
-    ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || { rc=$?; [ "$rc" = 75 ] && refuse "Metro port busy"; die "mobile lane failed"; }
+    STEP="mobile lane"
+    ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || { rc=$?; [ "$rc" = 75 ] && refuse "Metro port busy"; FAIL_CODE="$rc"; die "mobile lane failed"; }
   fi
+  STEP=verify
   do_verify || die "environment did not meet the contract"
   ok=1
   trap - EXIT

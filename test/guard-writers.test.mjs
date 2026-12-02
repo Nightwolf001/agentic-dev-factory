@@ -159,3 +159,15 @@ test('a repository’s own script of the same name is not the factory’s: only 
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
 });
+
+test('env-failure.json is run state like env.json: no role writes it, by an edit or a command', async () => {
+	const { evaluateEdit } = await import('../scripts/guard-lib.mjs');
+	for (const role of ROLES) {
+		const editRun = { role, key: 'A-1' };
+		for (const f of ['env.json', 'env-failure.json'])
+			assert.equal(evaluateEdit({ filePath: `/w/.dev-factory/${f}`, root: '/w', active: true, run: editRun }).deny, true, `${role} edit ${f}`);
+		for (const c of ['echo {} > .dev-factory/env-failure.json', 'rm .dev-factory/env-failure.json', 'cp x.json .dev-factory/env-failure.json'])
+			assert.equal(run(c, role).deny, true, `${role}: ${c}`);
+	}
+	assert.equal(run('cat .dev-factory/env-failure.json', 'builder').deny, false, 'reading it is fine');
+});

@@ -632,6 +632,9 @@ export function validate(config, { env = process.env } = {}) {
 	if (unblock !== undefined && typeof unblock !== 'boolean') problems.push('tasks.unblockOnPr must be true or false');
 	const depth = dig(config, 'caps.maxStackDepth');
 	if (depth !== undefined && !(Number.isInteger(depth) && depth >= 1)) problems.push('caps.maxStackDepth must be a positive integer');
+	const checkTimeout = dig(config, 'environment.checkTimeout');
+	if (checkTimeout !== undefined && !(Number.isInteger(checkTimeout) && checkTimeout >= 1))
+		problems.push('environment.checkTimeout must be a positive integer');
 	const stackedCap = dig(config, 'caps.maxStackedPrs');
 	if (stackedCap !== undefined && !(Number.isInteger(stackedCap) && stackedCap >= 1))
 		problems.push('caps.maxStackedPrs must be a positive integer');

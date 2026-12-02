@@ -390,6 +390,7 @@ export function ancestorOfProtected(abs, ctx = {}) {
 const RUN_STATE = [
 	['.dev-factory', 'run.json'],
 	['.dev-factory', 'env.json'],
+	['.dev-factory', 'env-failure.json'],
 	['.dev-factory', 'env-sealed.json'],
 	['.dev-factory', 'env-prechanged.json'],
 	['.dev-factory', 'metro.pid'],

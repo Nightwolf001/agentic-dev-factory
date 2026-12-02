@@ -419,6 +419,134 @@ esac
 	assert.doesNotMatch(f.log(), /echo never/);
 });
 
+// ---- readiness: the process check's contract, and what a failure leaves behind ----
+
+// fixture() with a healthy stack whose process check (`check-proc`) exits with the codes listed, one per run (the last one repeats),
+// printing `check run <n>`. `cases` adds lines to the fake docker's case statement ahead of the defaults.
+function readyFixture({ setup = [], codes = ['0'], cases = '', env: more = {} } = {}) {
+	const f = fixture({
+		environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app', processCheck: 'check-proc', setup },
+	});
+	fs.writeFileSync(path.join(f.base, 'codes'), codes.join('\n') + '\n');
+	fs.writeFileSync(
+		path.join(f.base, 'bin/docker'),
+		`#!/bin/bash
+echo "$@" >> "${f.base}/docker.log"
+case "$*" in
+  *"config --services"*) echo app ;;
+  *"ps -a --format json"*) echo '{"Service":"app","State":"running"}' ;;
+${cases}
+  *"bash -c check-proc"*)
+    n=$(( $(cat "${f.base}/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "${f.base}/count"; echo "check run $n"
+    code="$(sed -n "\${n}p" "${f.base}/codes")"; [ -n "$code" ] || code="$(tail -n 1 "${f.base}/codes")"; exit "$code" ;;
+  *) exit 0 ;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+	const env = { ...process.env, PATH: `${path.join(f.base, 'bin')}:${process.env.PATH}`, DF_STATE_DIR: f.state, DF_OWNER_PID: String(process.pid) };
+	Object.assign(env, { DF_READY_TIMEOUT: '30', DF_CHECK_INTERVAL: '0' }, more);
+	const run = (...args) => spawnSync('bash', [SCRIPT, ...args], { env, encoding: 'utf8', cwd: f.worktree });
+	const count = () => Number(fs.existsSync(path.join(f.base, 'count')) ? fs.readFileSync(path.join(f.base, 'count'), 'utf8') : 0);
+	const failure = () => JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	const failed = () => fs.existsSync(path.join(f.worktree, '.dev-factory/env-failure.json'));
+	return { ...f, run, count, failure, failed };
+}
+
+test('a process check that exits 1 twice then 0 lets up succeed', () => {
+	const f = readyFixture({ codes: ['1', '1', '0'] });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(f.count() >= 3, `the check ran until it passed (${f.count()} runs)`);
+	assert.match(r.stderr, /ready: df-app-1/);
+	assert.equal(f.failed(), false, 'no failure record');
+});
+
+test('a check that exits 100 stops the wait at once', () => {
+	const f = readyFixture({ codes: ['100'], env: { DF_READY_TIMEOUT: '900' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.equal(f.count(), 1, 'one run: 100 means it will never come up');
+	assert.match(r.stderr, /will never come up/);
+	assert.match(r.stderr, /check run 1/, 'the output of the check is shown');
+	assert.match(f.log(), /down -v/, 'the stack is taken down');
+	const rec = f.failure();
+	assert.equal(rec.step, 'process check');
+	assert.equal(rec.exitCode, 100);
+	assert.match(rec.tail, /check run 1/);
+});
+
+test('a check that is still starting when the wait runs out fails with its last output', () => {
+	const f = readyFixture({ codes: ['3'], env: { DF_READY_TIMEOUT: '0' } });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /process check did not pass within 0s \(last: exit 3\)/);
+	assert.equal(f.failure().step, 'process check');
+	assert.equal(f.failure().exitCode, 3);
+});
+
+test('a setup step killed with 137 reports the meaning, the last 30 lines and compose ps -a', () => {
+	const f = readyFixture({
+		setup: ['echo fine', 'big-step --all'],
+		cases: `  *"bash -c big-step"*) for i in $(seq 1 40); do echo "line $i"; done; exit 137 ;;
+  *"ps -a"*) echo "app-1   exited (137)" ;;`,
+	});
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /step 2 failed \(killed \(likely out of memory\)\): big-step --all/);
+	assert.match(r.stderr, /app-1 {3}exited \(137\)/, 'compose ps -a is shown');
+	const rec = f.failure();
+	assert.equal(rec.step, 'setup 2');
+	assert.equal(rec.exitCode, 137);
+	assert.match(rec.reason, /killed \(likely out of memory\)/);
+	const tail = rec.tail.split('\n');
+	assert.equal(tail.length, 30);
+	assert.equal(tail[0], 'line 11');
+	assert.equal(tail.at(-1), 'line 40');
+});
+
+test('env-failure.json holds the failing step and reason, and a start that succeeds removes an old one', () => {
+	const f = readyFixture({ cases: `  *" build"*) echo "no space left"; exit 3 ;;` });
+	const r = f.run('up', '--key', 'APP-1');
+	assert.equal(r.status, 1, r.stderr);
+	const rec = f.failure();
+	assert.deepEqual(Object.keys(rec).sort(), ['exitCode', 'reason', 'step', 'tail']);
+	assert.equal(rec.step, 'build');
+	assert.equal(rec.exitCode, 3);
+	assert.match(rec.reason, /compose build failed \(exit 3\)/);
+	assert.match(rec.tail, /no space left/);
+	assert.doesNotMatch(rec.reason, /tearing down/, 'the teardown line is not the reason');
+
+	const ok = readyFixture();
+	fs.writeFileSync(path.join(ok.worktree, '.dev-factory/env-failure.json'), '{"step":"build"}');
+	assert.equal(ok.run('up', '--key', 'APP-1').status, 0);
+	assert.equal(ok.failed(), false);
+});
+
+test('the process check timeout is a setting: a positive number of seconds, 120 by default', async () => {
+	const { load, validate } = await import('../scripts/config.mjs');
+	const c = load();
+	assert.equal(c.environment.checkTimeout, 120);
+	for (const bad of [0, -1, 1.5, '60'])
+		assert.ok(
+			validate({ ...c, environment: { ...c.environment, checkTimeout: bad } }).includes('environment.checkTimeout must be a positive integer'),
+			String(bad),
+		);
+	assert.deepEqual(validate({ ...c, environment: { ...c.environment, checkTimeout: 30 } }), []);
+	assert.match(fs.readFileSync(SCRIPT, 'utf8'), /CHECK_TIMEOUT="\$\(cfg checkTimeout\)"/);
+});
+
+test('exit codes are named: 137 killed, 143 terminated, 130 interrupted, else the number', () => {
+	const src = fs.readFileSync(SCRIPT, 'utf8');
+	const fn = /^exit_meaning\(\) \{[\s\S]*?^\}$/m.exec(src)?.[0];
+	assert.ok(fn, 'exit_meaning');
+	const say = (code) => spawnSync('bash', ['-c', `${fn}\nexit_meaning ${code}`], { encoding: 'utf8' }).stdout;
+	assert.equal(say(137), 'killed (likely out of memory)');
+	assert.equal(say(143), 'terminated');
+	assert.equal(say(130), 'interrupted');
+	assert.equal(say(2), 'exit 2');
+});
+
 test('a stack started with fewer ports than this run needs is replaced; an equal or stronger one is reused', () => {
 	const record = (f, mode) =>
 		fs.writeFileSync(
@@ -756,10 +884,23 @@ test('the ping inside the service works with curl, wget or node, and passes the 
 			env: { PATH: bin },
 		}).stdout;
 	};
-	assert.match(run(['curl', 'wget', 'node']), /^curl -ksf -o \/dev\/null http:\/\/h:1\/x\?a=1;touch \/tmp\/no$/m);
+	assert.match(run(['curl', 'wget', 'node']), /^curl -ksf --max-time 30 -o \/dev\/null http:\/\/h:1\/x\?a=1;touch \/tmp\/no$/m);
 	assert.match(run(['wget', 'node']), /^wget -q -O \/dev\/null http:\/\/h:1\/x/m);
 	assert.match(run(['node']), /^node -e .*fetch.* http:\/\/h:1\/x/m);
 	assert.doesNotMatch(sh, /curl -ksf -o \/dev\/null "\$PING_URL"/, 'no ping calls curl directly any more');
+});
+
+test('a hung ping is cut by --max-time 30', () => {
+	const script = /^PING_SH='(.*)'$/m.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1];
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ping-'));
+	// a curl that hangs unless it was given a time limit, and then stops as curl does after it (exit 28)
+	fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\ncase "$*" in *"--max-time 30"*) exit 28 ;; esac\nexec sleep 600\n', { mode: 0o755 });
+	const r = spawnSync('/bin/sh', ['-c', script, 'ping', 'http://h:1/x'], {
+		encoding: 'utf8',
+		env: { PATH: `${bin}:/bin:/usr/bin` },
+		timeout: 10000,
+	});
+	assert.equal(r.status, 28, 'the ping returned instead of hanging');
 });
 
 test('the host probe counts any answer below 500 as reachable', () => {
