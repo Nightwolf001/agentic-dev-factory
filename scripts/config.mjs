@@ -625,6 +625,18 @@ export function validate(config, { env = process.env } = {}) {
 			problems.push('autoMerge.maxSize must name a pr.sizeLabels bucket');
 		else if (typeof buckets[autoMergeSize] !== 'number') problems.push(`autoMerge.maxSize ${autoMergeSize} needs a line bound in pr.sizeLabels`);
 	}
+	// where the QA report goes (scripts/report.mjs): a PR comment needs nothing more; an attachment and a page need the tracker that
+	// has them; a command needs the command
+	const reportPublish = dig(config, 'report.publish');
+	const REPORT_PUBLISH = ['pr-comment', 'attachment', 'notion-page', 'command'];
+	if (reportPublish !== undefined && !REPORT_PUBLISH.includes(reportPublish))
+		problems.push(`report.publish must be one of ${REPORT_PUBLISH.join(', ')}`);
+	if (reportPublish === 'attachment' && source !== 'jira') problems.push('report.publish attachment needs tasks.source jira');
+	if (reportPublish === 'notion-page' && source !== 'notion') problems.push('report.publish notion-page needs tasks.source notion');
+	const reportCommand = dig(config, 'report.command');
+	if (reportCommand != null && (typeof reportCommand !== 'string' || !reportCommand.trim()))
+		problems.push('report.command must be a command or null');
+	else if (reportPublish === 'command' && reportCommand == null) problems.push('report.command is required when report.publish is command');
 	const bugbot = dig(config, 'review.bugbot');
 	if (bugbot !== undefined && typeof bugbot !== 'boolean') problems.push('review.bugbot must be true or false');
 	if (bugbot === true)

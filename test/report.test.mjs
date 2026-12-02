@@ -1,8 +1,14 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { markerOf } from '../scripts/comment-lib.mjs';
+import { load, merge } from '../scripts/config.mjs';
 import { MAX_BULLET, MAX_VERDICT, REPORT_SECTIONS, buildReport, tldr } from '../scripts/report-lib.mjs';
+import { build, publish } from '../scripts/report.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
 
 // QA manifests as bin/qa.mjs writes them, oldest first
@@ -210,4 +216,175 @@ test('nothing from a probe body reaches the tldr', () => {
 		decisions: [{ option: 'OPTION-WORDS', why: 'w', followup: 'f' }],
 	});
 	assert.doesNotMatch(JSON.stringify(t), /SECRET-BODY-TEXT|OPTION-WORDS|dashboard shows/);
+});
+
+// ---- report.mjs ----
+
+const writeJson = (f, data) => {
+	fs.mkdirSync(path.dirname(f), { recursive: true });
+	fs.writeFileSync(f, JSON.stringify(data, null, 2) + '\n');
+};
+
+// A worktree with two finished QA runs of TASK-7 (and one of another task), a probe answer, one review record and a decision
+function worktree() {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-report-')));
+	execFileSync('git', ['init', '-q'], { cwd: root });
+	const qa = path.join(root, '.dev-factory', 'qa');
+	writeJson(path.join(qa, 'run-1.json'), earlier);
+	writeJson(path.join(qa, 'run-2.json'), current);
+	writeJson(path.join(qa, 'run-3.json'), { ...manifest(3, 'pass', []), key: 'OTHER-1' });
+	writeJson(path.join(qa, 'run-4.json'), { ...manifest(4, null, []), verdict: null });
+	writeJson(path.join(root, '.dev-factory', 'evidence', 'TASK-7', 'run-2', 'orders-api-probe-1.json'), {
+		method: 'GET',
+		host: 'localhost:3000',
+		path: '/orders',
+		status: 200,
+		expectStatus: 200,
+		ok: true,
+		bodyExcerpt: '{"rows":2,"token":"Bearer abcdefghijklmnopqrstuvwxyz"}',
+	});
+	writeJson(path.join(root, '.dev-factory', 'review', `${current.head}-spec.json`), {
+		axis: 'spec',
+		head: current.head,
+		findings: [{ severity: 'Medium', file: 'src/a.ts', line: 4, note: 'the empty list case is not covered' }],
+		at: '2026-12-02T10:00:00Z',
+	});
+	writeJson(path.join(root, '.dev-factory', 'run.json'), { decisions });
+	return root;
+}
+const noCoverage = () => null;
+
+test('build writes report.md and tldr.json into the run folder', () => {
+	const root = worktree();
+	const out = build({ root, key: 'TASK-7', pr: 'https://example.test/pr/3', coverageImpl: () => coverage });
+	assert.equal(out.run, 2, 'the newest finished run of the key');
+	assert.equal(out.file, '.dev-factory/evidence/TASK-7/run-2/report.md');
+	assert.equal(out.upload, 'TASK-7-run-2-report.md');
+	const text = fs.readFileSync(path.join(root, out.file), 'utf8');
+	assert.match(text, /^# QA report: TASK-7, run 2$/m);
+	assert.match(text, /orders-api step 1: `GET localhost:3000\/orders`, expected 200, got 200 \(ok\)/);
+	assert.doesNotMatch(text, /abcdefghijklmnop/, 'the probe body is redacted again');
+	assert.match(text, /- Medium \(spec\) src\/a\.ts:4/);
+	assert.match(text, /Chose: keep the old route/);
+	assert.match(text, /\| 1 \| 1bc1234 \| fail \| 1\/2 \|/);
+	assert.match(text, /PR: https:\/\/example\.test\/pr\/3/);
+	assert.deepEqual(scrubFindings(text), []);
+	const t = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory/evidence/TASK-7/run-2/tldr.json'), 'utf8'));
+	assert.deepEqual(t, out.tldr);
+	assert.match(t.numbers, /changed lines reached 82%/);
+	assert.equal(t.link, 'https://example.test/pr/3');
+	assert.throws(() => build({ root, key: 'NONE-1', coverageImpl: noCoverage }), /no finished QA run for NONE-1/);
+	// coverage that cannot be read leaves the section saying none
+	const bare = build({
+		root,
+		key: 'TASK-7',
+		coverageImpl: () => {
+			throw new Error('no base');
+		},
+	});
+	assert.match(fs.readFileSync(path.join(root, bare.file), 'utf8'), /## Tests and coverage\nnone/);
+});
+
+test('publish pr-comment finds the existing report comment to edit', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const report = buildReport({ key: 'TASK-7', runs: [earlier] });
+	const comments = {
+		comments: [
+			{ id: 'IC_a', author: { login: 'bot' }, url: 'https://example.test/pr/3#issuecomment-11', body: report },
+			{ id: 'IC_b', author: { login: 'jane' }, url: 'https://example.test/pr/3#issuecomment-12', body: 'looks fine\n\n> [dev-factory] report' },
+			{ id: 'IC_c', author: { login: 'bot' }, url: 'https://example.test/pr/3#issuecomment-13', body: '[dev-factory] phase: x' },
+		],
+	};
+	const out = publish({ root, key: 'TASK-7', comments, cfg: load() });
+	assert.deepEqual(out, { action: 'pr-comment', edit: '11', file: '.dev-factory/evidence/TASK-7/run-2/report.md' });
+	assert.equal(publish({ root, key: 'TASK-7', comments, self: 'someone-else', cfg: load() }).edit, null, 'only the factory account’s');
+});
+
+test('publish pr-comment with no report comment creates one', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	assert.equal(publish({ root, key: 'TASK-7', comments: { comments: [] }, cfg: load() }).edit, null);
+	assert.equal(publish({ root, key: 'TASK-7', comments: null, cfg: load() }).edit, null);
+	assert.throws(() => publish({ root: worktree(), key: 'TASK-7', cfg: load() }), /report\.mjs build/, 'build comes first');
+});
+
+test('publish attachment and notion-page name the file and the title', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const jira = merge(load(), { tasks: { source: 'jira' }, report: { publish: 'attachment' } });
+	assert.deepEqual(publish({ root, key: 'TASK-7', cfg: jira }), {
+		action: 'attach',
+		run: 2,
+		fileName: 'report.md',
+		upload: 'TASK-7-run-2-report.md',
+		file: '.dev-factory/evidence/TASK-7/run-2/report.md',
+	});
+	const notion = merge(load(), { tasks: { source: 'notion' }, report: { publish: 'notion-page' } });
+	assert.deepEqual(publish({ root, key: 'TASK-7', cfg: notion }), {
+		action: 'notion-page',
+		title: 'TASK-7 QA report, run 2',
+		file: '.dev-factory/evidence/TASK-7/run-2/report.md',
+	});
+});
+
+test('publish command returns the url the command printed', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const cfg = merge(load(), { report: { publish: 'command', command: 'publish-report' } });
+	const calls = [];
+	const run = (cmd, env) => (
+		calls.push({ cmd, env }), { status: 0, stdout: 'uploading\n{"url": "https://reports.example.test/r/2"}\n', stderr: '' }
+	);
+	assert.deepEqual(publish({ root, key: 'TASK-7', cfg, run }), { action: 'command', url: 'https://reports.example.test/r/2' });
+	assert.equal(calls[0].cmd, 'publish-report');
+});
+
+test('publish command without a url line fails with the reason', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const cfg = merge(load(), { report: { publish: 'command', command: 'publish-report' } });
+	const said =
+		(stdout, status = 0) =>
+		() =>
+			publish({ root, key: 'TASK-7', cfg, run: () => ({ status, stdout, stderr: 'boom' }) });
+	assert.throws(said('done\n'), /printed no \{"url": "https:\/\/\.\.\."\} line/);
+	assert.throws(said('{"url": "http://plain.test/x"}\n'), /printed no \{"url"/, 'https only');
+	assert.throws(said('{"url": "https://x.test/r"}\n', 2), /report\.command exited 2: boom/);
+});
+
+test('the command gets the file through DF_REPORT_FILE, not its text', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const cfg = merge(load(), {
+		report: {
+			publish: 'command',
+			command: 'cat "$DF_REPORT_FILE" > /dev/null; echo "{\\"url\\": \\"https://r.test/$DF_REPORT_KEY/$DF_REPORT_RUN\\"}"',
+		},
+	});
+	// the real shell, with nothing substituted into the command text
+	assert.deepEqual(publish({ root, key: 'TASK-7', cfg }), { action: 'command', url: 'https://r.test/TASK-7/2' });
+	let seen;
+	publish({ root, key: 'TASK-7', cfg, run: (cmd, env) => ((seen = { cmd, env }), { status: 0, stdout: '{"url":"https://r.test/x"}' }) });
+	assert.equal(seen.env.DF_REPORT_FILE, path.join(root, '.dev-factory/evidence/TASK-7/run-2/report.md'));
+	assert.equal(seen.env.DF_REPORT_KEY, 'TASK-7');
+	assert.equal(seen.env.DF_REPORT_RUN, '2');
+	assert.equal(seen.cmd, cfg.report.command, 'the command text as configured');
+	assert.doesNotMatch(seen.cmd, /QA report/);
+});
+
+test('report.mjs build and publish from the command line print one JSON line', () => {
+	const root = worktree();
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/report.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8', env: { ...process.env, DF_BASE_REF: 'no-such-base' } });
+	const b = run('build', '--worktree', root, '--key', 'TASK-7', '--pr', 'https://example.test/pr/3');
+	assert.equal(b.status, 0, b.stderr);
+	assert.equal(JSON.parse(b.stdout).run, 2);
+	const f = path.join(root, 'comments.json');
+	fs.writeFileSync(f, JSON.stringify({ comments: [] }));
+	const p = run('publish', '--worktree', root, '--key', 'TASK-7', '--comments-file', f);
+	assert.equal(p.status, 0, p.stderr);
+	assert.equal(p.stdout.trim().split('\n').length, 1);
+	assert.deepEqual(JSON.parse(p.stdout), { action: 'pr-comment', edit: null, file: '.dev-factory/evidence/TASK-7/run-2/report.md' });
+	assert.equal(run('nope').status, 1);
 });

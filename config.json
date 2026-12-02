@@ -185,6 +185,10 @@
 	"evidence": {
 		"maxAttachmentMb": 9
 	},
+	"report": {
+		"publish": "pr-comment",
+		"command": null
+	},
 	"coverage": {
 		"command": null,
 		"lcovPath": ["coverage/lcov.info"],

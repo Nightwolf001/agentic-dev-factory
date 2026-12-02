@@ -749,6 +749,18 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"report.publish": {
+			"group": "Review and QA",
+			"title": "Where the QA report is published",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"report.command": {
+			"group": "Review and QA",
+			"title": "Report publish command",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"coverage.command": {
 			"group": "Review and QA",
 			"title": "Coverage command",
