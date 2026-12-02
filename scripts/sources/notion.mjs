@@ -66,16 +66,27 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 	});
 
 	// The page of a task key (TASK-12): the database row whose unique ID is that number.
+	// When the ID property has a prefix, the key's must be the same: APP-1 is not TASK-1.
 	const pageFor = async (key) => {
-		const n = /-(\d+)$/.exec(String(key))?.[1];
-		const res = n
-			? await call('POST', `/databases/${db}/query`, { filter: { property: P.id, unique_id: { equals: Number(n) } }, page_size: 1 })
+		const m = /^(.*)-(\d+)$/.exec(String(key));
+		const res = m
+			? await call('POST', `/databases/${db}/query`, { filter: { property: P.id, unique_id: { equals: Number(m[2]) } }, page_size: 1 })
 			: null;
 		const page = res?.results?.[0];
-		if (!page) throw new Error(`no Notion page for ${key}`);
+		const prefix = page?.properties?.[P.id]?.unique_id?.prefix;
+		if (!page || (prefix && prefix !== m[1])) throw new Error(`no Notion page for ${key}`);
 		return page;
 	};
-	const person = (u) => (u?.id ? { id: u.id, name: u.name ?? null } : null);
+	// A page's created_by carries an id only: the name is looked up, and stays null when the integration may not read users.
+	const person = async (u) => {
+		if (!u?.id) return null;
+		if (u.name) return { id: u.id, name: u.name };
+		const name = await call('GET', `/users/${u.id}`).then(
+			(r) => r?.name ?? null,
+			() => null,
+		);
+		return { id: u.id, name };
+	};
 
 	return {
 		name: 'notion',
@@ -104,7 +115,7 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 		// who to ask: the first person in the Assignee property, and whoever created the page
 		async people(key) {
 			const page = await pageFor(key);
-			return { assignee: person(page.properties?.[P.assignee]?.people?.[0]), reporter: person(page.created_by) };
+			return { assignee: await person(page.properties?.[P.assignee]?.people?.[0]), reporter: await person(page.created_by) };
 		},
 		async list(filter = {}) {
 			const kind = await typeOf(P.status, 'status');

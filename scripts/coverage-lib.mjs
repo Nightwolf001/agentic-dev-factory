@@ -102,8 +102,15 @@ export function lcovEntryFor(file, lcov, root) {
 const isGlob = (p) => /[*?[]/.test(p);
 const posix = (p) => p.replace(/\\/g, '/');
 
-// Every file under root, repository-relative, never inside node_modules or .git (a dependency's own coverage is not this change's).
-function walk(root) {
+// Folders a coverage report is never looked for in: dependencies, version control, build output and the factory's own run state.
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.venv', 'target', '.dev-factory']);
+const skipped = (rel) => rel.split('/').some((part) => SKIP_DIRS.has(part));
+export const MAX_WALK_ENTRIES = 200_000;
+
+// The files under root/start, repository-relative, outside SKIP_DIRS, visiting at most budget.left entries (budget.hit is set
+// when the cap stops it). A symbolic link, to a folder or a file, is skipped on purpose: a link back up the tree would loop, and a
+// link out of it would read files that are not the repository's.
+function walk(root, start, budget) {
 	const out = [];
 	const visit = (rel) => {
 		let entries;
@@ -113,37 +120,69 @@ function walk(root) {
 			return;
 		}
 		for (const e of entries) {
-			if (e.name === 'node_modules' || e.name === '.git') continue;
+			if (budget.left <= 0) {
+				budget.hit = true;
+				return;
+			}
+			budget.left--;
+			if (SKIP_DIRS.has(e.name)) continue;
 			const r = rel ? `${rel}/${e.name}` : e.name;
 			if (e.isDirectory()) visit(r);
 			else if (e.isFile()) out.push(r);
 		}
 	};
-	visit('');
+	visit(start);
 	return out;
 }
 
+// The folder a glob's search starts at: its parts before the first one with a wildcard (packages/*/coverage/lcov.info -> packages).
+const fixedPrefix = (glob) => {
+	const parts = glob.split('/');
+	const at = parts.findIndex(isGlob);
+	return parts.slice(0, at < 0 ? parts.length - 1 : at).join('/');
+};
+
+// A pattern as a repository-relative path, or null when it points outside the repository (an absolute path elsewhere, or ../).
+const inside = (root, raw) => {
+	const rel = posix(path.relative(root, path.resolve(root, raw)));
+	return rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? null : rel;
+};
+
 // coverage.lcovPath as files: a path, a glob, or a list of them -> the lcov files that exist, repository-relative and sorted. A plain
-// path is looked up directly; a glob is matched against the walk of root (`list` stands in for the walk in a test).
-export function lcovFiles({ root, patterns, list = () => walk(root) }) {
+// path is looked up directly; a glob is matched against a walk that starts at the glob's fixed folder (`list(start)` stands in for
+// the walk in a test). Why something was not read (outside the repository, the walk's cap) is pushed onto notes.
+export function lcovFiles({ root, patterns, list, notes = [], maxEntries = MAX_WALK_ENTRIES }) {
 	const found = new Set();
-	let all = null;
+	const budget = { left: maxEntries, hit: false };
+	const walks = new Map();
+	const filesUnder = (start) => {
+		if (!walks.has(start))
+			walks.set(
+				start,
+				(list ? list(start) : walk(root, start, budget)).map(posix).filter((f) => !skipped(f)),
+			);
+		return walks.get(start);
+	};
 	for (const raw of [patterns].flat().filter((p) => typeof p === 'string' && p)) {
-		const p = posix(path.isAbsolute(raw) ? path.relative(root, raw) : raw).replace(/^\.\//, '');
+		const p = inside(root, raw);
+		if (p === null) {
+			notes.push(`${raw} is outside the repository, so it is not read`);
+			continue;
+		}
 		if (isGlob(p)) {
-			all ??= list()
-				.map(posix)
-				.filter((f) => !/(^|\/)(node_modules|\.git)\//.test(f));
 			const re = globToRegExp(p);
-			for (const f of all) if (re.test(f)) found.add(f);
+			for (const f of filesUnder(fixedPrefix(p))) if (re.test(f)) found.add(f);
 		} else {
 			try {
-				if (fs.statSync(path.join(root, p)).isFile()) found.add(p);
+				// lstat: a linked report is not followed, for the same reason the walk skips links
+				if (fs.lstatSync(path.join(root, p)).isFile()) found.add(p);
 			} catch {
 				/* not there: no data from it */
 			}
 		}
 	}
+	if (budget.hit)
+		notes.push(`the search for coverage reports stopped after ${maxEntries} entries: name the reports, or a narrower glob, in coverage.lcovPath`);
 	return [...found].sort();
 }
 
@@ -215,6 +254,7 @@ export function report({
 	unitGlobs = [],
 	functionalGlobs = [],
 	tests = null,
+	warnings = [],
 }) {
 	const changed = addedLines(diff);
 	const lcov = merged ?? (lcovText == null ? null : parseLcov(lcovText));
@@ -265,6 +305,7 @@ export function report({
 		changedTests,
 		tests,
 		note,
+		warnings,
 		sources: sources ?? (lcov && lcovText != null ? [{ path: where, files: lcov.size }] : []),
 	};
 }
@@ -279,6 +320,7 @@ export function summary(r) {
 				);
 	out.push(`test files changed: ${r.changedTests.unit} unit, ${r.changedTests.functional} functional`);
 	if (r.note) out.push(r.note);
+	for (const w of r.warnings ?? []) out.push(w);
 	if (r.totals.instrumented) {
 		out.push(`changed lines reached by a test run: ${r.totals.reached} of ${r.totals.instrumented} executable (${r.totals.pct}%)`);
 		for (const f of r.files) if (f.missing) out.push(`  ${f.file}: ${f.reached}/${f.instrumented}, not reached: ${f.missing}`);

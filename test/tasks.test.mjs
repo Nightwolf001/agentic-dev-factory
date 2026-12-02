@@ -333,3 +333,13 @@ test('tasks comments works for notion with a token and exits 21 without one', as
 	assert.match(out.stderr, /cannot read notion comments: no Notion token/);
 	assert.equal(out.stdout, '');
 });
+
+test('people on a source that cannot name them says so, not that an MCP server reads them', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('people', 'TASK-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /people is not supported by the local source/);
+	assert.doesNotMatch(r.stderr, /MCP server/);
+});

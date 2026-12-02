@@ -317,3 +317,38 @@ test('totals.all counts every instrumented line', () => {
 	assert.match(s, /all instrumented lines reached: 5 of 8 \(62\.5%\)/);
 	assert.deepEqual(report({ diff: DIFF, lcovText: null }).totals.all, { lines: 0, hit: 0, pct: null });
 });
+
+test('a glob search starts at its fixed folder, skips build output and links, and stops at a cap with a note', () => {
+	const starts = [];
+	const list = (start) => (starts.push(start), ['packages/a/coverage/lcov.info']);
+	assert.deepEqual(lcovFiles({ root: '/r', patterns: ['packages/*/coverage/lcov.info', 'packages/**/lcov.info'], list }), [
+		'packages/a/coverage/lcov.info',
+	]);
+	assert.deepEqual(starts, ['packages'], 'one walk of packages/, shared by both globs');
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-lcov-skip-')));
+	const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-lcov-out-')));
+	fs.writeFileSync(path.join(outside, 'lcov.info'), 'x');
+	for (const f of ['app/lcov.info', ...['dist', 'build', '.next', '.venv', 'target', '.dev-factory'].map((d) => `${d}/lcov.info`)]) {
+		fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+		fs.writeFileSync(path.join(root, f), 'x');
+	}
+	// a linked folder is never followed (a link back up would loop), nor a linked file
+	fs.symlinkSync(outside, path.join(root, 'linked'));
+	fs.symlinkSync(path.join(outside, 'lcov.info'), path.join(root, 'app/other-lcov.info'));
+	assert.deepEqual(lcovFiles({ root, patterns: ['**/lcov.info', 'app/*lcov.info', 'app/other-lcov.info'] }), ['app/lcov.info']);
+	const notes = [];
+	assert.ok(lcovFiles({ root, patterns: ['**/lcov.info'], notes, maxEntries: 2 }).length <= 2);
+	assert.match(notes.join('\n'), /the search for coverage reports stopped after 2 entries/);
+});
+
+test('a report path outside the repository is refused and named', () => {
+	const root = repo();
+	const notes = [];
+	assert.deepEqual(lcovFiles({ root, patterns: ['../lcov.info', '/etc/hosts', '../*/lcov.info'], notes }), []);
+	assert.equal(notes.length, 3);
+	for (const n of notes) assert.match(n, /is outside the repository, so it is not read/);
+	const r = build({ root, base: 'origin/develop', lcov: '../lcov.info' });
+	assert.match(r.warnings.join('\n'), /\.\.\/lcov\.info is outside the repository/);
+	assert.match(summary(r), /\.\.\/lcov\.info is outside the repository/);
+	assert.match(r.note, /no coverage data was found at \.\.\/lcov\.info/);
+});

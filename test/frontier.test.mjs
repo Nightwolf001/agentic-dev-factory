@@ -692,3 +692,31 @@ test('a reply on a notion task starts a pass', async () => {
 	assert.equal(d.run, true);
 	assert.match(d.reason, /answered question\(s\) \(TASK-5\)/);
 });
+
+test('a pass reads each task’s comments once, and names the tasks whose comments it could not read without changing the fingerprint', async () => {
+	const open = { state: 'OPEN', author: 'bot', headCommittedAt: '2026-10-15T10:00:00Z', reviews: [], comments: [] };
+	const both = task('R', { state: 'inReview', labels: ['dev-factory', 'factory-blocked', 'factory-question'] });
+	const reads = [];
+	const d = {
+		list: async (f) =>
+			f.label === 'factory-question' ? [both] : f.states?.[0] === 'inReview' ? [both] : f.states?.[0] === 'ready' ? [task('A-1')] : [],
+		prState: async () => open,
+		comments: async (key) => (reads.push(key), [cm(Q, 'q')]),
+	};
+	const ok = await decide({ cfg, deps: d, state: null });
+	assert.deepEqual(reads, ['R'], 'in review with an open PR and waiting on a question: read once');
+	const failing = await decide({
+		cfg,
+		deps: {
+			...d,
+			comments: async () => {
+				throw new Error('403');
+			},
+		},
+		state: null,
+	});
+	assert.equal(failing.run, ok.run);
+	assert.equal(failing.fingerprint, ok.fingerprint, 'a read that failed is not part of the decision');
+	assert.match(failing.reason, /comments unreadable for 1 task\(s\) \(R\)/);
+	assert.doesNotMatch(ok.reason, /comments unreadable/);
+});

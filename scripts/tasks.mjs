@@ -92,7 +92,10 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			return src.get(a._[0]);
 		case 'comments':
 		case 'people': {
-			if (typeof src[cmd] !== 'function') throw Object.assign(new Error(`${name} ${cmd} are read through its MCP server`), { code: 4 });
+			if (typeof src[cmd] !== 'function') {
+				if (SCRIPTED.includes(name)) throw new Error(`${cmd} is not supported by the ${name} source`);
+				throw Object.assign(new Error(`${name} ${cmd} are read through its MCP server`), { code: 4 });
+			}
 			const missing = source ? null : missingCredentials(cfg, env);
 			if (missing) throw Object.assign(new Error(`cannot read ${name} ${cmd}: ${missing}`), { code: 21 });
 			return src[cmd](a._[0]);

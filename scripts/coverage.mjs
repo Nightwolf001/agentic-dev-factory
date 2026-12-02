@@ -59,7 +59,8 @@ export function build({ root, base, lcov, cfg = load() }) {
 	});
 	// a path, a glob or a list of them (an older single string still works); --lcov names one
 	const lcovPath = lcov ?? get('coverage.lcovPath', { config: cfg }) ?? ['coverage/lcov.info'];
-	const files = lcovFiles({ root, patterns: lcovPath });
+	const warnings = [];
+	const files = lcovFiles({ root, patterns: lcovPath, notes: warnings });
 	const reports = files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') }));
 	const merged = reports.length ? mergeLcov(reports, { root }) : null;
 	return report({
@@ -71,6 +72,7 @@ export function build({ root, base, lcov, cfg = load() }) {
 		unitGlobs: get('coverage.unitGlobs', { config: cfg }) ?? [],
 		functionalGlobs: get('coverage.functionalGlobs', { config: cfg }) ?? [],
 		tests: readTests(root),
+		warnings,
 	});
 }
 
