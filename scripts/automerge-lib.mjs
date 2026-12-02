@@ -12,7 +12,8 @@
 // onto the branch the blocker merged into (the caller passes the blocker as `blocker: { pr, state, base? }`, base being the
 // branch the blocker's PR targets). A PR that carries decisions an agent made without a person (a "Decisions made without a
 // person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
-// `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge.
+// `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge. A task carrying
+// `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says.
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -77,6 +78,10 @@ export function decide(input = {}) {
 	if (pr.mergeStateStatus === 'DIRTY') refused.push('the branch has conflicts');
 	if (pr.isDraft && readiedHead && readiedHead === pr.headRefOid) refused.push('it was made a draft again by a person');
 	if (decided && !allowDecisions) refused.push('carries decisions made without a person (autoMerge.allowDecisions is off)');
+	// criteria an agent assumed for the task (tasks.missingCriteria assume) are refused whatever allowDecisions says, until a person
+	// confirms them by removing the label
+	const confirm = norm(cfg.tasks?.confirmLabel);
+	if (confirm !== '' && have.has(confirm)) refused.push(`it carries assumed criteria nobody confirmed (label ${cfg.tasks.confirmLabel})`);
 	if (refused.length > 0) return result('refused', via, refused);
 
 	const waiting = [];

@@ -34,6 +34,8 @@ export function actionOptions(cfg) {
 		doneOn: g('pr.doneOnMergeInto') ?? null,
 		fixComment: g('tasks.fixComment'),
 		questionLabel: g('tasks.questionLabel') ?? null,
+		// tasks built on assumed criteria (tasks.missingCriteria assume) are read for replies; with block nothing more is listed
+		confirmLabel: (g('tasks.missingCriteria') ?? 'block') !== 'block' ? g('tasks.confirmLabel') ?? null : null,
 		ignoreAuthors: g('tasks.ignoreCommentAuthors') ?? [],
 		bugbot: g('review.bugbot') === true,
 		bugbotAuthor: g('review.bugbotAuthor'),
@@ -227,12 +229,17 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 		}
 	}
 	// a person answered a question the factory asked
+	// or on the criteria it assumed for a task (the confirm label)
 	const answers = [];
-	if (opts.questionLabel && deps.comments) {
-		for (const t of await deps.list({ label: opts.questionLabel, notStates: ['done'] })) {
-			const { replies } = findReplies(await readComments(t.key), { ignoreAuthors: opts.ignoreAuthors });
-			if (replies.length) answers.push({ key: t.key, ids: replies.map((r) => String(r.id ?? r.created ?? r.body)) });
-		}
+	if (deps.comments) {
+		const seen = new Set();
+		for (const label of [opts.questionLabel, opts.confirmLabel].filter(Boolean))
+			for (const t of await deps.list({ label, notStates: ['done'] })) {
+				if (seen.has(t.key)) continue;
+				seen.add(t.key);
+				const { replies } = findReplies(await readComments(t.key), { ignoreAuthors: opts.ignoreAuthors });
+				if (replies.length) answers.push({ key: t.key, ids: replies.map((r) => String(r.id ?? r.created ?? r.body)) });
+			}
 	}
 	const ready = await deps.list({ states: ['ready'] });
 	const reviewing = new Map();
