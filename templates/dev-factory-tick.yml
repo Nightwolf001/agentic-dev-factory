@@ -11,7 +11,7 @@ on:
   schedule:
     - cron: '__CRON__'
   workflow_dispatch:
-__WAKE_EVENTS__
+  # __WAKE_EVENTS__
 concurrency:
   group: dev-factory
   cancel-in-progress: false
@@ -22,7 +22,7 @@ permissions:
 jobs:
   tick:
     runs-on: ubuntu-latest
-__WAKE_IF__
+    # __WAKE_IF__
     timeout-minutes: 120
     env:
       DF_RUNTIME: cloud
@@ -39,7 +39,7 @@ __WAKE_IF__
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-__WAKE_REF__
+          # __WAKE_REF__
           token: ${{ secrets.DF_GH_TOKEN || github.token }}
       - uses: actions/setup-node@v4
         with:

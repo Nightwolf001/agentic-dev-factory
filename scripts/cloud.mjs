@@ -117,10 +117,12 @@ export const WAKE_REF = '          ref: ${{ github.event.repository.default_bran
 
 export function renderWorkflow(template, repo, minutes = 5, { wake = false } = {}) {
 	const filled = template.replaceAll('__MARKETPLACE__', repo).replaceAll('__CRON__', cronFor(minutes).cron);
+	// each placeholder is a comment line of its own (`# __WAKE_EVENTS__`), so the template stays valid YAML
 	const parts = { __WAKE_EVENTS__: WAKE_EVENTS, __WAKE_IF__: WAKE_IF, __WAKE_REF__: WAKE_REF };
+	const placeholder = (line) => line.trim().replace(/^#\s*/, '');
 	return filled
 		.split('\n')
-		.flatMap((line) => (Object.hasOwn(parts, line.trim()) ? (wake ? [parts[line.trim()]] : []) : [line]))
+		.flatMap((line) => (Object.hasOwn(parts, placeholder(line)) ? (wake ? [parts[placeholder(line)]] : []) : [line]))
 		.join('\n');
 }
 

@@ -307,7 +307,7 @@ test('without scheduler.wake the workflow is the interval alone: the placeholder
 	assert.equal(off, renderWorkflow(t, 'o/r', 5, { wake: false }));
 	const today = t
 		.split('\n')
-		.filter((l) => !/^\s*__WAKE_[A-Z]+__\s*$/.test(l))
+		.filter((l) => !/^\s*#\s*__WAKE_[A-Z]+__\s*$/.test(l))
 		.join('\n')
 		.replaceAll('__MARKETPLACE__', 'o/r')
 		.replaceAll('__CRON__', '*/5 * * * *');
