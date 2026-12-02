@@ -789,3 +789,10 @@ test('tick: a failing check is a fix pass only with review.fixFailedChecks, once
 	assert.match(bullet, /`NEUTRAL` or `SKIPPED` check is not a failure/);
 	assert.match(tick, /neither is CI unless `review\.fixFailedChecks` is on/);
 });
+
+test('tick: with tasks.stackOnAnyPr a PR the factory only stacks on is a person’s, built on and never pushed, retargeted, fixed or merged', () => {
+	const tick = read('tick.md');
+	const line = tick.split('\n').find((l) => l.startsWith('Stacking (only when'));
+	assert.match(line, /With `tasks\.stackOnAnyPr` on \(it needs `tasks\.unblockOnPr`\)/);
+	assert.match(line, /never push to it, retarget, fix or auto-merge it/);
+});

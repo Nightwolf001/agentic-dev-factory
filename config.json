@@ -10,7 +10,8 @@
 		"ignoreCommentAuthors": [],
 		"placeholderKey": "TASK-000",
 		"bugTypes": ["bug"],
-		"unblockOnPr": false
+		"unblockOnPr": false,
+		"stackOnAnyPr": false
 	},
 	"sources": {
 		"local": {

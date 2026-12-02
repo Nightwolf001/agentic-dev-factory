@@ -87,6 +87,13 @@
 			"type": "boolean",
 			"scopeHint": "project"
 		},
+		"tasks.stackOnAnyPr": {
+			"group": "Tasks",
+			"title": "Stack on any open PR that names the blocker",
+			"type": "boolean",
+			"scopeHint": "project",
+			"env": "DF_STACK_ON_ANY_PR"
+		},
 		"blocked.agentDecides": {
 			"group": "Tasks",
 			"title": "Let an agent settle a blocking question",

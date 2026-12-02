@@ -12,10 +12,14 @@ import { parseBase, validName } from './worktree.mjs';
 
 export const DEFAULT_MAX_DEPTH = 3;
 
+// anyPr (tasks.stackOnAnyPr) lets a blocker's open PR be any PR that names it (frontier.mjs matchesTask), a person's included, and
+// the blocker be in any state but done. It is on only together with tasks.unblockOnPr.
 export function stackSettings(cfg) {
+	const enabled = get('tasks.unblockOnPr', { config: cfg }) === true;
 	return {
-		enabled: get('tasks.unblockOnPr', { config: cfg }) === true,
+		enabled,
 		maxDepth: get('caps.maxStackDepth', { config: cfg }) ?? DEFAULT_MAX_DEPTH,
+		anyPr: enabled && get('tasks.stackOnAnyPr', { config: cfg }) === true,
 	};
 }
 
@@ -45,10 +49,11 @@ export function dependsOn({ text, key, files = [] }) {
 	return files.some((f) => mine.includes(f));
 }
 
-const stackable = (b) => ['inReview', 'reviewed'].includes(b.taskState) && b.pr?.state === 'OPEN' && b.pr.onOrigin === true;
+const stateOk = (b, anyPr) => (anyPr ? !b.done && b.taskState !== 'done' : ['inReview', 'reviewed'].includes(b.taskState));
+const stackable = (b, anyPr) => stateOk(b, anyPr) && b.pr?.state === 'OPEN' && b.pr.onOrigin === true;
 
-const why = (b) => {
-	if (!['inReview', 'reviewed'].includes(b.taskState)) return `${b.key} is ${b.taskState ?? 'not started'}`;
+const why = (b, anyPr) => {
+	if (!stateOk(b, anyPr)) return `${b.key} is ${b.taskState ?? 'not started'}`;
 	if (!b.pr) return `${b.key} has no PR`;
 	if (b.pr.state === 'MERGED') return `${b.key} is merged but not done yet`;
 	if (b.pr.state !== 'OPEN') return `${b.key} has a closed PR`;
@@ -58,13 +63,14 @@ const why = (b) => {
 // blockers: [{ key, done, taskState, pr: { number, state, headRefName, baseRefName, onOrigin, chain } | null, files? }]
 // chain is the PR's head branch followed by the branches it is stacked on, lowest last ([self] when it is on the base).
 // Returns { action: 'build', base: null } (nothing unmerged: the default base),
-// { action: 'stack', base, pr, depth } or { action: 'wait', reason }. Waiting never blocks the task.
-export function planStack({ blockers = [], text = '', enabled = false, maxDepth = DEFAULT_MAX_DEPTH, checkScope = true }) {
+// { action: 'stack', base, pr, depth } or { action: 'wait', reason }. Waiting never blocks the task. With anyPr a blocker in any
+// state but done may be stacked on, when it has an open PR on origin (which may be a person's: the factory only builds on it).
+export function planStack({ blockers = [], text = '', enabled = false, maxDepth = DEFAULT_MAX_DEPTH, checkScope = true, anyPr = false }) {
 	const open = blockers.filter((b) => !b.done);
 	if (!open.length) return { action: 'build', base: null };
 	if (!enabled) return { action: 'wait', reason: `${open.map((b) => b.key).join(', ')} not done and tasks.unblockOnPr is off` };
-	const bad = open.filter((b) => !stackable(b));
-	if (bad.length) return { action: 'wait', reason: bad.map(why).join('; ') };
+	const bad = open.filter((b) => !stackable(b, anyPr));
+	if (bad.length) return { action: 'wait', reason: bad.map((b) => why(b, anyPr)).join('; ') };
 	const override = parseBase(text);
 	if (override) {
 		const named = open.find((b) => b.pr.headRefName === override);
@@ -97,6 +103,15 @@ export function stackAction(pr) {
 	if (s.state === 'MERGED') return pr.baseRefName === s.baseRefName && s.containsMerge === true ? null : 'retarget';
 	if (s.state === 'OPEN' && s.containsHead === false) return 'restack';
 	return null;
+}
+
+// A stack step changes only the factory's own dependent PR, never the PR it is stacked on (which may be a person's): retarget only
+// the PR whose head is the branch checked out in the dependent's worktree and whose body carries the stack note. Throws otherwise.
+export function retargetable({ pr, branch }) {
+	if (!pr || pr.headRefName !== branch)
+		throw new Error(`PR is not the PR of the checked-out branch ${branch}: the factory retargets only its own stacked PR`);
+	if (!parseStackNote(pr.body)) throw new Error(`the PR of ${branch} carries no stack note: it is not a stacked PR the factory made`);
+	return true;
 }
 
 // Whether a PR still targets its blocker's branch.

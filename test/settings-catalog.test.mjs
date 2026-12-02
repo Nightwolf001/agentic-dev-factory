@@ -245,3 +245,14 @@ test('the failing-check options: review.fixFailedChecks off and caps.maxCiFixRou
 		assert.equal(o.scopeHint, 'project');
 	}
 });
+
+test('tasks.stackOnAnyPr is a project boolean in Tasks, off by default, with the env DF_STACK_ON_ANY_PR', () => {
+	const o = catalog.options['tasks.stackOnAnyPr'];
+	assert.ok(o, 'tasks.stackOnAnyPr in settings/options.json');
+	assert.equal(o.group, 'Tasks');
+	assert.equal(o.type, 'boolean');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(o.env, 'DF_STACK_ON_ANY_PR');
+	assert.equal(dig(config, 'tasks.stackOnAnyPr'), false);
+});

@@ -15,6 +15,7 @@ import {
 	protectedFrom,
 	pushableBranch,
 	pushBranch,
+	retargetable,
 	stackAction,
 	stackNote,
 	stackSettings,
@@ -631,4 +632,109 @@ test('livePlan reads each blocker PR and the files it changes, then decides', as
 	assert.equal(livePlan({ cfg, text: 'Something else in docs/x.md', blockers, run }).action, 'wait');
 	assert.equal(livePlan({ cfg, text, blockers: [{ key: 'A-1', state: 'inProgress' }], run }).action, 'wait');
 	assert.equal(livePlan({ cfg: load(), text, blockers, run }).action, 'wait', 'off by default');
+});
+
+// ---- tasks.stackOnAnyPr: a person's open PR that names the blocker can be stacked on ----
+const anyCfg = () => ({ ...load(), tasks: { ...load().tasks, unblockOnPr: true, stackOnAnyPr: true } });
+
+test('stackOnAnyPr is off by default, and on only together with unblockOnPr', () => {
+	const c = load();
+	assert.equal(c.tasks.stackOnAnyPr, false);
+	assert.deepEqual(stackSettings(c), { enabled: false, maxDepth: 3, anyPr: false });
+	assert.equal(stackSettings(anyCfg()).anyPr, true);
+	assert.equal(stackSettings({ ...c, tasks: { ...c.tasks, stackOnAnyPr: true } }).anyPr, false, 'never without unblockOnPr');
+	assert.deepEqual(validate(anyCfg()), []);
+	assert.ok(
+		validate({ ...c, tasks: { ...c.tasks, stackOnAnyPr: true } }).some((p) => /tasks\.stackOnAnyPr needs tasks\.unblockOnPr/.test(p)),
+		'stackOnAnyPr without unblockOnPr is refused by validation',
+	);
+	assert.ok(validate({ ...c, tasks: { ...c.tasks, stackOnAnyPr: 'yes' } }).some((p) => /tasks\.stackOnAnyPr must be true or false/.test(p)));
+});
+
+test('planStack accepts a blocker that is inProgress (or ready) with an open PR when anyPr, and not otherwise', () => {
+	const linked = 'Blocked by: A-1';
+	const b = blocker('A-1', { taskState: 'inProgress' });
+	assert.equal(planStack({ blockers: [b], text: linked, enabled: true }).action, 'wait');
+	assert.deepEqual(planStack({ blockers: [b], text: linked, enabled: true, anyPr: true }), {
+		action: 'stack',
+		base: 'task/A-1-x',
+		pr: 1,
+		depth: 2,
+	});
+	assert.equal(planStack({ blockers: [blocker('A-1', { taskState: 'ready' })], text: linked, enabled: true, anyPr: true }).action, 'stack');
+	assert.equal(
+		planStack({ blockers: [blocker('A-1', { taskState: 'inProgress', pr: null })], text: linked, enabled: true, anyPr: true }).action,
+		'wait',
+	);
+	const fork = blocker('A-1', { taskState: 'inProgress', pr: pr(1, 'task/A-1-x', { onOrigin: false }) });
+	assert.equal(planStack({ blockers: [fork], text: linked, enabled: true, anyPr: true }).action, 'wait', 'a fork is never stacked on');
+	assert.equal(planStack({ blockers: [b], text: linked, enabled: false, anyPr: true }).action, 'wait', 'anyPr alone does nothing');
+});
+
+test('livePlan with stackOnAnyPr finds a person’s open PR whose branch names the blocker, whatever the blocker state', async () => {
+	const { livePlan } = await import('../scripts/stack.mjs');
+	const asked = [];
+	const run = (args) => {
+		asked.push(args.join(' '));
+		if (args[1] === 'list' && args.includes('--search')) return '[]';
+		if (args[1] === 'list')
+			return JSON.stringify([
+				{ number: 8, title: 'Rework billing', headRefName: 'jo/A-1-billing', body: '', isCrossRepository: false, state: 'OPEN' },
+			]);
+		if (args[1] === 'view')
+			return JSON.stringify({
+				number: 8,
+				state: 'OPEN',
+				headRefName: 'jo/A-1-billing',
+				baseRefName: 'develop',
+				isCrossRepository: false,
+				author: { login: 'jo' },
+				commits: [],
+				reviews: [],
+				comments: [],
+				body: '',
+			});
+		if (args[1] === 'diff') return 'src/billing/invoice.ts\n';
+		throw new Error(args.join(' '));
+	};
+	const text = 'Extend src/billing/invoice.ts';
+	assert.deepEqual(livePlan({ cfg: anyCfg(), text, blockers: [{ key: 'A-1', state: 'inProgress' }], run }), {
+		action: 'stack',
+		base: 'jo/A-1-billing',
+		pr: 8,
+		depth: 2,
+	});
+	assert.equal(
+		livePlan({ cfg: { ...load(), tasks: { ...load().tasks, unblockOnPr: true } }, text, blockers: [{ key: 'A-1', state: 'inProgress' }], run })
+			.action,
+		'wait',
+	);
+	assert.ok(!asked.some((a) => /pr (edit|merge|ready|close)|push/.test(a)), 'only reads');
+});
+
+// ---- a person's PR the factory stacks on is never retargeted or pushed by a stack step ----
+test('retargetable: only the PR whose branch is checked out and that carries the stack note may be retargeted', () => {
+	const note = stackNote({ number: 8, branch: 'jo/A-1-billing' });
+	assert.doesNotThrow(() => retargetable({ pr: { headRefName: 'task/B-1-x', body: `x\n\n${note}` }, branch: 'task/B-1-x' }));
+	assert.throws(
+		() => retargetable({ pr: { headRefName: 'jo/A-1-billing', body: 'a person wrote this' }, branch: 'task/B-1-x' }),
+		/not the PR of the checked-out branch/,
+	);
+	assert.throws(() => retargetable({ pr: { headRefName: 'task/B-1-x', body: 'no note' }, branch: 'task/B-1-x' }), /carries no stack note/);
+	assert.throws(() => retargetable({ pr: null, branch: 'task/B-1-x' }), /not the PR of the checked-out branch/);
+});
+
+test("stack.mjs sync refuses to merge a branch into itself, so a stack base's own branch is never pushed", () => {
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'jo/A-1-billing');
+	write('a.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'jo/A-1-billing');
+	write('local.txt', 'not pushed\n');
+	commit('local');
+	const before = sh(origin, 'rev-parse', 'jo/A-1-billing');
+	const r = stackCli('sync', '--worktree', w, '--ref', 'origin/jo/A-1-billing');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /is the branch being stacked on/);
+	assert.equal(sh(origin, 'rev-parse', 'jo/A-1-billing'), before, 'nothing pushed to it');
 });

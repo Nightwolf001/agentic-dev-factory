@@ -13,13 +13,13 @@ For the next agent or session. Read `AGENTS.md`, then this file, then `docs/supe
 
 Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.37.0, so the plan's version numbers are behind; follow this table.
 
-| Slice                    | Branch                                           | Version | State                                   |
-| ------------------------ | ------------------------------------------------ | ------- | --------------------------------------- |
-| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)         | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)  |
-| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in) | 0.39.0  | Done, local, unreviewed (tasks 8 to 12) |
-| 12 events and unblocking | not started                                      | 0.40.0  | Not started                             |
-| 13 (phase 3b)            | not started                                      | 0.41.0  | Not started                             |
-| 14 (phase 3b)            | not started                                      | 0.42.0+ | Not started                             |
+| Slice                    | Branch                                           | Version | State                                    |
+| ------------------------ | ------------------------------------------------ | ------- | ---------------------------------------- |
+| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)         | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)   |
+| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in) | 0.39.0  | Done, local, unreviewed (tasks 8 to 12)  |
+| 12 events and unblocking | `feat/events-unblocking` (cut from 11)           | 0.40.0  | Done, local, unreviewed (tasks 13 to 16) |
+| 13 (phase 3b)            | not started                                      | 0.41.0  | Not started                              |
+| 14 (phase 3b)            | not started                                      | 0.42.0+ | Not started                              |
 
 `feat/guard-hardening` was cut from `main` at 0.33.0 (phase 1 merged) and does not contain phase 2, which is on its own unmerged branches; nothing in slice 10 depends on it. `feat/autonomy` was cut from it and has `origin/feat/qa-report` (all of phase 2) merged in: the merge had conflicts only in the two version files (taken as 0.39.0); `guard-lib.mjs` merged on its own and keeps slice 10's hardening and phase 2's `tasks.mjs status` and `report.mjs publish` refusals. The gate files were green after the merge alone, apart from the known `guard.test.mjs` failure.
 
@@ -105,3 +105,33 @@ Every new behaviour is behind a setting that defaults off (`tasks.missingCriteri
 -   That a builder's ship phase finds and retitles an existing WIP PR rather than failing on a second `gh pr create`.
 -   That an answered confirm-labelled task is not picked up twice: it relies on the factory writing a comment after the reply (`answer received`), as questions do.
 -   `guard.test.mjs` still has its one known failure (`a factory agent runs run-context.mjs in no form at all`).
+
+## Slice 12: what was built
+
+Phase 3a is complete: slices 10, 11 and 12 (tasks 1 to 16) are built, each on its own local branch, all unreviewed.
+
+Every new behaviour is behind a setting that defaults off (`scheduler.wake`, `review.fixFailedChecks`, `tasks.stackOnAnyPr`); with those, each changed path is the old one, and tests say so (the workflow and plist render as before, a failing check starts nothing, only the `[KEY]` title suffix finds a PR).
+
+-   Task 13: `scripts/wake.mjs` (`shouldWake`, `wakeFile`; CLI `touch` and `filter --event --event-file`, exit 0 or 20), `dev-factory wake`, `scheduler.wake` (`DF_SCHEDULER_WAKE`) in the four settings places, `AGENTS.md` test list. A comment or review with a `[dev-factory]` marker line (read by `markerOf`), an unfinished or passing check suite and an unknown event do not wake; a defanged marker a person quotes does. `touch` says when the setting is off; nothing deletes the wake file.
+-   Task 14 (templates only): `templates/dev-factory-tick.yml` has three placeholder lines (`__WAKE_EVENTS__`, `__WAKE_IF__`, `__WAKE_REF__`); `renderWorkflow(..., { wake })` fills them from `scheduler.wake` or removes the lines, so the off workflow is the old one (tested against the template). `launchd/tick.plist.template` has `__WATCH__`; `install.sh` renders `WatchPaths` on `<job state>/wake` for the tick job only, or deletes the line. Nothing was installed, loaded or run with `launchctl` on this machine; the tests run `install.sh` in the existing fixture with stubbed `launchctl`, `claude` and `plutil`, and lint the result with the real `plutil -lint` (read-only).
+-   Task 15: `checksOf(rollup)` and `prStateFor` reading `statusCheckRollup` (`checks`); `prNeedsAction` answers `ci` with `fixFailedChecks`, last, only when no check is pending; `decide` adds `ci|key|head` rows and remembers each failing head a clean session looked at (`ciHeads` in `frontier.json`, written with the pending fingerprint), so one head never starts a second pass, even after `caps.frontierRepeatHours`. `scripts/ci-logs.mjs` (`failingRuns`, `excerpt`; CLI `runs --rollup-file`, `excerpt --log-file ... --out`), `review.fixFailedChecks` (`DF_FIX_FAILED_CHECKS`) and `caps.maxCiFixRounds` (2, positive, `DF_MAX_CI_FIX_ROUNDS`), `tick.md` (a Failing checks bullet: one fix pass per head via `fix started reason=ci`, `ci fix round=<n>`, a block at the cap, the excerpt passed as data; "CI is not a request" now says unless the setting is on).
+-   Task 16: `matchesTask(pr, key)` (exported from `frontier.mjs`), `prStateFor(..., { anyPr })` (only when no open `[KEY]` PR exists: open, non-fork PRs, marked `own: false`), `stackSettings` returns `anyPr` (true only with `tasks.unblockOnPr`), `planStack({ anyPr })` accepts any non-done blocker with an open PR on origin, `stack.mjs plan` reads the setting, `tasks.stackOnAnyPr` (`DF_STACK_ON_ANY_PR`) refused by validation without `tasks.unblockOnPr`, `tick.md` stacking paragraph, reference. Version 0.40.0.
+
+## Slice 12: deviations
+
+-   Task 14: the workflow also checks out the default branch for every event (`ref: ${{ github.event.repository.default_branch }}`, the third placeholder), because a `pull_request` event would otherwise run the pass on the PR's merge commit; and its `if` skips a pull request or review from a fork, which runs without the secrets. The GitHub expression skips a comment holding `[dev-factory]` anywhere, coarser than `shouldWake` (a line of its own); such a comment waits for the interval.
+-   Task 15: `settings.factory.json` was not changed. The plan added `node *ci-logs.mjs*` to `sandbox.excludedCommands`; instead `ci-logs.mjs` runs no `gh` (it reads log files) and the tick reads the logs with `gh run view <id> --log-failed`, which `gh *` already lets out of the sandbox. Adding the exclusion would only have loosened the sandbox. A test checks the script spawns nothing and is not excluded. The CLI is `runs` plus `excerpt --log-file` rather than `excerpt --pr N`. Beyond the plan, the preflight remembers tried heads (`ciHeads`) so a head is never started twice, not only within the window.
+-   Task 16: `stack.mjs plan` has no `--any-pr` flag: the setting decides, so a command line cannot turn it on without the owner's setting. Beyond the plan (tightening): `stack.mjs sync` and `retarget` refuse a ref that is the checked-out branch itself, and `retarget` reads the PR first and refuses unless its head is the checked-out branch and its body carries the stack note (`retargetable`). In `decide`, `anyPr` reaches `prStateFor` only for a blocker's PR (`stackOnAnyPr` in the options, renamed so a task's own PR read never gets it), so a fix, conflict, CI or auto-merge step never finds a person's PR.
+
+## Slice 12: skipped and why
+
+-   Nothing was skipped. Auto-merge was not given a title check: a person's PR has no QA record at its head, so `automerge-lib` already refuses it (`QA has not passed at this commit`), and a title rule would have broken the many tests whose PRs carry no title.
+
+## Slice 12: not verified
+
+-   No real workflow run: whether GitHub accepts the rendered `if` (folded `${{ }}` expression), whether `check_suite` fires for the repository's CI (GitHub does not send it for suites GitHub Actions created, so only another CI service's failures wake the workflow), and whether the factory's own comments, made with the owner's token, are skipped in practice.
+-   No real launchd run: `WatchPaths` firing on `dev-factory wake touch`, and a wake while a pass holds the lock (expected: `tick.sh` exits 75 and the interval picks it up).
+-   `gh webhook forward` (needs repository admin and the extension), documented as unverified.
+-   No scheduled pass ran the Failing checks bullet: `gh run view --log-failed` output shape (the excerpt groups `job<TAB>step<TAB>time text` lines and keeps other lines under the file name), the round count from the phase history, and the builder's handling of the excerpt.
+-   No real person's PR was stacked on: `gh pr list --state open --limit 100` misses an older PR in a repository with more than 100 open PRs (the blocker then waits); readStack of a person's PR whose body happens to hold a stack-note line.
+-   Test notes: `cloud.test.mjs` fails one test in this linked worktree (`the worktree folder is configurable...`: it expects the folder beside this checkout, `worktree.mjs` resolves the main repository's), which no change here touches; `guard.test.mjs` still has its one known failure.

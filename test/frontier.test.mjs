@@ -12,6 +12,7 @@ import {
 	discardPending,
 	fingerprintOf,
 	isBuildable,
+	matchesTask,
 	prNeedsAction,
 	prStateFor,
 	savePending,
@@ -914,4 +915,141 @@ test('prStateFor reads the check rollup and returns checks', () => {
 	assert.equal(pr.checks.pending, 0);
 	const view = calls.find((a) => a[1] === 'view');
 	assert.match(view[view.indexOf('--json') + 1], /statusCheckRollup/);
+});
+
+// ---- tasks.stackOnAnyPr: a person's open PR that names the blocker ----
+test('matchesTask: the [KEY] title suffix, the key as a whole word in the title or branch, or a closing keyword in the body', () => {
+	const m = (pr, key = 'APP-1') => matchesTask({ title: '', headRefName: '', body: '', ...pr }, key);
+	assert.equal(m({ title: 'Add export [APP-1]' }), true);
+	assert.equal(m({ headRefName: 'jo/APP-1-billing' }), true, "a person's open PR whose branch names the blocker");
+	assert.equal(m({ headRefName: 'jo/app-1' }), true, 'case-insensitive');
+	assert.equal(m({ title: 'APP-1: rework billing' }), true);
+	assert.equal(m({ title: 'Rework billing', body: 'Some text.\n\nCloses APP-1' }), true, 'a closing keyword in the body');
+	assert.equal(m({ body: 'fixes: app-1' }), true);
+	assert.equal(m({ body: 'resolved APP-1.' }), true);
+	assert.equal(m({ headRefName: 'jo/APP-12-billing' }), false, 'APP-1 does not match a PR for APP-12');
+	assert.equal(m({ title: 'Add export [APP-12]' }), false);
+	assert.equal(m({ title: 'XAPP-1 work' }), false);
+	assert.equal(m({ body: 'Closes APP-12' }), false);
+	assert.equal(m({ body: 'see APP-1 for context' }), false, 'a mention in the body is not enough');
+	assert.equal(m({ body: 'Fixes #12' }, 'GH-12'), true, 'a GitHub issue key is closed by #N');
+	assert.equal(m({ body: 'Fixes #123' }, 'GH-12'), false);
+	assert.equal(m({ body: 'Fixes #12' }, 'APP-12'), false, 'only a GitHub key reads #N');
+	assert.equal(m({}, ''), false);
+});
+
+const personPr = (n, extra = {}) => ({
+	number: n,
+	title: 'Rework billing',
+	headRefName: 'jo/APP-1-billing',
+	body: '',
+	isCrossRepository: false,
+	state: 'OPEN',
+	...extra,
+});
+const ghFor = (open, own = []) => {
+	const calls = [];
+	const run = (args) => {
+		calls.push(args.join(' '));
+		if (args[1] === 'list' && args.includes('--search')) return JSON.stringify(own);
+		if (args[1] === 'list') return JSON.stringify(open);
+		if (args[1] === 'view') {
+			const n = Number(args[2]);
+			const p = [...open, ...own].find((x) => x.number === n);
+			return JSON.stringify({
+				...p,
+				author: { login: 'jo' },
+				commits: [],
+				reviews: [],
+				comments: [],
+				baseRefName: 'develop',
+				headRefOid: `oid${n}`,
+			});
+		}
+		throw new Error(args.join(' '));
+	};
+	return { run, calls };
+};
+
+test("with anyPr, prStateFor finds a person's open PR whose branch names the key; off, only the [KEY] title suffix matches", () => {
+	const { run, calls } = ghFor([personPr(8)]);
+	const pr = prStateFor('APP-1', run, { anyPr: true });
+	assert.equal(pr.number, 8);
+	assert.equal(pr.headRefName, 'jo/APP-1-billing');
+	assert.equal(pr.onOrigin, true);
+	assert.equal(pr.own, false, 'marked as not the factory’s');
+	assert.equal(prStateFor('APP-1', ghFor([personPr(8)]).run), null, 'off: not found');
+	assert.equal(prStateFor('APP-1', ghFor([personPr(8)]).run, { anyPr: false }), null);
+	assert.ok(!calls.some((c) => /pr (edit|merge|ready|close)/.test(c)), 'only reads');
+});
+
+test('with anyPr the factory’s own [KEY] PR still wins, and APP-1 does not take a PR for APP-12', () => {
+	const own = [{ number: 3, title: 'Blocker [APP-1]', state: 'OPEN', headRefName: 'task/APP-1-x', body: '' }];
+	assert.equal(prStateFor('APP-1', ghFor([personPr(8)], own).run, { anyPr: true }).number, 3);
+	assert.equal(prStateFor('APP-1', ghFor([personPr(9, { headRefName: 'jo/APP-12-x' })]).run, { anyPr: true }), null);
+	const own12 = prStateFor('APP-1', ghFor([personPr(9, { headRefName: 'jo/APP-12-x' })], []).run, { anyPr: true });
+	assert.equal(own12, null);
+});
+
+test('a cross-repository PR never matches, and a closed one is not looked at', () => {
+	assert.equal(prStateFor('APP-1', ghFor([personPr(8, { isCrossRepository: true })]).run, { anyPr: true }), null);
+	const { run, calls } = ghFor([personPr(8)]);
+	prStateFor('APP-1', run, { anyPr: true });
+	const listOpen = calls.find((c) => c.startsWith('pr list') && !c.includes('--search'));
+	assert.match(listOpen, /--state open/);
+});
+
+test('preflight with stackOnAnyPr: a task blocked by an inProgress task with a person’s open PR is claimable', async () => {
+	const anyCfg = merge(load(), { tasks: { unblockOnPr: true, stackOnAnyPr: true } });
+	const seen = [];
+	const human = {
+		number: 8,
+		state: 'OPEN',
+		headRefName: 'jo/A-1-billing',
+		headRefOid: 'h1',
+		onOrigin: true,
+		chain: ['jo/A-1-billing'],
+		own: false,
+	};
+	const d = {
+		list: async ({ states }) =>
+			states?.[0] === 'ready'
+				? [task('B-1', { blockedBy: [{ key: 'A-1', done: false }] })]
+				: states?.[0] === 'inReview'
+					? [task('R-1', { state: 'inReview' })]
+					: [],
+		prState: async (key, o) => {
+			seen.push([key, o?.anyPr === true]);
+			return key === 'A-1' ? human : null;
+		},
+	};
+	const r = await decide({ cfg: anyCfg, deps: d, state: null });
+	assert.equal(r.run, true);
+	assert.match(r.reason, /1 claimable/);
+	assert.deepEqual(
+		seen.filter(([k]) => k === 'R-1'),
+		[['R-1', false]],
+		'a task in review has its own PR read without anyPr: the factory never acts on a PR it only stacks on',
+	);
+	assert.ok(seen.some(([k, any]) => k === 'A-1' && any));
+	// off: the same blocker keeps the task waiting
+	const off = await decide({ cfg: merge(load(), { tasks: { unblockOnPr: true } }), deps: d, state: null });
+	assert.equal(off.run, false);
+});
+
+test('preflight with stackOnAnyPr: an unreadable person’s PR keeps the fingerprint stable and the task waiting', async () => {
+	const anyCfg = merge(load(), { tasks: { unblockOnPr: true, stackOnAnyPr: true } });
+	const d = {
+		list: async ({ states }) => (states?.[0] === 'ready' ? [task('B-1', { blockedBy: [{ key: 'A-1', done: false }] }), task('C-1')] : []),
+		prState: async () => {
+			throw new Error('gh: HTTP 502');
+		},
+	};
+	const a = await decide({ cfg: anyCfg, deps: d, state: null });
+	const b = await decide({ cfg: anyCfg, deps: d, state: null });
+	assert.equal(a.run, true, 'the other task is still claimable');
+	assert.match(a.reason, /1 claimable/);
+	assert.equal(a.fingerprint, b.fingerprint);
+	const state = { fingerprint: a.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: anyCfg, deps: d, state })).run, false, 'nothing new: no second pass');
 });

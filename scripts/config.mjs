@@ -100,6 +100,7 @@ export const ENV_OVERRIDES = {
 	'runtime.scheduler': 'DF_SCHEDULER',
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
 	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
+	'tasks.stackOnAnyPr': 'DF_STACK_ON_ANY_PR',
 	'caps.maxAssumed': 'DF_MAX_ASSUMED',
 	'caps.maxCiFixRounds': 'DF_MAX_CI_FIX_ROUNDS',
 	'review.fixFailedChecks': 'DF_FIX_FAILED_CHECKS',
@@ -668,6 +669,10 @@ export function validate(config, { env = process.env } = {}) {
 			if (typeof dig(config, k) !== 'string' || !dig(config, k)) problems.push(`${k} is required when review.bugbot is true`);
 	const unblock = dig(config, 'tasks.unblockOnPr');
 	if (unblock !== undefined && typeof unblock !== 'boolean') problems.push('tasks.unblockOnPr must be true or false');
+	const anyPr = dig(config, 'tasks.stackOnAnyPr');
+	if (anyPr !== undefined && typeof anyPr !== 'boolean') problems.push('tasks.stackOnAnyPr must be true or false');
+	else if (anyPr === true && unblock !== true)
+		problems.push("tasks.stackOnAnyPr needs tasks.unblockOnPr on: stacking on any PR is a kind of building on a blocker's PR");
 	const depth = dig(config, 'caps.maxStackDepth');
 	if (depth !== undefined && !(Number.isInteger(depth) && depth >= 1)) problems.push('caps.maxStackDepth must be a positive integer');
 	const checkTimeout = dig(config, 'environment.checkTimeout');

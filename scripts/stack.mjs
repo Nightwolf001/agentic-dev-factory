@@ -5,6 +5,10 @@
 //   stack.mjs sync --worktree DIR --ref origin/BRANCH              merge the ref into the checked-out branch and push it; exit 4 on a conflict (aborted)
 //   stack.mjs retarget --pr N --worktree DIR --to BRANCH           point the PR at BRANCH (gh pr edit --base), then sync with origin/BRANCH
 //
+// A step changes only the dependent: sync refuses a ref that is the checked-out branch itself (merging a stack base into itself
+// and pushing it would push someone else's branch), and retarget refuses a PR that is not the checked-out branch's own stacked PR
+// (retargetable), so a PR the factory only stacks on (tasks.stackOnAnyPr: possibly a person's) is never pushed to or retargeted.
+//
 // sync and retarget refuse a protected or detached branch (protectedFrom adds the configured base and merge targets)
 // before changing anything, and print {status, pushed}. A push that fails after the merge prints
 // {status, pushed:false, error} and exits 5: the merge is committed locally and the PR may already point at its new base.
@@ -15,7 +19,7 @@ import fs from 'node:fs';
 import { load } from './config.mjs';
 import { prStateFor } from './frontier.mjs';
 import { isMain } from './is-main.mjs';
-import { planStack, protectedFrom, pushableBranch, pushBranch, stackNote, stackSettings, syncBranch } from './stack-lib.mjs';
+import { planStack, protectedFrom, pushableBranch, pushBranch, retargetable, stackNote, stackSettings, syncBranch } from './stack-lib.mjs';
 import { validName } from './worktree.mjs';
 
 export const CONFLICT = 4;
@@ -33,11 +37,11 @@ function args(argv) {
 const gh = (a) => execFileSync('gh', a, { encoding: 'utf8' });
 
 export function livePlan({ cfg, text, blockers, run = gh }) {
-	const { enabled, maxDepth } = stackSettings(cfg);
+	const { enabled, maxDepth, anyPr } = stackSettings(cfg);
 	const rows = blockers.map(({ key, state }) => {
 		const done = state === 'done';
-		if (done || !['inReview', 'reviewed'].includes(state)) return { key, done, taskState: state, pr: null };
-		const pr = prStateFor(key, run);
+		if (done || (!anyPr && !['inReview', 'reviewed'].includes(state))) return { key, done, taskState: state, pr: null };
+		const pr = prStateFor(key, run, { anyPr });
 		let files = [];
 		if (pr?.state === 'OPEN')
 			files = run(['pr', 'diff', String(pr.number), '--name-only'])
@@ -45,7 +49,7 @@ export function livePlan({ cfg, text, blockers, run = gh }) {
 				.filter(Boolean);
 		return { key, done, taskState: state, pr, files };
 	});
-	return planStack({ blockers: rows, text, enabled, maxDepth });
+	return planStack({ blockers: rows, text, enabled, maxDepth, anyPr });
 }
 
 function main() {
@@ -68,8 +72,13 @@ function main() {
 		if (!validName(ref.replace(/^origin\//, ''))) throw new Error(`'${ref}' is not a usable ref`);
 		// a protected or detached branch fails here, before the PR is retargeted or anything is merged
 		const also = protectedFrom(load());
-		pushableBranch({ repo: a.worktree, also });
-		if (cmd === 'retarget') gh(['pr', 'edit', String(a.pr), '--base', a.to]);
+		const branch = pushableBranch({ repo: a.worktree, also });
+		if (ref.replace(/^origin\//, '') === branch)
+			throw new Error(`${ref} is the branch being stacked on, not the dependent's: nothing is merged or pushed`);
+		if (cmd === 'retarget') {
+			retargetable({ pr: JSON.parse(gh(['pr', 'view', String(a.pr), '--json', 'headRefName,body'])), branch });
+			gh(['pr', 'edit', String(a.pr), '--base', a.to]);
+		}
 		const r = syncBranch({ repo: a.worktree, ref });
 		if (r.status === 'conflict') {
 			console.log(JSON.stringify(r));

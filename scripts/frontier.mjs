@@ -41,8 +41,15 @@ export function actionOptions(cfg) {
 		bugbotAuthor: g('review.bugbotAuthor'),
 		keepUpToDate: g('pr.keepUpToDate') !== false,
 		fixFailedChecks: g('review.fixFailedChecks') === true,
-		...stackSettings(cfg),
+		...stackSettingsFor(cfg),
 	};
+}
+
+// The stack settings under the names decide() reads. anyPr is kept as stackOnAnyPr so it reaches prStateFor only for a blocker's PR
+// (stackable): a task's own PR is always found by its [KEY] title, so the factory never acts on a PR it only stacks on.
+function stackSettingsFor(cfg) {
+	const { anyPr, ...rest } = stackSettings(cfg);
+	return { ...rest, stackOnAnyPr: anyPr };
 }
 
 // A comment asks for a fix pass when a line starts with the fix phrase, with or without the leading slash
@@ -134,12 +141,13 @@ const ACTION_TEXT = {
 // counts as no PR: the task is not stacked on a guess, and the token stays the same from one pass to the next.
 async function stackable(t, deps, opts, reviewing) {
 	const blockers = [];
+	const anyPr = opts.stackOnAnyPr === true;
 	for (const b of t.blockedBy ?? []) {
 		const taskState = b.done ? 'done' : reviewing.get(b.key) ?? 'other';
 		let pr = null;
-		if (!b.done && ['inReview', 'reviewed'].includes(taskState)) {
+		if (!b.done && (anyPr || ['inReview', 'reviewed'].includes(taskState))) {
 			try {
-				pr = await deps.prState(b.key, opts);
+				pr = await deps.prState(b.key, { ...opts, anyPr });
 			} catch {
 				pr = null;
 			}
@@ -147,7 +155,7 @@ async function stackable(t, deps, opts, reviewing) {
 		blockers.push({ key: b.key, done: b.done, taskState, pr });
 	}
 	const token = blockers.map((b) => `${b.key}:${b.taskState}:${b.pr?.headRefOid ?? '-'}`).join(',');
-	return { ok: planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false }).action === 'stack', token };
+	return { ok: planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false, anyPr }).action === 'stack', token };
 }
 
 // Answers to the factory's questions, fix requests written on the ticket, and the ready queue are one decision: the pass looks at
@@ -380,6 +388,23 @@ function readStack(pr, run) {
 	return { stack, chain };
 }
 
+// Whether a PR is a task's: its title ends in [KEY] (every factory PR), or (for tasks.stackOnAnyPr) the title or head branch holds
+// the key as a whole word, case-insensitive (APP-1 is not APP-12), or the body closes it (closes, fixes or resolves KEY, or #N for a
+// GitHub key GH-N). A mention in the body alone is not enough.
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function matchesTask(pr, key) {
+	const k = String(key ?? '').trim();
+	if (!k) return false;
+	const title = String(pr?.title ?? '').trimEnd();
+	if (title.endsWith(`[${k}]`)) return true;
+	const word = new RegExp(`(?<![A-Za-z0-9])${escapeRe(k)}(?![A-Za-z0-9])`, 'i');
+	if (word.test(title) || word.test(String(pr?.headRefName ?? ''))) return true;
+	const closing = String.raw`\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+`;
+	const gh = /^GH-(\d+)$/i.exec(k);
+	const target = gh ? `(?:${escapeRe(k)}|#${gh[1]})` : escapeRe(k);
+	return new RegExp(`${closing}${target}(?![A-Za-z0-9])`, 'i').test(String(pr?.body ?? ''));
+}
+
 const THREADS_QUERY =
 	'query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{author{login}}}}}}}}';
 
@@ -388,7 +413,7 @@ const THREADS_QUERY =
 export function prStateFor(
 	key,
 	run = (args) => execFileSync('gh', args, { encoding: 'utf8' }),
-	{ doneOn = null, bugbot = false, bugbotAuthor = null } = {},
+	{ doneOn = null, bugbot = false, bugbotAuthor = null, anyPr = false } = {},
 ) {
 	// every factory PR title ends in [KEY]: the search is loose (KEY-1 also finds KEY-12), so the title is checked, and an open PR is
 	// preferred when a task has had more than one
@@ -398,7 +423,19 @@ export function prStateFor(
 			.trimEnd()
 			.endsWith(`[${key}]`),
 	);
-	const list = [...own.filter((p) => p.state === 'OPEN'), ...own.filter((p) => p.state !== 'OPEN')];
+	let list = [...own.filter((p) => p.state === 'OPEN'), ...own.filter((p) => p.state !== 'OPEN')];
+	// tasks.stackOnAnyPr, for a blocker only: with no open PR of the factory's own, an open PR from this repository that names the key
+	let isOwn = true;
+	if (anyPr && !list.some((p) => p.state === 'OPEN')) {
+		const open = JSON.parse(
+			run(['pr', 'list', '--state', 'open', '--json', 'number,title,headRefName,body,isCrossRepository', '--limit', '100']),
+		);
+		const named = open.filter((p) => p.isCrossRepository !== true && matchesTask(p, key));
+		if (named.length) {
+			list = named.map((p) => ({ ...p, state: 'OPEN' }));
+			isOwn = false;
+		}
+	}
 	if (!list.length) return null;
 	const number = String(list[0].number);
 	const pr = JSON.parse(
@@ -445,6 +482,7 @@ export function prStateFor(
 		mergeStateStatus: pr.mergeStateStatus,
 		checks: checksOf(pr.statusCheckRollup),
 		onOrigin: pr.state === 'OPEN' && pr.isCrossRepository !== true,
+		own: isOwn,
 		stack,
 		chain,
 		state: pr.state,
