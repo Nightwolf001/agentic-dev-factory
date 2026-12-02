@@ -230,6 +230,23 @@ test('the blocked path passes the decision as --ask and the progress lines as --
 	assert.match(section6, /--progress-file <progress file>/);
 });
 
+// An agent can end its turn without a hand-off file and without the gate holding it (a hook timeout, a crash): the pass checks
+// once, sends it back once, and then hands the task to a person instead of waiting out the stall window.
+test('an agent that returns with no hand-off is checked once, re-dispatched once, then blocked as a factory problem', () => {
+	const tick = read('tick.md');
+	const build = tick.slice(tick.indexOf('## 4. Build'), tick.indexOf('## 5. Post-run'));
+	const para = build.split('\n').find((l) => /returns with no hand-off/.test(l));
+	assert.ok(para, 'section 4 says what to do when an agent returns with no hand-off');
+	assert.match(para, /handoff\.mjs" check --for <worktree>=<phase>/);
+	assert.match(para, /once/);
+	assert.match(para, /re-dispatch/);
+	assert.match(para, /section 6/);
+	assert.match(para, /--kind factory/);
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(section6, /returned twice without a hand-off/, 'section 6 names it among the factory blocks');
+	assert.match(build, /review\/<HEAD>-spec\.json` or `blocked\.json`/, 'the review wait sees a block the gate wrote for a reviewer');
+});
+
 // The stop gate judges an agent by the role run.json names, and lets go an agent of any other role: a dispatch that leaves the
 // previous role in place would leave the agent with no finish line at all. So each dispatch writes the role of the agent it sends.
 test('the ship-phase dispatch of an interactive build or quick change writes role builder with until ship', () => {

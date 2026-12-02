@@ -8,7 +8,8 @@
 // names the QA head or HEAD (qa.mjs buildReadyProblems, the same check `qa.mjs build-ready` runs for the scheduler). A refused build.done is
 // moved to build.refused, so the scheduler's wait loop never takes it for a hand-off. A check that itself breaks refuses: the nudge
 // cap below still ends the run. Counts refusals and gives up after MAX so a genuinely stuck run still ends; giving up writes a
-// blocked.json naming what was unmet, so the scheduler hears about it at once instead of waiting out its stall window. A clean stop
+// blocked.json naming what was unmet (for every role, a reviewer included: the scheduler's wait reads it first for every phase), so
+// the scheduler hears about it at once instead of waiting out its stall window. A clean stop
 // clears the count, so one phase's nudges are not charged to the next. An agent whose type names a different factory role than
 // run.json is let go before any of that: the scheduler has already taken its hand-off and moved the run on to another role, so its
 // stop is not the run's and must not be nudged, counted, have its files moved aside or leave a block behind. Whenever the gate lets a
