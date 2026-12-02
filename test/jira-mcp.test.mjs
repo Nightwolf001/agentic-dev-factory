@@ -7,6 +7,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { configFromEnv, handle, makeTools, MAX_UPLOAD_BYTES, worktreeRoots } from '../scripts/jira-mcp.mjs';
 import { entry, merge } from '../scripts/jira-mcp-config.mjs';
+import { textToAdf } from '../scripts/adf.mjs';
+import { statusBody } from '../scripts/status-lib.mjs';
 
 const ok = (body, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
 
@@ -68,6 +70,7 @@ test('the issue comes back flattened, with people and comments as text', async (
 	assert.equal(i.description, 'Do it');
 	assert.deepEqual(i.assignee, { accountId: 'a1', displayName: 'Jane' });
 	assert.equal(i.comments[0].body, '@Omar ok?');
+	assert.equal(i.comments[0].editId, '5', 'a Jira comment is edited by its own id');
 	assert.deepEqual(i.attachments, [{ filename: 'a.png', size: 5 }]);
 	assert.match(seen[0].init.headers.Authorization, /^Basic /);
 	assert.equal(Buffer.from(seen[0].init.headers.Authorization.slice(6), 'base64').toString(), 'a@b.c:tok');
@@ -231,6 +234,7 @@ test('the MCP handshake, the tool list and a call, as a client sends them', asyn
 		'getTransitionsForJiraIssue',
 		'transitionJiraIssue',
 		'addCommentToJiraIssue',
+		'editJiraIssueComment',
 		'editJiraIssue',
 		'createJiraIssue',
 		'addRemoteLinkToJiraIssue',
@@ -381,4 +385,71 @@ test('tools/list describes each tool’s input as a typed schema with its requir
 	}
 	const create = listed.result.tools.find((t) => t.name === 'createJiraIssue');
 	assert.deepEqual(create.inputSchema.required, ['projectKey', 'issueTypeName', 'summary']);
+});
+
+// ---- editing the run's status comment, and nothing else ----
+
+const runStatus = (runId, ...texts) => statusBody({ key: 'APP-1', runId, phases: texts.map((text) => ({ text })) });
+
+function commentServer(existing, { me = 'factory-acc' } = {}) {
+	return server([
+		[/^GET \/myself$/, () => ok({ accountId: me })],
+		[/^GET \/issue\/APP-1\/comment\/10$/, () => (existing ? ok(existing) : ok({}, 404))],
+		[/^PUT \/issue\/APP-1\/comment\/10$/, (m, init) => ok({ id: '10', body: JSON.parse(init.body).body })],
+	]);
+}
+const puts = (seen) => seen.filter((s) => s.method === 'PUT');
+
+test('editJiraIssueComment replaces a status comment', async () => {
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	const next = runStatus('17', 'claim started', 'build done head=abc1234');
+	assert.deepEqual(await tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: next }), { id: '10' });
+	assert.equal(puts(seen).length, 1);
+	assert.deepEqual(JSON.parse(puts(seen)[0].init.body), { body: textToAdf(next) });
+	// an ADF document is taken as addCommentToJiraIssue takes it
+	await tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: textToAdf(next) });
+	assert.deepEqual(JSON.parse(puts(seen)[1].init.body), { body: textToAdf(next) });
+});
+
+test('editJiraIssueComment refuses a comment that is not a status comment and sends no PUT', async () => {
+	const next = runStatus('17', 'claim started', 'build done');
+	const cases = [
+		['a person’s comment', { id: '10', author: { accountId: 'jane' }, body: textToAdf('please rename the button') }],
+		[
+			'a question',
+			{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf('@Jane\n\nWhich format?\n\n[dev-factory] blocked: question') },
+		],
+		[
+			'a standalone phase comment',
+			{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf('[dev-factory] phase: claim started run=17') },
+		],
+		['a status comment a person wrote', { id: '10', author: { accountId: 'jane' }, body: textToAdf(runStatus('17', 'claim started')) }],
+		['another run’s status comment', { id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('16', 'ship done')) }],
+		['a comment that is not there', null],
+	];
+	for (const [what, existing] of cases) {
+		const { tools, seen } = commentServer(existing);
+		await assert.rejects(tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: next }), /./, what);
+		assert.equal(puts(seen).length, 0, `${what}: nothing sent`);
+	}
+	// and the new body has to be a status comment of the same issue too
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	for (const body of ['hello', '@Jane\n\nWhich?\n\n[dev-factory] blocked: question', runStatus('17', 'x').replace('APP-1', 'APP-2')])
+		await assert.rejects(tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: body }), /status comment/);
+	assert.equal(puts(seen).length, 0);
+});
+
+test('editJiraIssueComment refuses a non-numeric comment id', async () => {
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	for (const commentId of ['10/../../x', 'abc', '', ' 10', 10.5])
+		await assert.rejects(
+			tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId, commentBody: runStatus('17', 'a') }),
+			/commentId/,
+			String(commentId),
+		);
+	await assert.rejects(
+		tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1/x', commentId: '10', commentBody: runStatus('17', 'a') }),
+		/issue key/,
+	);
+	assert.equal(seen.length, 0, 'nothing is read or sent for a bad id');
 });

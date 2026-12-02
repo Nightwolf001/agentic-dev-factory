@@ -402,10 +402,10 @@ test('jira: comments come back oldest first as text, with mentions read as @name
 	const c = await src.comments('APP-12');
 	assert.match(url, /\/rest\/api\/3\/issue\/APP-12\/comment\?orderBy=created/);
 	assert.deepEqual(
-		c.map((x) => [x.id, x.author]),
+		c.map((x) => [x.id, x.editId, x.author]),
 		[
-			['10', 'acc-1'],
-			['11', 'acc-2'],
+			['10', '10', 'acc-1'],
+			['11', '11', 'acc-2'],
 		],
 	);
 	assert.match(c[0].body, /\[dev-factory\] blocked: question$/);
