@@ -682,3 +682,24 @@ test('a factory agent does not set the gh host, token, config folder or reposito
 	// the scheduler may still set them
 	allowedHook(bashHook(f.env, f.repo, {}, 'GH_HOST=other gh pr view 1'), 'scheduler');
 });
+
+// ---- the improver's enforcement list ----
+
+test("an improver cannot edit the files that decide a run's identity, merges, hand-offs, takeover and server scope", () => {
+	const e = (name, prefix) =>
+		evaluateEdit({
+			filePath: `${prefix ?? 'dev-factory/'}scripts/${name}.mjs`,
+			root: '/r',
+			active: true,
+			run: { role: 'improver', key: 'APP-5', factoryPrefix: prefix },
+		});
+	for (const name of ['run-context', 'factory-settings', 'automerge', 'automerge-lib', 'handoff', 'takeover', 'mcp-scope'])
+		for (const prefix of [undefined, '']) {
+			const v = e(name, prefix);
+			assert.equal(v.deny, true, `${prefix ?? 'dev-factory/'}${name}`);
+			assert.match(v.reason, /enforces the factory's own limits/);
+		}
+	// it still edits the rest of the factory, a name that only starts like a listed one included
+	for (const name of ['tasks', 'frontier', 'handoff-notes', 'run-record'])
+		for (const prefix of [undefined, '']) assert.equal(e(name, prefix).deny, false, `${prefix ?? 'dev-factory/'}${name}`);
+});
