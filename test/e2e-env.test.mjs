@@ -738,6 +738,25 @@ test('a device stack whose container has no IP fails and says so', () => {
 	assert.match(f.log(), /down -v/);
 });
 
+test('a native build that fails in the lane exits 78 through up, records it and stops Metro before the stack goes down', () => {
+	const f = deviceFixture({ laneExit: 78 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 78, r.stderr);
+	assert.match(r.stderr, /native build failed/);
+	assert.match(f.lane(), /^up --worktree .*\ndown --worktree /m, 'the lane was taken down after it started');
+	assert.match(f.log(), /down -v/);
+	const rec = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	assert.equal(rec.step, 'mobile lane');
+	assert.equal(rec.exitCode, 78);
+});
+
+test('any other lane failure is exit 1, and the teardown stops Metro too', () => {
+	const f = deviceFixture({ laneExit: 1 });
+	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct', '--device');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(f.lane(), /^down --worktree /m);
+});
+
 test('a direct web start does not look up or record an IP', () => {
 	const f = deviceFixture();
 	assert.equal(f.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);

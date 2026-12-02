@@ -31,7 +31,8 @@
 #
 # With DF_TAKEOVER=1 (the owner's, see scripts/takeover.mjs) busy canonical ports are freed by scripts/cleanup.mjs instead of refusing.
 #
-# Exit codes: 0 ok, 1 failure, 75 refused (cap or device lock held; retry on a later pass).
+# Exit codes: 0 ok, 1 failure, 75 refused (cap or device lock held; retry on a later pass), 78 the mobile lane's native build
+# failed (the machine or the build settings, not the ticket: the pass blocks at once).
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -466,6 +467,27 @@ run_setup() {
   done
 }
 
+# mobile_up: the device lane (scripts/mobile-env.sh up). Exit 75 (its Metro port is held) is passed on as a refusal, and 78 (the
+# native build failed: the machine or the build settings, not the ticket) as 78, recorded in env-failure.json, so the pass blocks
+# at once. A lane that fails is stopped again: Metro and what it started would keep their port.
+LANE_STARTED=0
+mobile_down() { if [ "$LANE_STARTED" = 1 ]; then bash "$SELF_DIR/mobile-env.sh" down --worktree "$WORKTREE"; LANE_STARTED=0; fi; return 0; }
+mobile_up() {
+  local rc=0
+  LANE_STARTED=1
+  ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || rc=$?
+  [ "$rc" = 0 ] && return 0
+  mobile_down
+  [ "$rc" = 75 ] && refuse "Metro port busy"
+  if [ "$rc" = 78 ]; then
+    local reason="native build failed: a problem with this machine's toolchain or the build settings, not the ticket"
+    log "$reason"
+    write_failure "mobile lane" 78 "$reason" ""
+    exit 78
+  fi
+  FAIL_CODE="$rc"; die "mobile lane failed ($(exit_meaning "$rc"))"
+}
+
 do_up_remote() {
   local url accounts account="" userVar="" passVar="" host
   url="$(node "$SELF_DIR/config.mjs" get "environments.$REMOTE.remote.url" 2>/dev/null)"
@@ -493,7 +515,7 @@ do_up_remote() {
     require("fs").writeFileSync(e.ENV_JSON,JSON.stringify(j,null,2))'
   log "remote environment $REMOTE: $(node -e 'const u=new URL(process.argv[1]);console.log(u.origin+u.pathname)' "$url") answers${account:+; QA account $account ($userVar, $passVar)}"
   if [ "$DEVICE" = 1 ]; then
-    ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || { rc=$?; [ "$rc" = 75 ] && refuse "Metro port busy"; die "mobile lane failed"; }
+    STEP="mobile lane"; mobile_up
   fi
 }
 
@@ -539,7 +561,7 @@ do_up() {
     case "$(env_get mode)" in
       device|canonical) [ "$(env_get ports)" = direct ] || { mkdir -p "$PORTS_DIR/ports.lock"; echo "${DF_OWNER_PID:-$PPID}" > "$PORTS_DIR/ports.lock/owner"; } ;;
     esac
-    [ "$(env_get mode)" = device ] && { ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || die "mobile lane failed"; }
+    [ "$(env_get mode)" = device ] && mobile_up
     log "ready (reused, $(env_get mode)): $project"
     return 0
   fi
@@ -574,7 +596,7 @@ do_up() {
   mark_live "$project"
 
   local ok=0
-  trap '[ "$ok" = 1 ] || { log "up failed, tearing down $project"; do_down_quiet "$project"; }' EXIT
+  trap '[ "$ok" = 1 ] || { log "up failed, tearing down $project"; mobile_down; do_down_quiet "$project"; }' EXIT
   # files the ticket itself already changed (an adopted worktree) are not the environment's rewrites: note them before anything runs
   node "$SELF_DIR/env-build-files.mjs" snapshot --worktree "$WORKTREE" >&2 || true
   STEP=submodules
@@ -617,7 +639,7 @@ do_up() {
   fi
   if [ "$DEVICE" = 1 ]; then
     STEP="mobile lane"
-    ( cd "$WORKTREE" && bash "$SELF_DIR/mobile-env.sh" up --worktree "$WORKTREE" ) || { rc=$?; [ "$rc" = 75 ] && refuse "Metro port busy"; FAIL_CODE="$rc"; die "mobile lane failed"; }
+    mobile_up
   fi
   STEP=verify
   do_verify || die "environment did not meet the contract"

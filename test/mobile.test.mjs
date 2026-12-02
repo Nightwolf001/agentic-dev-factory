@@ -599,3 +599,114 @@ test('Expo Go: the device setup runs while the app is missing, and the app is op
 	assert.equal((l.log().match(/^open UDID-1 exp:\/\/127\.0\.0\.1:8081/gm) ?? []).length, 2, 'opened on every start');
 	assert.doesNotMatch(l.log(), /ios-build/);
 });
+
+// ---- teardown, a failed native build, {environment}, the emulator's GPU ----
+
+const alive = (pid) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
+const waitDead = (pid) => {
+	for (let i = 0; i < 50 && alive(pid); i++) spawnSync('sleep', ['0.1']);
+	return !alive(pid);
+};
+
+test("down stops Metro's grandchildren and frees the port", async () => {
+	const { spawn } = await import('node:child_process');
+	const l = lane({ platform: 'ios', mobile: { start: 'metro-tree' } });
+	// a dev server that starts a child that starts its own child, as a package manager script does: the grandchild is the server
+	fs.writeFileSync(path.join(l.home, 'bin/metro-tree'), `#!/bin/bash\nbash -c 'sleep 61 & echo $! > "$HOME/grandchild.pid"; wait' &\nwait\n`, {
+		mode: 0o755,
+	});
+	// lsof answers for the Metro port from the file "listener" (pids), and gives the working folder recorded for each pid
+	fs.writeFileSync(
+		path.join(l.home, 'bin/lsof'),
+		`#!/bin/bash
+case "$*" in
+  *"-d cwd"*) while [ $# -gt 0 ]; do [ "$1" = -p ] && p="$2"; shift; done; echo "p$p"; echo "n$(cat "${l.home}/cwd-$p" 2>/dev/null)" ;;
+  *"-iTCP:8081 -sTCP:LISTEN"*) cat "${l.home}/listener" 2>/dev/null ;;
+esac
+exit 0`,
+		{ mode: 0o755 },
+	);
+	const up = l.run('up');
+	assert.equal(up.status, 0, up.stderr);
+	const grandchild = Number(fs.readFileSync(path.join(l.home, 'grandchild.pid'), 'utf8'));
+	assert.ok(alive(grandchild));
+	// two listeners on the port this test started: one working inside the worktree (left over from this run), one outside it
+	const inside = spawn('sleep', ['62'], { cwd: path.join(l.wt, 'app'), detached: true, stdio: 'ignore' });
+	const outside = spawn('sleep', ['63'], { cwd: l.home, detached: true, stdio: 'ignore' });
+	try {
+		fs.writeFileSync(path.join(l.home, `cwd-${inside.pid}`), path.join(l.wt, 'app'));
+		fs.writeFileSync(path.join(l.home, `cwd-${outside.pid}`), l.home);
+		fs.writeFileSync(path.join(l.home, 'listener'), `${inside.pid}\n${outside.pid}\n`);
+		const down = l.run('down');
+		assert.equal(down.status, 0, down.stderr);
+		assert.ok(waitDead(grandchild), 'the grandchild of Metro is stopped');
+		// a child of this process stays a zombie until node reaps it, so wait for its exit event rather than polling its pid
+		const exited = await new Promise((res) => {
+			if (inside.exitCode !== null || inside.signalCode) return res(true);
+			const t = setTimeout(() => res(false), 5000);
+			inside.once('exit', () => (clearTimeout(t), res(true)));
+		});
+		assert.ok(exited, `the listener working inside the worktree is stopped:\n${down.stderr}`);
+		assert.ok(alive(outside.pid), 'a listener working elsewhere is left alone');
+		assert.match(down.stderr, /left alone/);
+	} finally {
+		for (const c of [inside, outside]) if (alive(c.pid)) process.kill(c.pid, 'SIGKILL');
+		if (alive(grandchild)) process.kill(grandchild, 'SIGKILL');
+	}
+});
+
+test('a failing native build exits 78', () => {
+	for (const platform of ['ios', 'android']) {
+		const l = lane({ platform, mobile: { build: 'echo broken >&2; exit 3', androidBuild: 'echo broken >&2; exit 3' } });
+		const r = l.run('up');
+		assert.equal(r.status, 78, `${platform}: ${r.stderr}`);
+		assert.match(r.stderr, /native build failed/);
+		l.run('down');
+	}
+});
+
+test('{environment} is replaced by the remote environment’s name, else local', () => {
+	const build = { build: `echo "ios-build {environment}" >> "$CALLS"` };
+	const local = lane({ platform: 'ios', mobile: build });
+	const r = spawnSync('bash', [MOBILE, 'up', '--worktree', local.wt], { encoding: 'utf8', env: withCalls(local), cwd: local.wt, timeout: 60000 });
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(local.log(), /^ios-build local$/m);
+	local.run('down');
+	const remote = lane({ platform: 'ios', mobile: build });
+	fs.writeFileSync(
+		path.join(remote.wt, '.dev-factory/env.json'),
+		JSON.stringify({ project: '', mode: 'remote', device: true, remote: { env: 'staging' } }),
+	);
+	const rr = spawnSync('bash', [MOBILE, 'up', '--worktree', remote.wt], {
+		encoding: 'utf8',
+		env: withCalls(remote),
+		cwd: remote.wt,
+		timeout: 60000,
+	});
+	assert.equal(rr.status, 0, rr.stderr);
+	assert.match(remote.log(), /^ios-build staging$/m);
+	remote.run('down');
+});
+
+test('the emulator starts with -gpu host unless DF_EMULATOR_GPU says otherwise', () => {
+	const host = lane({ platform: 'android' });
+	assert.equal(host.run('up').status, 0);
+	assert.match(host.log(), /emulator -avd Pixel_API_34 .*-gpu host/);
+	host.run('down');
+	const other = lane({ platform: 'android', env: { DF_EMULATOR_GPU: 'swiftshader_indirect' } });
+	assert.equal(other.run('up').status, 0);
+	assert.match(other.log(), /emulator -avd Pixel_API_34 .*-gpu swiftshader_indirect/);
+	assert.doesNotMatch(other.log(), /-gpu host/);
+	other.run('down');
+	const bad = lane({ platform: 'android', env: { DF_EMULATOR_GPU: 'host; touch /tmp/x' } });
+	const r = bad.run('up');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /DF_EMULATOR_GPU/);
+});

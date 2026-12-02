@@ -30,7 +30,8 @@
 #   Android  a headless emulator (AVD named by DF_DEVICE_NAME or mobile.androidAvd), reused when it is running; `adb reverse` for
 #            Metro and mobile.androidReversePorts; no pods; mobile.androidBuild
 #
-# Exit codes: 0 ok, 1 failure, 75 refused (Metro port held by something this script did not start).
+# Exit codes: 0 ok, 1 failure, 75 refused (Metro port held by something this script did not start), 78 the native build failed
+# (the machine or the build settings, not the ticket: the pass blocks the task at once).
 set -uo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STATE_DIR="${DF_STATE_DIR:-$HOME/.dev-factory}"
@@ -100,6 +101,7 @@ pick_metro_port() {
 }
 
 case "${DF_MOBILE_PLATFORM:-}" in ''|ios|android) ;; *) die "DF_MOBILE_PLATFORM must be ios or android (got '${DF_MOBILE_PLATFORM}')" ;; esac
+printf '%s' "${DF_EMULATOR_GPU:-host}" | grep -Eq '^[a-z_]+$' || die "DF_EMULATOR_GPU must be an emulator -gpu mode such as host, auto or swiftshader_indirect"
 PLATFORM="$(node "$SELF_DIR/mobile-platform.mjs" resolve --worktree "$WORKTREE" 2>/dev/null)"; PLATFORM="${PLATFORM:-ios}"
 case "$PLATFORM" in ios|android) ;; *) die "platform must be ios or android (got '$PLATFORM')" ;; esac
 
@@ -170,6 +172,9 @@ avd_name() {
   [ -n "$n" ] || n="$("$(emulator_bin)" -list-avds 2>/dev/null | head -1 | tr -d '\r')"
   printf '%s' "$n"
 }
+# The emulator renders with this Mac's GPU (-gpu host): the software renderer it may pick headless is slow enough to time out
+# Maestro. DF_EMULATOR_GPU names another mode (auto, swiftshader_indirect, ...).
+EMULATOR_GPU="${DF_EMULATOR_GPU:-host}"
 emulator_serials() { adb_ devices 2>/dev/null | awk '/^emulator-[0-9]+[ \t]+device/{print $1}'; }
 serial_avd() { adb_ -s "$1" emu avd name 2>/dev/null | head -1 | tr -d '\r'; }
 running_serial_for() { local s; for s in $(emulator_serials); do [ "$(serial_avd "$s")" = "$1" ] && { printf '%s' "$s"; return 0; }; done; return 1; }
@@ -187,8 +192,8 @@ android_device() {
   done
   [ -x "$(emulator_bin)" ] || die "emulator not found: set ANDROID_SDK_ROOT (looked in $(emulator_bin))"
   before=" $(emulator_serials | tr '\n' ' ') "
-  log "booting emulator $avd (headless${extra:+, a further read-only instance})"
-  nohup "$(emulator_bin)" -avd "$avd" -no-window -no-audio -no-boot-anim -no-snapshot-save $extra > "$RUN_DIR/emulator.log" 2>&1 &
+  log "booting emulator $avd (headless, -gpu $EMULATOR_GPU${extra:+, a further read-only instance})"
+  nohup "$(emulator_bin)" -avd "$avd" -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu "$EMULATOR_GPU" $extra > "$RUN_DIR/emulator.log" 2>&1 &
   pid=$!; echo "$pid" > "$RUN_DIR/emulator.pid"
   end=$((SECONDS + ${DF_EMULATOR_BOOT_TIMEOUT:-300}))
   serial=""
@@ -217,9 +222,18 @@ native_hash() {
   ( cd "$APP" && for g in $(node -e 'for (const p of JSON.parse(process.argv[1]||"[]")) console.log(p)' "$(cfg $key)"); do cat $g 2>/dev/null; done
     if [ "$PLATFORM" = ios ]; then xcodebuild -version 2>/dev/null; fi ) | shasum -a 256 | cut -c1-16
 }
-# a configured command with {port}, {udid}, {serial} and {apiBaseUrl} filled in; empty when not configured
-API_BASE=""
-mobile_cmd() { local c; c="$(cfg "$1")"; c="${c//\{port\}/$METRO_PORT}"; c="${c//\{udid\}/${udid:-}}"; c="${c//\{apiBaseUrl\}/$API_BASE}"; echo "${c//\{serial\}/${serial:-}}"; }
+# a configured command with {port}, {udid}, {serial}, {apiBaseUrl} and {environment} filled in; empty when not configured
+API_BASE=""; ENV_NAME=local
+mobile_cmd() { local c; c="$(cfg "$1")"; c="${c//\{port\}/$METRO_PORT}"; c="${c//\{udid\}/${udid:-}}"; c="${c//\{apiBaseUrl\}/$API_BASE}"; c="${c//\{environment\}/$ENV_NAME}"; echo "${c//\{serial\}/${serial:-}}"; }
+
+# {environment}: the name of the deployed environment a remote run walks against (env.json remote.env), else local. It goes into
+# shell commands and env.json is the run's to write, so only a name of letters, digits, - and _ is accepted.
+resolve_env_name() {
+  local n; n="$(ENV_JSON="$ENV_JSON" node -e 'try{const j=JSON.parse(require("fs").readFileSync(process.env.ENV_JSON,"utf8"));process.stdout.write(String(j.mode==="remote"?j.remote?.env??"":""))}catch(e){}')"
+  [ -n "$n" ] || return 0
+  printf '%s' "$n" | grep -Eq '^[A-Za-z0-9_-]+$' || die "the remote environment env.json names ($(printf '%s' "$n" | tr -cd '[:alnum:]_-' | cut -c1-40)) is not a plain name"
+  ENV_NAME="$n"
+}
 
 # The address the app's API is reached at on a direct stack, read from env.json, which the run can write: it goes into shell commands,
 # so only a plain http(s) address (letters, digits, dots, hyphens, a port and a simple path) is accepted.
@@ -280,6 +294,7 @@ do_up() {
   [ -n "$(cfg appDir)" ] || die "mobile.appDir is not configured, the device lane is disabled"
   [ -d "$APP" ] || die "missing $APP"
   resolve_api_base
+  resolve_env_name
 
   # a start that fails gives its claims back, so the next run does not wait out the grace period for nothing
   trap 'stop_proxies; release_claims' EXIT
@@ -347,7 +362,8 @@ do_up() {
   if [ -z "$step" ]; then :
   elif [ ! -f "$stamp" ] || [ "${DF_FORCE_NATIVE_BUILD:-0}" = 1 ] || { has_app_id && ! app_installed; }; then
     log "native inputs changed (or first run on this device): building and installing the app"
-    bash -c "$step" >&2 || die "native build failed"
+    # a native build that fails is the factory's machine or settings, not the ticket: 78 tells the pass to block at once
+    bash -c "$step" >&2 || { rc=$?; log "native build failed (exit $rc): a problem with this machine's toolchain or the build settings, not the ticket's code"; exit 78; }
     mkdir -p "$MACHINE_DIR"; touch "$stamp"
   else log "native build skipped (inputs unchanged)"; fi
 
@@ -380,14 +396,50 @@ stop_proxies() {
   return 0
 }
 
+# descendants PID: every process below PID, children before their own children (pgrep -P, one level at a time)
+descendants() {
+  local p kids
+  kids="$(pgrep -P "$1" 2>/dev/null)"
+  for p in $kids; do echo "$p"; descendants "$p"; done
+}
+
+# The port Metro had: what env.json recorded for this run's device, else the port this run would pick.
+recorded_metro_port() {
+  local p; p="$(ENV_JSON="$ENV_JSON" node -e 'try{const j=JSON.parse(require("fs").readFileSync(process.env.ENV_JSON,"utf8"));process.stdout.write(String(j.device?.metroPort??""))}catch(e){}')"
+  case "$p" in ''|*[!0-9]*) printf '%s' "$METRO_PORT" ;; *) printf '%s' "$p" ;; esac
+}
+
+# A process still listening on Metro's port after the tree is gone (a server that left its parent) is stopped only when its working
+# folder is inside this worktree: a listener working anywhere else is not this run's, and is left alone.
+sweep_metro_port() {
+  local port="$1" pid cwd
+  for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null); do
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    case "$cwd" in
+      "$WORKTREE"|"$WORKTREE"/*) kill "$pid" 2>/dev/null && log "stopped pid $pid, still listening on $port from this worktree" ;;
+      *) log "port $port is held by pid $pid working in ${cwd:-an unknown folder}, outside this worktree: left alone" ;;
+    esac
+  done
+}
+
 do_down() {
   stop_proxies
   release_claims
+  local port; port="$(recorded_metro_port)"
   if [ -f "$metro_pid_file" ]; then
-    local pid; pid="$(cat "$metro_pid_file")"
-    kill "$pid" 2>/dev/null; pkill -P "$pid" 2>/dev/null
+    local pid tree; pid="$(cat "$metro_pid_file")"
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        # the whole tree: a package manager's script runs Metro as a grandchild, which keeps the port when only its parent is stopped
+        tree="$(descendants "$pid")"
+        kill "$pid" $tree 2>/dev/null ;;
+    esac
     rm -f "$metro_pid_file"; log "stopped Metro"
   fi
+  sweep_metro_port "$port"
+  return 0
 }
 
 case "$cmd" in
