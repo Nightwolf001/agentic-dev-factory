@@ -83,6 +83,23 @@ test('an empty list when nothing exists, and when the worktree or base cannot be
 	assert.deepEqual(progressLines({ worktree: root, base: 'origin/develop' }), [], 'a broken run record is skipped');
 });
 
+// A verdict from an older head says nothing about what the branch holds now.
+test('the QA verdict is reported only for a run at HEAD; a run record without a head is taken as it is', () => {
+	const root = repo(['c1']);
+	const head = g(root, 'rev-parse', 'HEAD');
+	write(root, '.dev-factory/qa/run-1.json', { run: 1, head, cases: [{ status: 'pass' }], verdict: 'pass' });
+	assert.deepEqual(progressLines({ worktree: root, base: 'origin/develop' }), ['c1', 'QA: 1 case(s), pass']);
+	write(root, '.dev-factory/qa/run-2.json', { run: 2, head: 'f'.repeat(40), cases: [{ status: 'pass' }], verdict: 'pass' });
+	assert.deepEqual(progressLines({ worktree: root, base: 'origin/develop' }), ['c1', 'QA: not run at this head']);
+});
+
+test('a base that looks like an option is a revision to git log, never an option', () => {
+	const root = repo(['c1']);
+	const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-progress-out-')), 'written');
+	assert.deepEqual(progressLines({ worktree: root, base: `--output=${out}` }), []);
+	assert.equal(fs.existsSync(`${out}..HEAD`), false, 'git log did not take --output');
+});
+
 test('the CLI prints one line each, ready for --progress-file', () => {
 	const root = repo(['c1']);
 	const r = spawnSync(process.execPath, [SCRIPT, '--worktree', root, '--base', 'origin/develop'], { encoding: 'utf8' });

@@ -5,7 +5,8 @@
 //
 // The lines, in order:
 //   up to 5 commit subjects on the branch since the base, newest first
-//   QA: <n> case(s), <verdict>                    from the newest .dev-factory/qa/run-<n>.json (verdict open while it is unfinished)
+//   QA: <n> case(s), <verdict>                    from the newest .dev-factory/qa/run-<n>.json (verdict open while it is unfinished),
+//                                                 or QA: not run at this head when that run names another head
 //   Review: spec <state>, standards <state>       from the newest record of each axis in .dev-factory/review/, when any exists
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -32,7 +33,10 @@ const list = (dir) => {
 };
 
 function commits(worktree, base) {
-	const r = spawnSync('git', ['-C', worktree, 'log', '--format=%s', '-n', String(MAX_COMMITS), `${base}..HEAD`], { encoding: 'utf8' });
+	// --end-of-options: a base that starts with -- is a revision, never an option such as --output
+	const r = spawnSync('git', ['-C', worktree, 'log', '--format=%s', '-n', String(MAX_COMMITS), '--end-of-options', `${base}..HEAD`], {
+		encoding: 'utf8',
+	});
 	return r.status === 0 ? r.stdout.split('\n').filter((l) => l.trim()) : [];
 }
 
@@ -44,6 +48,11 @@ function qa(worktree) {
 		.sort((a, b) => Number(b[1]) - Number(a[1]))[0];
 	const m = newest && readJson(path.join(dir, newest[0]));
 	if (!m) return [];
+	// a verdict from an older head says nothing about what the branch holds now
+	if (m.head) {
+		const r = spawnSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+		if (r.status !== 0 || r.stdout.trim() !== m.head) return ['QA: not run at this head'];
+	}
 	const n = Array.isArray(m.cases) ? m.cases.length : 0;
 	const verdict = m.verdict ? String(m.verdict).replace(/_/g, ' ') : 'open';
 	return [`QA: ${n} case(s), ${verdict}`];

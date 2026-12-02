@@ -225,9 +225,24 @@ test('the blocked path passes the decision as --ask and the progress lines as --
 	const tick = read('tick.md');
 	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
 	assert.doesNotMatch(section6, /Decision needed: <decision>/, 'the decision is not glued onto the headline, where it would be cut');
-	assert.match(section6, /--text "<reason>" --ask "<decision>"/);
+	assert.match(section6, /--text "<reason>" --ask-file <decision file>/);
 	assert.match(section6, /progress-lib\.mjs" --worktree <worktree> --base origin\/<base>/);
 	assert.match(section6, /--progress-file <progress file>/);
+});
+
+// An agent's final message can hold backticks and $(...): pasted into a shell command they run, or the guard refuses the command.
+// The decision goes through a file, and a quoted final message is only its tail, so the comment stays within the trackers' limits.
+test('the decision reaches comment.mjs and tasks.mjs through a file, never as a shell argument', () => {
+	const tick = read('tick.md');
+	assert.doesNotMatch(tick, /--ask "<decision>"/);
+	assert.doesNotMatch(tick, /--decision D\b/);
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(section6, /write the decision to a temp file/i);
+	assert.match(section6, /tasks\.mjs block <KEY> --reason R --decision-file <decision file>/);
+	assert.match(section6, /compose --format html [^`]*--ask-file <decision file>/);
+	assert.match(section6, /last 1,500 characters/);
+	const para = tick.split('\n').find((l) => /returns with no hand-off/.test(l));
+	assert.match(para, /last 1,500 characters of its final message/);
 });
 
 // An agent can end its turn without a hand-off file and without the gate holding it (a hook timeout, a crash): the pass checks

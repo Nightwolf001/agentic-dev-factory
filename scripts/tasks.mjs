@@ -10,9 +10,10 @@
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
 //   tasks.mjs label  KEY --add NAME | --remove NAME
 //   tasks.mjs link   KEY [--branch NAME|URL] [--pr URL] [--qa-verdict pass|fail|not applicable] [--evidence F,F]   record where the work is
-//   tasks.mjs block  KEY --reason R --decision D [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
+//   tasks.mjs block  KEY --reason R --decision D|--decision-file F [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
 //                    label it blocked (and, for a question, with the question label), comment, return it to ready. The reason is the
-//                    headline (cut at 280), the decision its own line (never cut), the progress file's lines go under Done so far
+//                    headline (cut at 280, "blocked" when missing), the decision its own line (whole, within the comment bound of
+//                    comment-lib.mjs), the progress file's lines go under Done so far. Nothing changes when a file cannot be read
 //   tasks.mjs unblock KEY                                                                   remove the blocked and question labels
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
 //   tasks.mjs init                                                                          create the labels or the folder
@@ -119,29 +120,39 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'block': {
 			// a question waits for a person's answer (and carries the question label, so it is not counted as a failure and a reply
 			// wakes it); --kind factory is a block the factory cannot get past by being told something
+			// Everything that can fail (the files, composing) happens before the first label goes on: a label without its comment
+			// tells the person nothing. A missing --reason is not a reason to leave the task unblocked, so it reads "blocked".
 			const key = a._[0];
 			const kind = a.kind === 'factory' ? 'factory' : 'question';
+			if (typeof a.decision === 'string' && typeof a['decision-file'] === 'string')
+				throw Object.assign(new Error('give --decision or --decision-file, not both'), { code: 3 });
+			// --decision-file: the decision as it is, so backticks and $(...) in an agent's words never pass through a shell
+			const ask =
+				typeof a['decision-file'] === 'string'
+					? fs.readFileSync(a['decision-file'], 'utf8')
+					: typeof a.decision === 'string'
+						? a.decision
+						: '';
+			const progress =
+				typeof a['progress-file'] === 'string'
+					? fs
+							.readFileSync(a['progress-file'], 'utf8')
+							.split(/\r?\n/)
+							.map((l) => l.trim())
+							.filter(Boolean)
+					: [];
+			const people = typeof src.people === 'function' ? await src.people(key).catch(() => ({})) : {};
+			const body = compose({
+				kind,
+				text: typeof a.reason === 'string' && a.reason.trim() ? a.reason : 'blocked',
+				ask,
+				progress,
+				assignee: typeof a.assignee === 'string' ? a.assignee : people.assignee,
+				reporter: typeof a.reporter === 'string' ? a.reporter : people.reporter,
+			});
 			await src.addLabel(key, get('tasks.blockedLabel', { config: cfg }));
 			if (kind === 'question') await src.addLabel(key, get('tasks.questionLabel', { config: cfg }));
-			const people = typeof src.people === 'function' ? await src.people(key).catch(() => ({})) : {};
-			await src.comment(
-				key,
-				compose({
-					kind,
-					text: a.reason,
-					ask: typeof a.decision === 'string' ? a.decision : '',
-					progress:
-						typeof a['progress-file'] === 'string'
-							? fs
-									.readFileSync(a['progress-file'], 'utf8')
-									.split(/\r?\n/)
-									.map((l) => l.trim())
-									.filter(Boolean)
-							: [],
-					assignee: typeof a.assignee === 'string' ? a.assignee : people.assignee,
-					reporter: typeof a.reporter === 'string' ? a.reporter : people.reporter,
-				}),
-			);
+			await src.comment(key, body);
 			await src.setState(key, 'ready');
 			return { ok: true };
 		}

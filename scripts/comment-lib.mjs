@@ -6,7 +6,7 @@
 //   @assignee @reporter                          <- who is asked (assignee first, then reporter, nobody twice)
 //
 //   One paragraph of at most 280 characters.     <- what happened or what is asked, in plain words
-//   Decision needed: <the ask, whole>            <- a block's question, on its own line and never cut (optional)
+//   Decision needed: <the ask, whole>            <- a block's question, on its own line, cut only past MAX_COMMENT (optional)
 //
 //   Done so far:                                 <- what the run got done before it stopped (optional)
 //   - <one line each>
@@ -62,27 +62,71 @@ export function markerLine(kind, detail = '') {
 	return `${MARK} ${MARKER[kind]}${d ? (kind === 'question' || kind === 'factory' ? ` ${d}` : `: ${d}`) : ''}`.replace(/: $/, '');
 }
 
-// A block's ask is what the person has to answer, so it is never cut: a question missing its last options cannot be answered. It
-// is defanged and kept to one line like the headline. Progress lines are short facts (commit subjects, the QA and review state),
-// each one line and cut like a paragraph of its own.
+// A block's ask is what the person has to answer, so it is not cut for length like the headline: a question missing its last
+// options cannot be answered. It is defanged and kept to one line like the headline. Progress lines are short facts (commit
+// subjects, the QA and review state), each one line and cut like a paragraph of its own.
+//
+// Two guards on what came from outside. A bare @name in the ask or a progress line (a commit subject such as "Bump @types/node")
+// would ping whoever owns that name, so it is shown as code: backticks in text, <code> in HTML, a code mark in ADF. Only the tag
+// line notifies anyone. And a whole comment is never longer than MAX_COMMENT, below GitHub's 65,536 and Jira's 32,767 character
+// limits, because a tracker refuses a longer one and the person then gets nothing: the progress lines go first, last line first,
+// then the ask is cut with a note that says how many characters are missing.
+export const MAX_COMMENT = 30000;
 const MAX_PROGRESS_LINE = 200;
-const askLine = (ask) => {
-	const t = oneLine(ask);
-	return t ? `Decision needed: ${t}` : '';
-};
-const progressList = (progress) =>
-	(Array.isArray(progress) ? progress : [])
-		.map((l) => paragraph(l, MAX_PROGRESS_LINE))
-		.filter(Boolean)
-		.map((l) => `- ${l}`);
+const ASK_PREFIX = 'Decision needed: ';
+const MENTION = /(?<![\w`])@[A-Za-z0-9](?:[\w-]|[./](?=\w))*/g;
+
+// text -> [{ text, mention }] in order, a mention being a bare @name
+function segments(text) {
+	const out = [];
+	let at = 0;
+	for (const m of text.matchAll(MENTION)) {
+		if (m.index > at) out.push({ text: text.slice(at, m.index), mention: false });
+		out.push({ text: m[0], mention: true });
+		at = m.index + m[0].length;
+	}
+	if (at < text.length) out.push({ text: text.slice(at), mention: false });
+	return out;
+}
+const quietText = (t) =>
+	segments(t)
+		.map((s) => (s.mention ? `\`${s.text}\`` : s.text))
+		.join('');
+
+const progressItems = (progress) => (Array.isArray(progress) ? progress : []).map((l) => paragraph(l, MAX_PROGRESS_LINE)).filter(Boolean);
+
+// The ask and progress lines that fit: render(ask, items) is the whole comment and size(rendered) its length in the tracker.
+function fit(ask, items, size) {
+	let kept = [...items];
+	while (kept.length && size(ask, kept) > MAX_COMMENT) kept = kept.slice(0, -1);
+	let over = size(ask, kept) - MAX_COMMENT;
+	if (over <= 0 || !ask) return { ask, items: kept };
+	let keep = ask.length;
+	let cut = ask;
+	while (over > 0 && keep > 0) {
+		keep = Math.max(0, keep - over);
+		cut = `${ask.slice(0, keep)} (cut: ${ask.length - keep} more characters)`;
+		over = size(cut, kept) - MAX_COMMENT;
+	}
+	return { ask: cut, items: kept };
+}
 
 export function compose({ kind, text, ask = '', progress = [], detail = '', assignee = null, reporter = null }) {
 	const tags = tagLine(assignee, reporter);
 	const body = paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
-	const head = [body, askLine(ask)].filter(Boolean).join('\n');
-	const done = progressList(progress);
-	return [tags, head, done.length ? ['Done so far:', ...done].join('\n') : '', markerLine(kind, detail)].filter(Boolean).join('\n\n');
+	const marker = markerLine(kind, detail);
+	const render = (a, items) =>
+		[
+			tags,
+			[body, a ? ASK_PREFIX + quietText(a) : ''].filter(Boolean).join('\n'),
+			items.length ? ['Done so far:', ...items.map((l) => `- ${quietText(l)}`)].join('\n') : '',
+			marker,
+		]
+			.filter(Boolean)
+			.join('\n\n');
+	const f = fit(oneLine(ask), progressItems(progress), (a, items) => render(a, items).length);
+	return render(f.ask, f.items);
 }
 
 // The same comment as an Atlassian Document Format document, with real mention nodes for the people tagged. A wiki token such as
@@ -99,14 +143,31 @@ export function composeAdf({ kind, text, ask = '', progress = [], detail = '', p
 		if (mentions.length) mentions.push({ type: 'text', text: ' ' });
 		mentions.push({ type: 'mention', attrs: { id: p.id, text: `@${p.name ?? p.id}` } });
 	}
-	const content = [];
-	if (mentions.length) content.push({ type: 'paragraph', content: mentions });
-	content.push({ type: 'paragraph', content: [{ type: 'text', text: body }] });
-	if (askLine(ask)) content.push({ type: 'paragraph', content: [{ type: 'text', text: askLine(ask) }] });
-	const done = progressList(progress);
-	if (done.length) content.push({ type: 'paragraph', content: [{ type: 'text', text: ['Done so far:', ...done].join('\n') }] });
-	content.push({ type: 'paragraph', content: [{ type: 'text', text: markerLine(kind, detail) }] });
-	return { version: 1, type: 'doc', content };
+	const marker = markerLine(kind, detail);
+	// a bare @name becomes a text node with a code mark; the prefix joins the plain text that follows it
+	const quiet = (prefix, t) => {
+		const segs = segments(t);
+		if (segs[0] && !segs[0].mention) segs[0] = { text: prefix + segs[0].text, mention: false };
+		else segs.unshift({ text: prefix, mention: false });
+		return segs.map((s) => (s.mention ? { type: 'text', text: s.text, marks: [{ type: 'code' }] } : { type: 'text', text: s.text }));
+	};
+	const render = (a, items) => {
+		const content = [];
+		if (mentions.length) content.push({ type: 'paragraph', content: mentions });
+		content.push({ type: 'paragraph', content: [{ type: 'text', text: body }] });
+		if (a) content.push({ type: 'paragraph', content: quiet(ASK_PREFIX, a) });
+		// one line each, separated by hardBreak nodes as textToAdf writes them: a newline inside a text node is not a line break
+		if (items.length)
+			content.push({
+				type: 'paragraph',
+				content: [{ type: 'text', text: 'Done so far:' }, ...items.flatMap((l) => [{ type: 'hardBreak' }, ...quiet('- ', l)])],
+			});
+		content.push({ type: 'paragraph', content: [{ type: 'text', text: marker }] });
+		return { version: 1, type: 'doc', content };
+	};
+	const textLength = (doc) => doc.content.reduce((n, p) => n + p.content.reduce((m, x) => m + (x.text ?? ' ').length, 0) + 2, 0);
+	const f = fit(oneLine(ask), progressItems(progress), (a, items) => textLength(render(a, items)));
+	return render(f.ask, f.items);
 }
 
 const escapeHtml = (t) =>
@@ -131,14 +192,22 @@ export function composeHtml({ kind, text, ask = '', progress = [], detail = '', 
 		seen.add(p.id);
 		mentions.push(`<span data-type="mention" data-user-id="${escapeHtml(p.id)}">@${escapeHtml(p.name ?? p.id)}</span>`);
 	}
-	const parts = [];
-	if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
-	parts.push(`<p>${escapeHtml(body)}</p>`);
-	if (askLine(ask)) parts.push(`<p>${escapeHtml(askLine(ask))}</p>`);
-	const done = progressList(progress);
-	if (done.length) parts.push(`<p>${['Done so far:', ...done].map(escapeHtml).join('<br>')}</p>`);
-	parts.push(`<p>${escapeHtml(markerLine(kind, detail))}</p>`);
-	return parts.join('');
+	const marker = markerLine(kind, detail);
+	const quiet = (t) =>
+		segments(t)
+			.map((s) => (s.mention ? `<code>${escapeHtml(s.text)}</code>` : escapeHtml(s.text)))
+			.join('');
+	const render = (a, items) => {
+		const parts = [];
+		if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
+		parts.push(`<p>${escapeHtml(body)}</p>`);
+		if (a) parts.push(`<p>${escapeHtml(ASK_PREFIX)}${quiet(a)}</p>`);
+		if (items.length) parts.push(`<p>${['Done so far:', ...items.map((l) => `- ${quiet(l)}`)].join('<br>')}</p>`);
+		parts.push(`<p>${escapeHtml(marker)}</p>`);
+		return parts.join('');
+	};
+	const f = fit(oneLine(ask), progressItems(progress), (a, items) => render(a, items).length);
+	return render(f.ask, f.items);
 }
 
 // ---- reading comments back ----
