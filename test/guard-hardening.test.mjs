@@ -655,3 +655,30 @@ test("a factory agent still runs its own project's compose, volumes and clean-up
 	// the scheduler tears down any run
 	for (const c of ['docker compose -p df-app-2 down -v', `node ${cleanup} --worktree ${f.two}`]) allowedHook(bashHook(f.env, f.repo, {}, c), c);
 });
+
+// ---- gh host and token ----
+
+test('a factory agent does not set the gh host, token, config folder or repository for a command', () => {
+	const f = fixture();
+	const b = bound(f);
+	const GH_WHY = /GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else/;
+	for (const c of [
+		'GH_HOST=other gh pr view 1',
+		'env GH_TOKEN=x gh api user',
+		'GITHUB_TOKEN=x gh pr list',
+		'GH_CONFIG_DIR=/tmp gh pr list',
+		'GH_ENTERPRISE_TOKEN=x gh pr list',
+		'GH_REPO=someone/else gh pr list',
+		'export GH_HOST=x; gh pr view',
+		'declare -x GH_TOKEN=x; gh pr view',
+		'GH_HOST+=x gh pr view',
+		'read GH_HOST <<< x; gh pr view',
+		'printf -v GH_TOKEN x; gh pr view',
+		'(GH_HOST=x; gh pr view 1)',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), GH_WHY, c);
+	for (const c of ['gh pr view 1', 'gh pr list --json number', 'grep -rn GH_TOKEN docs', 'echo "$GH_HOST"', 'MY_GH_HOST_NAME=x true'])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the scheduler may still set them
+	allowedHook(bashHook(f.env, f.repo, {}, 'GH_HOST=other gh pr view 1'), 'scheduler');
+});

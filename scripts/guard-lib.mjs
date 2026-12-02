@@ -298,6 +298,10 @@ const AGENT_MARK = /co-authored-by|noreply@anthropic\.com|generated with\b.{0,40
 const PROGRAM_ENV =
 	/(^|[\s;&|(])(GIT_(SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
 const IDENTITY_ENV = /(^|\s)GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)=/;
+// variables that send gh to another host, as another account, from another configuration or at another repository: set by an
+// assignment (exported, declared or appended to) or by read and printf -v
+const GH_NAMES = 'GH_HOST|GH_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GH_CONFIG_DIR|GH_REPO';
+const GH_ENV = new RegExp(`(^|[\\s;&|(])(${GH_NAMES})\\+?=|\\b(read|printf\\s+-v)\\b[^;&|\\n]*[\\s'"](${GH_NAMES})\\b`);
 function denyAttribution(sub, rest, seg) {
 	if (sub === 'commit') {
 		if (rest.some((a) => /^--(author|reset-author|trailer)\b/.test(a)))
@@ -1438,6 +1442,11 @@ function judge(command, ctx) {
 		return {
 			deny: true,
 			reason: 'dev-factory guard: GIT_SSH_COMMAND, GIT_ASKPASS, GIT_EXTERNAL_DIFF, GIT_CONFIG_*, BASH_ENV, LD_PRELOAD and the like make a program run; a run does not set them',
+		};
+	if (FACTORY_ROLES.has(ctx.role) && GH_ENV.test(command))
+		return {
+			deny: true,
+			reason: 'dev-factory guard: GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else; a run does not set them',
 		};
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
