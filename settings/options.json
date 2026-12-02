@@ -248,6 +248,13 @@
 			"scopeHint": "project",
 			"env": "DF_MAX_OPEN_PRS"
 		},
+		"caps.maxStackedPrs": {
+			"group": "Caps and budgets",
+			"title": "Open stacked PRs at once",
+			"type": "number",
+			"scopeHint": "project",
+			"env": "DF_MAX_STACKED_PRS"
+		},
 		"caps.maxConcurrent": {
 			"group": "Caps and budgets",
 			"title": "Tasks built per pass",

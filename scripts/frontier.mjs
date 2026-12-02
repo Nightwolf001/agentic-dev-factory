@@ -87,28 +87,42 @@ const ACTION_TEXT = {
 
 // Whether a ready task whose blockers are not all done can be built on a blocker's open PR (tasks.unblockOnPr). The
 // preflight skips the scope check, which needs the ticket text: the session applies it and may still leave the task.
+// Returns { ok, token }: the token names each blocker's task state and PR head (`<key>:<state>:<headRefOid or ->`, joined
+// by commas), so a blocker that moved or changed state is a new decision for the fingerprint. A PR that cannot be read
+// counts as no PR: the task is not stacked on a guess, and the token stays the same from one pass to the next.
 async function stackable(t, deps, opts, reviewing) {
 	const blockers = [];
 	for (const b of t.blockedBy ?? []) {
 		const taskState = b.done ? 'done' : reviewing.get(b.key) ?? 'other';
-		blockers.push({
-			key: b.key,
-			done: b.done,
-			taskState,
-			pr: b.done || !['inReview', 'reviewed'].includes(taskState) ? null : await deps.prState(b.key, opts),
-		});
+		let pr = null;
+		if (!b.done && ['inReview', 'reviewed'].includes(taskState)) {
+			try {
+				pr = await deps.prState(b.key, opts);
+			} catch {
+				pr = null;
+			}
+		}
+		blockers.push({ key: b.key, done: b.done, taskState, pr });
 	}
-	return planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false }).action === 'stack';
+	const token = blockers.map((b) => `${b.key}:${b.taskState}:${b.pr?.headRefOid ?? '-'}`).join(',');
+	return { ok: planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false }).action === 'stack', token };
 }
 
 // Answers to the factory's questions, fix requests written on the ticket, and the ready queue are one decision: the pass looks at
 // them together and remembers the fingerprint of all three, so a pass that ended without acting on them (a fix pass that posted no
 // marker, an answer that needed a person's second look) is not started again for the same thing within caps.frontierRepeatHours.
-// With no answers and no fix requests the fingerprint is the ready queue's alone, which is what older versions stored, so a
-// fingerprint written before this existed is still read.
-export function decisionFingerprint({ queue, answers = [], fixes = [] }) {
-	if (!answers.length && !fixes.length) return queue;
-	const rows = [`q|${queue}`, ...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`), ...fixes.map((f) => `f|${f.key}|${f.id}`)].sort();
+// A stacked task also carries its blockers' states and heads, so a blocker that moved is a new decision. With none of
+// these the fingerprint is the ready queue's alone, which is what older versions stored, so a fingerprint written before
+// this existed is still read.
+export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [] }) {
+	if (!answers.length && !fixes.length && !stacks.length && !steps.length) return queue;
+	const rows = [
+		`q|${queue}`,
+		...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`),
+		...fixes.map((f) => `f|${f.key}|${f.id}`),
+		...stacks.map((x) => `s|${x.key}|${x.token}`),
+		...steps.map((x) => `st|${x.key}|${x.action}|${x.token}`),
+	].sort();
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
 
@@ -128,18 +142,38 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	const strays = await deps.list({ states: ['inProgress'], staleMinutes: stall });
 	if (strays.length) return { run: true, reason: `${strays.length} orphaned in-progress task(s)` };
 	const fixes = [];
+	// A stack step (retarget, restack, abandoned) is part of the decision, with the blocker's head (or merge commit) and
+	// the dependent's head it was started for: a pass that ended without finishing it is not paid for again until one of
+	// them moves or the repeat window passes. Every step is one row of the one fingerprint the state keeps, so two stuck
+	// steps do not take turns starting a pass each.
+	const steps = [];
+	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
+	const stepToken = (pr) => `${pr.stack?.headRefOid ?? pr.stack?.mergeOid ?? '-'}:${pr.headRefOid ?? '-'}`;
 	for (const t of await deps.list({ states: ['inReview'] })) {
 		const pr = await deps.prState(t.key, opts);
 		const action = prNeedsAction(pr, opts);
+		if (STACK_STEPS.includes(action)) {
+			steps.push({ key: t.key, action, token: stepToken(pr) });
+			continue;
+		}
 		if (action) return { run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` };
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
 	}
-	// reviewed is the people's stage unless a merge into a later branch is what finishes a task
-	if (opts.doneOn) {
+	// reviewed is the people's stage unless a merge into a later branch is what finishes a task, or its PR is stacked and
+	// its blocker moved: an approved dependent is retargeted all the same
+	if (opts.doneOn || opts.enabled) {
 		for (const t of await deps.list({ states: ['reviewed'] })) {
-			if (prNeedsAction(await deps.prState(t.key, opts), opts) === 'done') return { run: true, reason: `${t.key} reached ${opts.doneOn}` };
+			let pr;
+			try {
+				pr = await deps.prState(t.key, opts);
+			} catch {
+				continue; // an approved PR that cannot be read this time is looked at again next pass
+			}
+			const action = prNeedsAction(pr, opts);
+			if (STACK_STEPS.includes(action)) steps.push({ key: t.key, action, token: stepToken(pr) });
+			else if (opts.doneOn && action === 'done') return { run: true, reason: `${t.key} reached ${opts.doneOn}` };
 		}
 	}
 	// a person answered a question the factory asked
@@ -155,10 +189,22 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (opts.enabled && ready.some((t) => !isBuildable(t)))
 		for (const state of ['inReview', 'reviewed']) for (const t of await deps.list({ states: [state] })) reviewing.set(t.key, state);
 	const frontier = [];
-	for (const t of ready) if (isBuildable(t) || (opts.enabled && (await stackable(t, deps, opts, reviewing)))) frontier.push(t);
-	if (!frontier.length && !answers.length && !fixes.length) return { run: false, reason: 'frontier empty' };
-	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes });
+	const stacks = [];
+	for (const t of ready) {
+		if (isBuildable(t)) {
+			frontier.push(t);
+			continue;
+		}
+		const s = opts.enabled ? await stackable(t, deps, opts, reviewing) : null;
+		if (s?.ok) {
+			frontier.push(t);
+			stacks.push({ key: t.key, token: s.token });
+		}
+	}
+	if (!frontier.length && !answers.length && !fixes.length && !steps.length) return { run: false, reason: 'frontier empty' };
+	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps });
 	const parts = [
+		steps.length && `${steps.length} stack step(s) (${steps.map((x) => `${x.key} PR ${ACTION_TEXT[x.action]}`).join(', ')})`,
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
 		fixes.length && `${fixes.length} fix request(s) on the ticket (${fixes.map((f) => f.key).join(', ')})`,
 		frontier.length && `${frontier.length} claimable task(s)`,
@@ -166,7 +212,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
 		return {
 			run: false,
-			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
+			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
 		};
 	}
 	return { run: true, reason: parts.join('; '), fingerprint: fp };
@@ -209,6 +255,8 @@ function readStack(pr, run) {
 		branch: note.branch,
 		state: parent.state,
 		baseRefName: parent.baseRefName,
+		headRefOid: parent.headRefOid,
+		mergeOid: parent.mergeCommit?.oid,
 		containsHead: parent.state === 'OPEN' ? contains(parent.headRefOid) : true,
 		containsMerge: parent.state === 'MERGED' ? contains(parent.mergeCommit?.oid) : false,
 	};
@@ -280,6 +328,7 @@ export function prStateFor(
 	return {
 		number: pr.number ?? Number(number),
 		headRefName: pr.headRefName,
+		headRefOid: pr.headRefOid,
 		onOrigin: pr.state === 'OPEN' && pr.isCrossRepository !== true,
 		stack,
 		chain,

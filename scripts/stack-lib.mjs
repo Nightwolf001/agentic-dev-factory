@@ -1,13 +1,14 @@
 // Stacked PRs: building a task whose blockers are not done yet, on top of the branch of a blocker that already has
 // an open PR. Everything here is a pure decision over data the caller gathered (planStack, stackAction) except
-// syncBranch, which only merges. No function here pushes, rebases or resolves a conflict.
+// syncBranch (which only merges) and pushBranch (which only pushes the checked-out branch, never forced, never a
+// protected one). No function here rebases or resolves a conflict.
 //
 // Vocabulary: the blocker is the task being built on; its PR is the stack base; the dependent is the task built on it.
 // A PR carries one line (stackNote) naming the PR it was stacked on, which is how every later pass finds the stack.
 import { execFileSync } from 'node:child_process';
 import { get } from './config.mjs';
 import { normaliseRef, parseBlockedBy } from './sources/common.mjs';
-import { parseBase } from './worktree.mjs';
+import { parseBase, validName } from './worktree.mjs';
 
 export const DEFAULT_MAX_DEPTH = 3;
 
@@ -133,4 +134,45 @@ export function syncBranch({ repo, ref, fetch = true }) {
 		}
 		return { status: 'conflict', files };
 	}
+}
+
+// The guard's protected branches (guard-lib.mjs) and trunk; `also` adds the repository's own (protectedFrom).
+const PROTECTED = new Set(['main', 'master', 'develop', 'preprod', 'trunk']);
+
+// The branches a repository's configuration treats as shared: its base branch and the branches a merge into marks a
+// task reviewed or done. None of them is a ticket branch, so the factory never pushes one.
+export function protectedFrom(cfg) {
+	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto].filter((b) => typeof b === 'string' && b);
+}
+
+// The checked-out branch, when it is one the factory may push: not detached, a usable name, not a trunk, release or
+// configured shared branch. Throws otherwise, so a caller asks before it merges anything.
+export function pushableBranch({ repo, also = [] }) {
+	let branch;
+	try {
+		branch = git(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+	} catch {
+		throw new Error('HEAD is detached: there is no branch to push');
+	}
+	if (!validName(branch)) throw new Error(`'${branch}' is not a usable branch name`);
+	if (PROTECTED.has(branch) || also.includes(branch) || branch.startsWith('release/'))
+		throw new Error(`branch ${branch} is protected: the factory does not push it`);
+	return branch;
+}
+
+// Pushes the checked-out branch to the branch of the same name on origin: a plain push, never forced, so an origin
+// that moved on makes it throw rather than lose anyone's commits. Pushes nothing when origin already has every commit.
+// This runs inside the script because a scheduled pass runs no agent that may `git push`.
+// Returns { pushed, branch }.
+export function pushBranch({ repo, also = [] }) {
+	const branch = pushableBranch({ repo, also });
+	let ahead = true;
+	try {
+		ahead = git(repo, 'rev-list', '--count', `refs/remotes/origin/${branch}..HEAD`) !== '0';
+	} catch {
+		/* origin has no such branch yet */
+	}
+	if (!ahead) return { pushed: false, branch };
+	git(repo, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
+	return { pushed: true, branch };
 }

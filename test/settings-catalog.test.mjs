@@ -117,3 +117,13 @@ test('optionCatalog returns a copy, so a caller cannot change the catalogue', ()
 	assert.equal(optionCatalog().groups.length, 16);
 	assert.ok('tasks.source' in optionCatalog().options);
 });
+
+test('caps.maxStackedPrs is an option in Caps and budgets, a number with the env DF_MAX_STACKED_PRS and a default of 10', () => {
+	const o = catalog.options['caps.maxStackedPrs'];
+	assert.ok(o, 'in settings/options.json');
+	assert.equal(o.group, 'Caps and budgets');
+	assert.equal(o.type, 'number');
+	assert.ok(o.title);
+	assert.equal(o.env, 'DF_MAX_STACKED_PRS');
+	assert.equal(dig(config, 'caps.maxStackedPrs'), 10);
+});

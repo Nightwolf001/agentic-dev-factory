@@ -20,7 +20,8 @@ import { load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 
-const VIEW_FIELDS = 'number,state,isDraft,headRefOid,headRefName,mergeStateStatus,reviewDecision,additions,deletions,body,statusCheckRollup';
+const VIEW_FIELDS =
+	'number,state,isDraft,headRefOid,headRefName,baseRefName,mergeStateStatus,reviewDecision,additions,deletions,body,statusCheckRollup';
 const THREADS_QUERY =
 	'query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved comments(first:1){nodes{author{login}}}}}}}}';
 
@@ -168,7 +169,8 @@ export async function run(argv, deps = {}) {
 			const stack = /stacked on PR #(\d+)/i.exec(String(pr.body ?? ''));
 			if (stack) {
 				try {
-					blocker = { pr: Number(stack[1]), state: JSON.parse(gh(['pr', 'view', stack[1], '--json', 'state'])).state };
+					const b = JSON.parse(gh(['pr', 'view', stack[1], '--json', 'state,baseRefName']));
+					blocker = { pr: Number(stack[1]), state: b.state, base: b.baseRefName };
 				} catch {
 					blocker = undefined;
 				}

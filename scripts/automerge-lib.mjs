@@ -9,7 +9,8 @@
 //   merge    eligible and ready: merge it at exactly this commit
 //
 // Stacked PRs and PRs with a "Decisions made without a person" section are never refused for that; they produce `notes`, and a
-// stacked PR waits until its blocker PR is merged (the caller passes the blocker's state as `blocker: { pr, state }`).
+// stacked PR waits until its blocker PR is merged and it has been retargeted onto the branch the blocker merged into (the
+// caller passes the blocker as `blocker: { pr, state, base? }`, base being the branch the blocker's PR targets).
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -89,6 +90,10 @@ export function decide(input = {}) {
 		if (state === 'OPEN') waiting.push(`its blocker PR #${m} is not merged yet`);
 		else if (state === 'CLOSED') waiting.push(`its blocker PR #${m} was closed without merging`);
 		else if (state !== 'MERGED') waiting.push(`its blocker PR #${m} state is unknown`);
+		// the blocker merged, but this PR still targets the blocker's branch: merged now it would land on a branch nobody reads.
+		// The tick retargets it onto where the blocker merged first. Both bases must be known to say so.
+		else if (b.base && pr.baseRefName && b.base !== pr.baseRefName)
+			waiting.push("its base is still the blocker's branch; the tick retargets it first");
 	}
 	if (!pr.isDraft && pr.mergeStateStatus !== 'CLEAN') waiting.push(`the merge state is ${pr.mergeStateStatus || 'unknown'}, not CLEAN`);
 	if (waiting.length > 0) return result('wait', via, waiting);
