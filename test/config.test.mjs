@@ -1350,3 +1350,13 @@ test('review.fixFailedChecks is off by default and caps.maxCiFixRounds is a posi
 			JSON.stringify(bad),
 		);
 });
+
+test('scheduler.wakeWorkflows is an empty list by default: workflow names, never the tick workflow itself', () => {
+	assert.deepEqual(load().scheduler.wakeWorkflows, []);
+	assert.deepEqual(withSetting('scheduler.wakeWorkflows', ['CI', 'E2E tests']), []);
+	for (const bad of ['CI', [''], [3], ['a\nb'], ['dev-factory tick'], ['x'.repeat(201)]])
+		assert.ok(
+			withSetting('scheduler.wakeWorkflows', bad).some((p) => p.includes('scheduler.wakeWorkflows')),
+			JSON.stringify(bad),
+		);
+});

@@ -798,6 +798,14 @@ export function validate(config, { env = process.env } = {}) {
 	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
 	const ciRounds = dig(config, 'caps.maxCiFixRounds');
 	if (ciRounds !== undefined && !(Number.isInteger(ciRounds) && ciRounds >= 1)) problems.push('caps.maxCiFixRounds must be a positive integer');
+	const wakeWorkflows = dig(config, 'scheduler.wakeWorkflows');
+	if (
+		wakeWorkflows !== undefined &&
+		!(Array.isArray(wakeWorkflows) && wakeWorkflows.every((w) => typeof w === 'string' && w.trim() && w.length <= 200 && !/[\r\n]/.test(w)))
+	)
+		problems.push('scheduler.wakeWorkflows must be a list of workflow names (one line each, at most 200 characters)');
+	else if (Array.isArray(wakeWorkflows) && wakeWorkflows.includes('dev-factory tick'))
+		problems.push("scheduler.wakeWorkflows must not name the factory's own workflow (dev-factory tick): its failures would wake it again");
 	const wake = dig(config, 'scheduler.wake');
 	if (wake !== undefined && typeof wake !== 'boolean') problems.push('scheduler.wake must be true or false');
 	const publishPartial = dig(config, 'blocked.publishPartial');

@@ -256,3 +256,13 @@ test('tasks.stackOnAnyPr is a project boolean in Tasks, off by default, with the
 	assert.equal(o.env, 'DF_STACK_ON_ANY_PR');
 	assert.equal(dig(config, 'tasks.stackOnAnyPr'), false);
 });
+
+test('scheduler.wakeWorkflows is a project list in Runtime, empty by default', () => {
+	const o = catalog.options['scheduler.wakeWorkflows'];
+	assert.ok(o, 'scheduler.wakeWorkflows in settings/options.json');
+	assert.equal(o.group, 'Runtime');
+	assert.equal(o.type, 'list');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.deepEqual(dig(config, 'scheduler.wakeWorkflows'), []);
+});

@@ -19,6 +19,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  # __WAKE_PERMISSIONS__
 jobs:
   tick:
     runs-on: ubuntu-latest
