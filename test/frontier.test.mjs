@@ -526,3 +526,48 @@ test('prStateFor reads mergeable and mergeStateStatus', () => {
 	const view = calls.find((a) => a[1] === 'view');
 	assert.match(view[view.indexOf('--json') + 1], /mergeable,mergeStateStatus|mergeStateStatus.*mergeable|mergeable.*mergeStateStatus/);
 });
+
+// ---- one unreadable PR does not stop the preflight ----
+const unreadable = (byState, prs, broken) => ({
+	...deps(byState, prs),
+	prState: async (key) => {
+		if (broken.includes(key)) throw new Error('gh: HTTP 502');
+		return prs[key] ?? null;
+	},
+});
+
+test('a task whose PR cannot be read is skipped and the rest are still decided', async () => {
+	const asked = openPr('h9', {
+		author: 'bot',
+		headCommittedAt: '2026-01-01T00:00:00Z',
+		reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }],
+	});
+	const d = await decide({
+		cfg: load(),
+		deps: unreadable({ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] }, { 'R-2': asked }, ['R-1']),
+		state: null,
+	});
+	assert.equal(d.run, true);
+	assert.match(d.reason, /R-2/);
+	assert.match(d.reason, /1 PR unreadable \(R-1\)/);
+	const ready = await decide({
+		cfg: load(),
+		deps: unreadable({ inReview: [task('R-1', { state: 'inReview' })], ready: [task('A-1')] }, {}, ['R-1']),
+		state: null,
+	});
+	assert.equal(ready.run, true, 'a claimable task still runs');
+	assert.match(ready.reason, /1 claimable task.*1 PR unreadable \(R-1\)/);
+});
+
+test('if nothing else needs a pass and a PR was unreadable, the pass does not start and the reason names it', async () => {
+	const d = await decide({ cfg: load(), deps: unreadable({ inReview: [task('R-1', { state: 'inReview' })] }, {}, ['R-1']), state: null });
+	assert.equal(d.run, false);
+	assert.match(d.reason, /1 PR unreadable \(R-1\)/);
+	const reviewed = await decide({
+		cfg: { ...load(), pr: { ...load().pr, doneOnMergeInto: 'main' } },
+		deps: unreadable({ reviewed: [task('V-1', { state: 'reviewed' })] }, {}, ['V-1']),
+		state: null,
+	});
+	assert.equal(reviewed.run, false);
+	assert.match(reviewed.reason, /1 PR unreadable \(V-1\)/);
+});

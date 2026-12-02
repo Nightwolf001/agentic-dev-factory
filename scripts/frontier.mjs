@@ -143,6 +143,18 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			return []; // comments that cannot be read are no evidence of anything: the pass does not start on a guess
 		}
 	};
+	// one PR that cannot be read (a gh hiccup, a PR deleted under the task) is skipped and named in the reason; it does not
+	// throw out of the preflight, which would start nothing for every other task. A failure of the check itself still does.
+	const unreadable = [];
+	const readPr = async (key) => {
+		try {
+			return await deps.prState(key, opts);
+		} catch {
+			unreadable.push(key);
+			return null;
+		}
+	};
+	const noted = (d) => (unreadable.length ? { ...d, reason: `${d.reason}; ${unreadable.length} PR unreadable (${unreadable.join(', ')})` } : d);
 	const strays = await deps.list({ states: ['inProgress'], staleMinutes: stall });
 	if (strays.length) return { run: true, reason: `${strays.length} orphaned in-progress task(s)` };
 	const fixes = [];
@@ -162,19 +174,19 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	};
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
 	for (const t of await deps.list({ states: ['inReview'] })) {
-		const pr = await deps.prState(t.key, opts);
+		const pr = await readPr(t.key);
 		const action = prNeedsAction(pr, opts);
 		if (STACK_STEPS.includes(action)) {
 			const step = stackStep(t.key, action, pr);
-			if (step) return step;
+			if (step) return noted(step);
 			continue;
 		}
 		if (action === 'conflict') {
 			const step = conflictStep(t.key, pr);
-			if (step) return step;
+			if (step) return noted(step);
 			continue;
 		}
-		if (action) return { run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` };
+		if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
@@ -183,12 +195,12 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// its blocker moved: an approved dependent is retargeted all the same
 	if (opts.doneOn || opts.enabled) {
 		for (const t of await deps.list({ states: ['reviewed'] })) {
-			const pr = await deps.prState(t.key, opts);
+			const pr = await readPr(t.key);
 			const action = prNeedsAction(pr, opts);
 			if (STACK_STEPS.includes(action)) {
 				const step = stackStep(t.key, action, pr);
-				if (step) return step;
-			} else if (opts.doneOn && action === 'done') return { run: true, reason: `${t.key} reached ${opts.doneOn}` };
+				if (step) return noted(step);
+			} else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
 		}
 	}
 	// a person answered a question the factory asked
@@ -216,7 +228,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			stacks.push({ key: t.key, token: s.token });
 		}
 	}
-	if (!frontier.length && !answers.length && !fixes.length) return { run: false, reason: 'frontier empty' };
+	if (!frontier.length && !answers.length && !fixes.length) return noted({ run: false, reason: 'frontier empty' });
 	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks });
 	const parts = [
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
@@ -224,12 +236,12 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 		frontier.length && `${frontier.length} claimable task(s)`,
 	].filter(Boolean);
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
-		return {
+		return noted({
 			run: false,
 			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
-		};
+		});
 	}
-	return { run: true, reason: parts.join('; '), fingerprint: fp };
+	return noted({ run: true, reason: parts.join('; '), fingerprint: fp });
 }
 
 export const stateDir = (env = process.env) => env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory');
