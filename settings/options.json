@@ -7,6 +7,7 @@
 		"Sources",
 		"Models",
 		"Caps and budgets",
+		"Usage",
 		"Git and pull requests",
 		"Environment",
 		"Mobile lane",
@@ -322,6 +323,45 @@
 			"title": "Largest stack of PRs",
 			"type": "number",
 			"scopeHint": "project"
+		},
+		"usage.enabled": {
+			"group": "Usage",
+			"title": "Schedule by subscription usage",
+			"type": "boolean",
+			"scopeHint": "user",
+			"env": "DF_USAGE_ENABLED"
+		},
+		"usage.factoryShare": {
+			"group": "Usage",
+			"title": "Share of each limit the factory may use (%)",
+			"type": "number",
+			"scopeHint": "user",
+			"env": "DF_USAGE_SHARE"
+		},
+		"usage.mode": {
+			"group": "Usage",
+			"title": "Pacing: standard or even",
+			"type": "string",
+			"scopeHint": "user",
+			"env": "DF_USAGE_MODE"
+		},
+		"usage.pollMinutes": {
+			"group": "Usage",
+			"title": "Minutes between usage checks",
+			"type": "number",
+			"scopeHint": "user"
+		},
+		"usage.taskEstimatePct": {
+			"group": "Usage",
+			"title": "Start estimate: one task's share of the 5-hour window (%)",
+			"type": "number",
+			"scopeHint": "user"
+		},
+		"usage.taskEstimateWeekPct": {
+			"group": "Usage",
+			"title": "Start estimate: one task's share of the weekly limit (%)",
+			"type": "number",
+			"scopeHint": "user"
 		},
 		"git.baseBranch": {
 			"group": "Git and pull requests",

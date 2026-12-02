@@ -1,6 +1,7 @@
 // One JSON line per ticket pass in ~/.dev-factory/runs/runs.jsonl, the input of /dev-factory:improve.
 //   run-record.mjs ticket --worktree W [--env E] [--cost USD] [--duration S] [--outcome O]
-//   run-record.mjs pass --result-file F --started ISO [--exit N]   (session cost from the claude result JSON)
+//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O]
+//       (session cost from the claude result JSON; the usage snapshots are what `usage.mjs read` prints, taken at the start and the end of the pass)
 //   run-record.mjs learnings --worktree W --key K       index the ticket's short learnings for later builds
 //   run-record.mjs preload --text-file F                the few learnings that match the paths a ticket mentions
 //   run-record.mjs clusters [--since ISO] [--min N]                recurring causes, as JSON
@@ -22,7 +23,28 @@ const readJson = (f) => {
 	}
 };
 
-export function buildTicketRecord({ worktree, env = null, costUsd = null, durationS = null, outcome = null, now = new Date() }) {
+const TOKEN_FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite'];
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
+// What the ticket's own usage records add up to (records with this key only: the orchestrator and unattributed records have none).
+// -> null when there is no record for the key. A record with no token split (an old approx one: a total only) adds cost and time but no tokens.
+// Information only: the ticket record is written inside the pass, before that pass's own usage records are ingested, so it misses its own
+// pass. The scheduler's per-task estimate sums the usage records itself (usage-lib.mjs estimatePerTask).
+export function ticketUsage(key, records) {
+	const mine = key ? records.filter((r) => r?.type === 'usage' && r.key === key) : [];
+	if (!mine.length) return null;
+	const sum = (f) => mine.reduce((n, r) => n + (isNum(f(r)) ? f(r) : 0), 0);
+	return {
+		costUsd: sum((r) => r.costEquivUsd),
+		durationS: sum((r) => r.durationMs) / 1000,
+		tokens: Object.fromEntries(TOKEN_FIELDS.map((f) => [f, sum((r) => r.tokens?.[f])])),
+		approx: mine.some((r) => r.approx),
+	};
+}
+
+// `file` is the runs file the usage records are read from (this repository's, by default). Usage, when there is any for the ticket,
+// replaces the cost and duration given; without it they stay as given.
+export function buildTicketRecord({ worktree, env = null, costUsd = null, durationS = null, outcome = null, now = new Date(), file = runsFile() }) {
 	const dir = path.join(worktree, '.dev-factory');
 	const run = readJson(path.join(dir, 'run.json')) ?? {};
 	const reviewDir = path.join(dir, 'review');
@@ -42,6 +64,7 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 		Boolean,
 	);
 	const counts = reviews.map((r) => r.counts);
+	const usage = ticketUsage(run.key ?? null, readRuns(file));
 	return {
 		type: 'ticket',
 		at: now.toISOString(),
@@ -57,8 +80,10 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 		fingerprints: debug.map((d) => d.fingerprint),
 		blockedReason: blocked?.reason ?? null,
 		learningRequired: learningRequired({ debugRounds: debug.length, reviewCounts: counts }),
-		costUsd,
-		durationS,
+		costUsd: usage ? usage.costUsd : costUsd,
+		durationS: usage ? usage.durationS : durationS,
+		tokens: usage ? usage.tokens : null,
+		...(usage?.approx ? { approx: true } : {}),
 		outcome: outcome ?? (blocked ? 'blocked' : has('ship.done') ? 'shipped' : 'incomplete'),
 	};
 }
@@ -66,7 +91,21 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 // One scheduled pass. `duration_ms` in claude's result covers only the last session, so a pass that resumed or ran several
 // looked short: `wallMs` is the clock time from the start of the pass to its end. `subtype` says how it ended (success,
 // error_max_turns, error_during_execution, ...).
-export function passRecord(res, { started = null, exit = 0, now = new Date() } = {}) {
+// What a usage snapshot (as `usage.mjs read` prints it) says: the percent of each window and when the 5-hour one resets. A snapshot that
+// is missing, not an object or without a figure gives no field, never an error: the pass record is written all the same.
+function windowFields(snap, side) {
+	const pct = (w) => (isNum(w?.pct) ? w.pct : undefined);
+	const resets = Number.isFinite(Date.parse(snap?.fiveHour?.resetsAt)) ? snap.fiveHour.resetsAt : undefined;
+	const fields = {
+		[`usage5h${side}`]: pct(snap?.fiveHour),
+		[`usageWeek${side}`]: pct(snap?.week),
+		[`usage5hResetsAt${side}`]: resets,
+	};
+	return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
+}
+
+// `usageStart` / `usageEnd` are the snapshots at the start and the end of the pass; `outcome` is 'deferred' for a pass the usage gate held back.
+export function passRecord(res, { started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null } = {}) {
 	const t0 = Date.parse(started ?? '');
 	return {
 		type: 'pass',
@@ -83,6 +122,9 @@ export function passRecord(res, { started = null, exit = 0, now = new Date() } =
 				.split('\n')
 				.filter((l) => l.startsWith('tick:'))
 				.pop() ?? null,
+		...windowFields(usageStart, 'Start'),
+		...windowFields(usageEnd, 'End'),
+		...(outcome ? { outcome } : {}),
 	};
 }
 
@@ -176,7 +218,26 @@ if (isMain(import.meta.url)) {
 			),
 		);
 	} else if (cmd === 'pass') {
-		console.log(JSON.stringify(append(passRecord(readJson(a['result-file']) ?? {}, { started: a.started, exit: a.exit }))));
+		const snap = (text) => {
+			try {
+				return text ? JSON.parse(text) : null;
+			} catch {
+				return null; // a snapshot that does not parse is left out; the pass is still recorded
+			}
+		};
+		console.log(
+			JSON.stringify(
+				append(
+					passRecord(readJson(a['result-file']) ?? {}, {
+						started: a.started,
+						exit: a.exit,
+						usageStart: snap(a['usage-start']),
+						usageEnd: snap(a['usage-end']),
+						outcome: a.outcome,
+					}),
+				),
+			),
+		);
 	} else if (cmd === 'learnings') {
 		const text = fs.readFileSync(path.join(a.worktree, '.dev-factory', 'learnings.md'), 'utf8');
 		const rows = parseLearnings(text)

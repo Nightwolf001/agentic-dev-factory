@@ -433,3 +433,66 @@ test('no qa.mjs or coverage.mjs invocation that reads a tree lacks --worktree', 
 test('a pass that could not count the open PRs claims nothing and ends as aborted, so the queue is read again next pass', () => {
 	assert.match(read('tick.md'), /21 \(could not count, which also means do not claim; .*`tick: aborted could not count the open PRs`/);
 });
+
+// The pass is sized by the usage gate, not by the repository ceiling alone: the gate already counts every repository's running tasks and applies
+// caps.maxConcurrent, so the tick takes its number from `slots` before each claim or resume and stops at 75% of the pass budget.
+test('tick.md asks the usage gate before claims and resumes', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /usage\.mjs" gate/);
+	assert.match(tick, /pass-spend\.json/);
+	assert.match(tick, /reached75/);
+	assert.match(tick, /deferred=<n> \(usage\)/);
+	assert.match(tick, /deferred=<n> \(budget\)/);
+	assert.match(tick, /DF_USAGE_SLOTS/);
+	// the gate counts a task only once its agent is bound, and the claim loop claims before any dispatch, so the tick takes off the tasks
+	// it is driving with no agent running yet (claimed or resumed and not dispatched, or between two agents); never the running ones
+	assert.doesNotMatch(tick, /Do not subtract your own in-flight tasks/);
+	assert.doesNotMatch(tick, /subtract nothing/);
+	assert.match(tick, /subtract[^\n]*tasks this pass is driving that have no agent running/);
+	assert.match(tick, /not yet dispatched[^\n]*hand-off/);
+	assert.match(tick, /Do not subtract a task whose agent is running/);
+	assert.doesNotMatch(tick, /usage-ledger\.mjs[^\n]*record/, 'no ledger record step: the stream is the source');
+	assert.doesNotMatch(
+		tick,
+		/as many of what remains as `DF_MAX_CONCURRENT` minus/,
+		'free slots no longer come from DF_MAX_CONCURRENT minus in-flight tasks',
+	);
+	assert.doesNotMatch(tick, /A resume counts against the same `DF_MAX_CONCURRENT` slots as a claim/);
+	assert.match(tick, /resume counts against the same slots as a claim/);
+	assert.match(tick, /cannot be read[^\n]*exits non-zero[^\n]*not JSON[^\n]*integer `slots`/, 'what counts as an unreadable gate');
+	assert.match(tick, /`DF_USAGE_SLOTS` minus the tasks you have already claimed or resumed in this pass/, 'the fallback counts down');
+	assert.match(tick, /unset or not a number, use 1 minus those tasks/);
+	assert.match(tick, /never below 0/i);
+	assert.match(tick, /missing or unreadable[^\n]*not reached/, 'a missing pass-spend.json is not a stop');
+	assert.match(tick, /both[^\n]*\(budget\)/, 'budget wins on the result line when both stop reasons hold');
+	const frontier = tick.slice(tick.indexOf('## 2. Frontier'), tick.indexOf('## 3. Claim'));
+	assert.match(
+		frontier,
+		/re-read `\$DF_STATE_DIR\/pass-spend\.json`[^\n]*before each claim/,
+		'the claim step re-reads the pass spend before each claim',
+	);
+	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
+	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
+});
+
+test('status.md runs the usage report first', () => {
+	const status = read('status.md');
+	const cmd = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/usage.mjs" report --json';
+	assert.ok(status.includes(cmd), 'section 0 runs the report');
+	assert.ok(status.indexOf(cmd) < status.indexOf('1. Frontier'), 'before the frontier');
+	assert.match(status, /^0\. Usage/m);
+	assert.match(status, /Usage: unavailable \(<msg>\)/, 'a failing report is one line, not a stop');
+	assert.match(status, /do not stop[^\n]*rest of the report|rest of (the )?status/i);
+	assert.match(status, /Scheduled passes only/);
+	// spec section 6: headroom per window, and the snapshot's age and source
+	assert.match(status, /headroom[^\n]*cap minus[^\n]*used/i);
+	assert.match(status, /age[^\n]*`snapshot\.fetchedAt`/);
+	assert.match(status, /source[^\n]*`snapshot\.source`/);
+	assert.match(status, /ignoredScoped/);
+});
+
+test('improve.md says a dry run prints the final answer on the terminal', () => {
+	const improve = read('improve.md');
+	assert.doesNotMatch(improve, /prints this output on the terminal as well as in the log/);
+	assert.match(improve, /prints the scan's final answer on the terminal/);
+});

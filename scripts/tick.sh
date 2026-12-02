@@ -26,7 +26,8 @@ export DF_OWNER_PID=$$
 # single flight, with stale-lock recovery
 . "$DIR/scripts/lock.sh"
 df_lock_acquire "$STATE" "$LOG" pass || exit $?
-trap 'df_lock_release "$STATE"' EXIT
+# the usage refresher and the ledger watcher (started below) end with the pass, whatever way it ends
+trap 'df_usage_stop; df_lock_release "$STATE"' EXIT
 
 # the old pointer only; agent bindings stay, since interactive sessions share this folder (a binding expires on its own)
 rm -f "$STATE/active-run.json"
@@ -79,6 +80,21 @@ fi
 
 alert clear >> "$LOG" 2>&1 || true
 
+# the usage gate: a pass starts only within the factory's share of the subscription's limits (see usage.mjs gate). A deferred pass is
+# recorded and leaves the frontier as it was, so the next pass reads the same queue; otherwise DF_USAGE_SLOTS is how many new tasks
+# the session may start
+if ! df_usage_gate "$STATE" "$LOG"; then
+  echo "$(date -u +%FT%TZ) usage: deferred ($DF_USAGE_REASON)" >> "$LOG"
+  snap="$(df_usage_read)"
+  node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/deferred-pass.none" --started "$STARTED" --exit 0 \
+    --usage-start "$snap" --usage-end "$snap" --outcome deferred >> "$LOG" 2>&1 || true
+  node "$DIR/scripts/frontier.mjs" discard >> "$LOG" 2>&1 || true
+  echo "$(date -u +%FT%TZ) pass end: deferred" >> "$LOG"
+  exit 0
+fi
+USAGE_START=""
+if [ "$DF_USAGE_ON" = 1 ]; then USAGE_START="$(df_usage_read)"; df_usage_refresher "$LOG"; fi
+
 # the settings this pass runs with: the base file plus the domains and MCP servers this repository enabled
 # the worktree folder must exist before the settings name it, or the sandbox has no folder to allow writes in
 mkdir -p "$(node "$DIR/scripts/worktree.mjs" root 2>/dev/null || echo "$REPO/../.worktrees")" 2>/dev/null || true
@@ -86,6 +102,13 @@ node "$DIR/scripts/factory-settings.mjs" "$STATE/settings.json" || { echo "$(dat
 # the MCP servers this pass starts from: the generated .devfactory/mcp.json, with the flags write-config chose
 df_mcp_args "$REPO" "$LOG"
 
+# the budget is a runaway guard for the whole pass: caps.maxBudgetUsd per task it may run side by side
+BUDGET="$(df_pass_budget "$(df_setting caps.maxConcurrent 1)")"
+# the session's stream: the ledger reads it per task, the watcher follows it live (spend and rate limits)
+mkdir -p "$STATE/passes"
+STREAM="$STATE/passes/$STARTED.jsonl"
+: > "$STREAM"
+df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
 claude -p "/dev-factory:tick" \
   --plugin-dir "$DIR" \
   ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
@@ -93,18 +116,28 @@ claude -p "/dev-factory:tick" \
   --permission-prompts none \
   --model "$MODEL" \
   --effort "$EFFORT" \
-  --max-budget-usd "$(node "$DIR/scripts/config.mjs" get caps.maxBudgetUsd)" \
-  --output-format json \
-  --no-session-persistence > "$STATE/last-pass.json" 2>> "$LOG"
+  --max-budget-usd "$BUDGET" \
+  --output-format stream-json --verbose \
+  --no-session-persistence > "$STREAM" 2>> "$LOG"
 rc=$?
-cat "$STATE/last-pass.json" >> "$LOG" 2>/dev/null
+# the watcher is stopped before the ledger is written, so nothing is counted twice
+df_ledger_unwatch
+# last-pass.json stays the session's result object, as with --output-format json: the last result line of the stream
+rm -f "$STATE/last-pass.json"
+have_result=0; df_stream_result "$STREAM" "$STATE/last-pass.json" && have_result=1
+if [ "$have_result" = 1 ]; then cat "$STATE/last-pass.json" >> "$LOG"; else echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"; fi
+df_stream_throttle "$STREAM" "$LOG"
+node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "$STARTED" >> "$LOG" 2>&1 || true
+df_prune_passes "$STATE/passes" '[0-9]'
 # remember the frontier this session looked at only when it ended cleanly (a crash or budget stop must not hide tickets). A
 # pass that printed `tick: aborted <reason>` could not reach a tool it needs and looked at nothing: the next pass reads the same queue.
-if [ "$rc" = 0 ] && ! grep -Eq '"is_error" *: *true' "$STATE/last-pass.json" 2>/dev/null && ! grep -q 'tick: aborted' "$STATE/last-pass.json" 2>/dev/null; then
+if [ "$rc" = 0 ] && [ "$have_result" = 1 ] && ! grep -Eq '"is_error" *: *true' "$STATE/last-pass.json" 2>/dev/null && ! grep -q 'tick: aborted' "$STATE/last-pass.json" 2>/dev/null; then
   node "$DIR/scripts/frontier.mjs" commit >> "$LOG" 2>&1 || true
 else
   node "$DIR/scripts/frontier.mjs" discard >> "$LOG" 2>&1 || true
 fi
-node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" >> "$LOG" 2>&1 || true
+USAGE_END=""; [ "$DF_USAGE_ON" = 1 ] && USAGE_END="$(df_usage_read)"
+node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" \
+  --usage-start "$USAGE_START" --usage-end "$USAGE_END" >> "$LOG" 2>&1 || true
 echo "$(date -u +%FT%TZ) pass end rc=$rc" >> "$LOG"
 exit $rc

@@ -17,6 +17,7 @@ const GROUPS = [
 	'Sources',
 	'Models',
 	'Caps and budgets',
+	'Usage',
 	'Git and pull requests',
 	'Environment',
 	'Mobile lane',
@@ -63,7 +64,7 @@ test('every option has a short title, a scope hint and a group', () => {
 	for (const [key, o] of Object.entries(catalog.options)) {
 		assert.ok(typeof o.title === 'string' && o.title.length > 0 && o.title.length <= 60, `${key} has a title of at most 60 characters`);
 		assert.ok(['user', 'project'].includes(o.scopeHint), `${key} has a scope hint`);
-		const user = /^(models\.|runtime\.)/.test(key) || key === 'alerts.notify';
+		const user = /^(models\.|runtime\.|usage\.)/.test(key) || key === 'alerts.notify';
 		assert.equal(o.scopeHint, user ? 'user' : 'project', `${key} scope hint`);
 	}
 });
@@ -73,7 +74,7 @@ test("every env override in config.mjs's ENV_OVERRIDES is on its option, and eve
 	for (const [key, o] of Object.entries(catalog.options)) if (o.env !== undefined) assert.equal(ENV_OVERRIDES[key], o.env, `${key} env`);
 });
 
-test('groups are the listed fifteen and every option belongs to one of them', () => {
+test('groups are the listed sixteen and every option belongs to one of them', () => {
 	assert.deepEqual(catalog.groups, GROUPS);
 	for (const [key, o] of Object.entries(catalog.options)) assert.ok(GROUPS.includes(o.group), `${key} is in the unknown group ${o.group}`);
 	for (const g of ['MCP servers', 'Plugins', 'Secrets'])
@@ -113,6 +114,6 @@ test('optionCatalog returns a copy, so a caller cannot change the catalogue', ()
 	const a = optionCatalog();
 	a.groups.push('x');
 	delete a.options['tasks.source'];
-	assert.equal(optionCatalog().groups.length, 15);
+	assert.equal(optionCatalog().groups.length, 16);
 	assert.ok('tasks.source' in optionCatalog().options);
 });

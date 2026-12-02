@@ -155,6 +155,111 @@ test('a ticket record summarises the run state', () => {
 	assert.ok(r.learningRequired);
 });
 
+const usageRec = (key, over = {}) => ({
+	type: 'usage',
+	at: '2026-12-02T08:00:00Z',
+	key,
+	role: 'builder',
+	model: 'opus',
+	tokens: { input: 10, output: 20, cacheRead: 100, cacheWrite: 5, total: 135 },
+	costEquivUsd: 1.5,
+	durationMs: 60_000,
+	...over,
+});
+
+test("a ticket record sums the task's usage records, and only that task's", () => {
+	const root = wt({ key: 'TASK-7', kind: 'feature' });
+	const file = path.join(tmp(), 'runs.jsonl');
+	append(usageRec('TASK-7'), file);
+	append(usageRec('TASK-7', { costEquivUsd: 2.25, durationMs: 30_000 }), file);
+	append(usageRec('TASK-7', { role: 'reviewer', costEquivUsd: 0.75, durationMs: 15_000 }), file);
+	append(usageRec('TASK-8', { costEquivUsd: 50 }), file);
+	append(usageRec(null, { role: 'orchestrator', costEquivUsd: 40 }), file);
+	append(usageRec(null, { role: 'unattributed', costEquivUsd: -3 }), file);
+	const r = buildTicketRecord({ worktree: root, file });
+	assert.equal(r.costUsd, 4.5);
+	assert.equal(r.durationS, 105);
+	assert.deepEqual(r.tokens, { input: 30, output: 60, cacheRead: 300, cacheWrite: 15 });
+	assert.equal(r.approx, undefined);
+});
+
+test('an approx usage record adds nothing to the token split and marks the ticket record approx', () => {
+	const root = wt({ key: 'TASK-7' });
+	const file = path.join(tmp(), 'runs.jsonl');
+	append(usageRec('TASK-7'), file);
+	append(usageRec('TASK-7', { approx: true, tokens: { total: 999 }, costEquivUsd: 0.5, durationMs: 1000 }), file);
+	const r = buildTicketRecord({ worktree: root, file });
+	assert.deepEqual(r.tokens, { input: 10, output: 20, cacheRead: 100, cacheWrite: 5 });
+	assert.equal(r.costUsd, 2);
+	assert.equal(r.approx, true);
+});
+
+test('a ticket with no usage record keeps the cost it was given, and null otherwise', () => {
+	const root = wt({ key: 'TASK-9' });
+	const file = path.join(tmp(), 'runs.jsonl');
+	append(usageRec('TASK-1'), file);
+	assert.equal(buildTicketRecord({ worktree: root, file }).costUsd, null);
+	assert.equal(buildTicketRecord({ worktree: root, file }).tokens, null);
+	assert.equal(buildTicketRecord({ worktree: root, file, costUsd: 3.2 }).costUsd, 3.2);
+	assert.equal(buildTicketRecord({ worktree: root, file: path.join(tmp(), 'none.jsonl') }).costUsd, null);
+});
+
+const snapshot = (five, week, resets = '2026-12-02T12:00:00.000Z') => ({
+	fiveHour: { pct: five, resetsAt: resets },
+	week: { pct: week, resetsAt: '2026-12-07T04:00:00.000Z' },
+	state: 'fresh',
+});
+
+test('pass record keeps usage start and end, with the 5-hour window each was read in', async () => {
+	const { passRecord } = await import('../scripts/run-record.mjs');
+	const r = passRecord({ total_cost_usd: 2 }, { usageStart: snapshot(10, 40), usageEnd: snapshot(18, 41, '2026-12-02T13:00:00.000Z') });
+	assert.equal(r.usage5hStart, 10);
+	assert.equal(r.usage5hEnd, 18);
+	assert.equal(r.usageWeekStart, 40);
+	assert.equal(r.usageWeekEnd, 41);
+	assert.equal(r.usage5hResetsAtStart, '2026-12-02T12:00:00.000Z');
+	assert.equal(r.usage5hResetsAtEnd, '2026-12-02T13:00:00.000Z');
+});
+
+test('a missing or unusable usage snapshot omits the fields and never loses the pass record', async () => {
+	const { passRecord } = await import('../scripts/run-record.mjs');
+	for (const bad of [undefined, null, 'garbage', 42, {}, { fiveHour: null, week: 'x' }]) {
+		const r = passRecord({ total_cost_usd: 2 }, { usageStart: bad, usageEnd: bad });
+		assert.equal(r.costUsd, 2);
+		for (const k of ['usage5hStart', 'usage5hEnd', 'usageWeekStart', 'usageWeekEnd', 'usage5hResetsAtStart', 'usage5hResetsAtEnd'])
+			assert.equal(k in r, false, k);
+	}
+});
+
+test('a deferred pass is recorded with outcome deferred and no cost', async () => {
+	const { passRecord } = await import('../scripts/run-record.mjs');
+	const r = passRecord({}, { outcome: 'deferred' });
+	assert.equal(r.outcome, 'deferred');
+	assert.equal(r.costUsd, null);
+	assert.equal('outcome' in passRecord({}, {}), false);
+});
+
+test('the CLI writes usage start, end and outcome on a pass record; a bad snapshot is ignored', () => {
+	const dir = tmp();
+	const rf = path.join(dir, 'r.json');
+	fs.writeFileSync(rf, '{}');
+	const script = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'run-record.mjs');
+	const run = (...extra) =>
+		JSON.parse(
+			execFileSync('node', [script, 'pass', '--result-file', rf, '--started', '2026-12-02T08:00:00Z', ...extra], {
+				env: { ...process.env, DF_STATE_DIR: dir },
+				encoding: 'utf8',
+			}),
+		);
+	const out = run('--usage-start', JSON.stringify(snapshot(10, 40)), '--usage-end', JSON.stringify(snapshot(12, 41)), '--outcome', 'deferred');
+	assert.equal(out.usage5hStart, 10);
+	assert.equal(out.usageWeekEnd, 41);
+	assert.equal(out.outcome, 'deferred');
+	const bad = run('--usage-start', '{not json', '--usage-end', 'x');
+	assert.equal('usage5hStart' in bad, false);
+	assert.equal(readRuns(path.join(dir, 'runs', 'runs.jsonl')).length, 2);
+});
+
 test('records append as lines and cluster across different tickets only', () => {
 	const file = path.join(tmp(), 'runs.jsonl');
 	const base = { type: 'ticket', reviewAxes: ['spec'], qaAttempts: 1 };

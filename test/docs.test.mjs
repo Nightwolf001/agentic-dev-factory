@@ -106,3 +106,11 @@ test('the reference lists the models and efforts config.mjs accepts', async () =
 	assert.deepEqual(listed(line('Session models:')), [...SESSION_ALIASES, ...LONG_CONTEXT_ALIASES.map((a) => `${a}[1m]`)]);
 	assert.deepEqual(listed(line('Effort levels:')), EFFORTS);
 });
+
+test('reference.md says where usage.json lives and to turn usage off for cloud and API-key runs', () => {
+	const ref = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	assert.match(ref, /`usage\.json` lives in the machine folder/);
+	assert.match(ref, /API key or in a cloud environment[^\n]*no rate limits[^\n]*`usage\.enabled: false`/);
+	assert.match(ref, /errs low/);
+	assert.doesNotMatch(ref, /it errs high/);
+});
