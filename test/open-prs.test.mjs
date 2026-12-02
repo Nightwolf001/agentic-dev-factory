@@ -94,6 +94,23 @@ test('a PR whose body is missing or has no stack note is ordinary', () => {
 	assert.deepEqual(splitStacked(r).stacked, []);
 });
 
+test('a stacked PR that was retargeted off its blocker counts as ordinary again', () => {
+	const note = 'Stacked on PR #4 (branch `task/a`)';
+	const prs = [
+		{ number: 1, title: 'x [A-1]', headRefName: 'b1', baseRefName: 'task/a', body: note },
+		{ number: 2, title: 'y [A-2]', headRefName: 'b2', baseRefName: 'main', body: note },
+	];
+	const { stacked, ordinary } = splitStacked(prs);
+	assert.deepEqual(
+		stacked.map((p) => p.number),
+		[1],
+	);
+	assert.deepEqual(
+		ordinary.map((p) => p.number),
+		[2],
+	);
+});
+
 test('a failure is an error, not a zero: unknown never claims', async () => {
 	await assert.rejects(
 		countOpen({
