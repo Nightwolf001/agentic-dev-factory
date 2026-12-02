@@ -70,10 +70,14 @@ claim() {
   rm -rf "$d"; mkdir "$d" 2>/dev/null || return 1
   printf '%s' "$WORKTREE" > "$d/worktree"; return 0
 }
+# release_claims [keep-metro]: gives back this worktree's claims; with keep-metro its Metro port claim stays, so a `down` after a
+# start that failed with Metro running still finds the port to sweep (down gives it back)
 release_claims() {
   local d
   for d in "$MACHINE_DIR"/metro-ports/* "$MACHINE_DIR"/devices/*; do
-    [ -d "$d" ] && claim_mine "$d" && rm -rf "$d"
+    [ -d "$d" ] && claim_mine "$d" || continue
+    case "$d" in "$MACHINE_DIR"/metro-ports/*) [ "${1:-}" = keep-metro ] && continue ;; esac
+    rm -rf "$d"
   done
   return 0
 }
@@ -101,7 +105,6 @@ pick_metro_port() {
 }
 
 case "${DF_MOBILE_PLATFORM:-}" in ''|ios|android) ;; *) die "DF_MOBILE_PLATFORM must be ios or android (got '${DF_MOBILE_PLATFORM}')" ;; esac
-printf '%s' "${DF_EMULATOR_GPU:-host}" | grep -Eq '^[a-z_]+$' || die "DF_EMULATOR_GPU must be an emulator -gpu mode such as host, auto or swiftshader_indirect"
 PLATFORM="$(node "$SELF_DIR/mobile-platform.mjs" resolve --worktree "$WORKTREE" 2>/dev/null)"; PLATFORM="${PLATFORM:-ios}"
 case "$PLATFORM" in ios|android) ;; *) die "platform must be ios or android (got '$PLATFORM')" ;; esac
 
@@ -173,7 +176,8 @@ avd_name() {
   printf '%s' "$n"
 }
 # The emulator renders with this Mac's GPU (-gpu host): the software renderer it may pick headless is slow enough to time out
-# Maestro. DF_EMULATOR_GPU names another mode (auto, swiftshader_indirect, ...).
+# Maestro. DF_EMULATOR_GPU names another mode (auto, auto-no-window, swiftshader_indirect, ...); it is checked where the emulator
+# starts, so a bad value neither stops an iOS run nor keeps `down` from cleaning up.
 EMULATOR_GPU="${DF_EMULATOR_GPU:-host}"
 emulator_serials() { adb_ devices 2>/dev/null | awk '/^emulator-[0-9]+[ \t]+device/{print $1}'; }
 serial_avd() { adb_ -s "$1" emu avd name 2>/dev/null | head -1 | tr -d '\r'; }
@@ -191,6 +195,7 @@ android_device() {
     if claim "$(device_claim "$s")"; then printf '%s false' "$s"; return 0; fi
   done
   [ -x "$(emulator_bin)" ] || die "emulator not found: set ANDROID_SDK_ROOT (looked in $(emulator_bin))"
+  printf '%s' "$EMULATOR_GPU" | grep -Eq '^[a-z_-]+$' || die "DF_EMULATOR_GPU must be an emulator -gpu mode such as host, auto, auto-no-window or swiftshader_indirect"
   before=" $(emulator_serials | tr '\n' ' ') "
   log "booting emulator $avd (headless, -gpu $EMULATOR_GPU${extra:+, a further read-only instance})"
   nohup "$(emulator_bin)" -avd "$avd" -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu "$EMULATOR_GPU" $extra > "$RUN_DIR/emulator.log" 2>&1 &
@@ -297,7 +302,8 @@ do_up() {
   resolve_env_name
 
   # a start that fails gives its claims back, so the next run does not wait out the grace period for nothing
-  trap 'stop_proxies; release_claims' EXIT
+  # once Metro runs, its port claim stays: `down` reads the port to sweep from it, as a failed start records no device
+  KEEP_METRO=""; trap 'stop_proxies; release_claims "$KEEP_METRO"' EXIT
   pick_metro_port
   local line udid="" serial="" state booted=false
   if [ "$PLATFORM" = android ]; then
@@ -313,7 +319,7 @@ do_up() {
   fi
 
   if [ -z "$(port_holder)" ]; then :; else
-    if [ -f "$metro_pid_file" ] && kill -0 "$(cat "$metro_pid_file")" 2>/dev/null; then log "Metro already started by this worktree"
+    if [ -f "$metro_pid_file" ] && kill -0 "$(cat "$metro_pid_file")" 2>/dev/null; then log "Metro already started by this worktree"; KEEP_METRO=keep-metro
     else echo "mobile-env: port $METRO_PORT is held by pid $(port_holder), not started by this worktree" >&2; exit 75; fi
   fi
 
@@ -341,7 +347,7 @@ do_up() {
     local start_cmd; start_cmd="$(node "$SELF_DIR/mobile-platform.mjs" metro-command "$(mobile_cmd start)")"
     log "starting Metro on $METRO_PORT from $APP"
     nohup bash -c "$start_cmd" > "$RUN_DIR/metro.log" 2>&1 &
-    echo $! > "$metro_pid_file"
+    echo $! > "$metro_pid_file"; KEEP_METRO=keep-metro
     local end=$((SECONDS + 300))
     until curl -sf "http://localhost:$METRO_PORT/status" 2>/dev/null | grep -q running; do
       [ "$SECONDS" -ge "$end" ] && die "Metro did not come up (see $RUN_DIR/metro.log)"
@@ -403,10 +409,39 @@ descendants() {
   for p in $kids; do echo "$p"; descendants "$p"; done
 }
 
-# The port Metro had: what env.json recorded for this run's device, else the port this run would pick.
+# The port Metro had: what env.json recorded for this run's device, else this worktree's Metro port claim (a start that failed
+# records no device), else the configured port. Read before the claims are given back.
 recorded_metro_port() {
-  local p; p="$(ENV_JSON="$ENV_JSON" node -e 'try{const j=JSON.parse(require("fs").readFileSync(process.env.ENV_JSON,"utf8"));process.stdout.write(String(j.device?.metroPort??""))}catch(e){}')"
-  case "$p" in ''|*[!0-9]*) printf '%s' "$METRO_PORT" ;; *) printf '%s' "$p" ;; esac
+  local p d; p="$(ENV_JSON="$ENV_JSON" node -e 'try{const j=JSON.parse(require("fs").readFileSync(process.env.ENV_JSON,"utf8"));process.stdout.write(String(j.device?.metroPort??""))}catch(e){}')"
+  case "$p" in ''|*[!0-9]*) ;; *) printf '%s' "$p"; return 0 ;; esac
+  for d in "$MACHINE_DIR"/metro-ports/*; do
+    [ -d "$d" ] && claim_mine "$d" || continue
+    case "${d##*/}" in ''|*[!0-9]*) ;; *) printf '%s' "${d##*/}"; return 0 ;; esac
+  done
+  printf '%s' "$METRO_PORT"
+}
+
+# process_cwd PID: the folder the process works in (lsof, read-only), empty when it cannot be read
+process_cwd() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; }
+WORKTREE_REAL="$(cd "$WORKTREE" 2>/dev/null && pwd -P)"; WORKTREE_REAL="${WORKTREE_REAL:-$WORKTREE}"
+in_worktree() { case "$1" in "$WORKTREE"|"$WORKTREE"/*|"$WORKTREE_REAL"|"$WORKTREE_REAL"/*) return 0 ;; esac; return 1; }
+
+# metro_pid_ours PID: whether metro.pid still names the Metro this worktree started. The file is the run's to write and a pid is
+# reused once its process ends, so it is believed only for a pid above 1 that works inside this worktree and is neither this
+# script nor one of its ancestors (stopping an ancestor's tree would stop the caller, and this script with it).
+metro_pid_ours() {
+  local pid="$1" a n=0
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 1 ] || return 1
+  [ "$pid" = "$$" ] && return 1
+  a="$PPID"
+  while [ "$n" -lt 64 ]; do
+    case "$a" in ''|*[!0-9]*) break ;; esac
+    [ "$a" -gt 1 ] || break
+    [ "$a" = "$pid" ] && return 1
+    a="$(ps -o ppid= -p "$a" 2>/dev/null | tr -d ' ')"; n=$((n + 1))
+  done
+  in_worktree "$(process_cwd "$pid")"
 }
 
 # A process still listening on Metro's port after the tree is gone (a server that left its parent) is stopped only when its working
@@ -415,28 +450,27 @@ sweep_metro_port() {
   local port="$1" pid cwd
   for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null); do
     case "$pid" in ''|*[!0-9]*) continue ;; esac
-    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
-    case "$cwd" in
-      "$WORKTREE"|"$WORKTREE"/*) kill "$pid" 2>/dev/null && log "stopped pid $pid, still listening on $port from this worktree" ;;
-      *) log "port $port is held by pid $pid working in ${cwd:-an unknown folder}, outside this worktree: left alone" ;;
-    esac
+    cwd="$(process_cwd "$pid")"
+    if in_worktree "$cwd"; then kill "$pid" 2>/dev/null && log "stopped pid $pid, still listening on $port from this worktree"
+    else log "port $port is held by pid $pid working in ${cwd:-an unknown folder}, outside this worktree: left alone"; fi
   done
 }
 
 do_down() {
+  local port; port="$(recorded_metro_port)"
   stop_proxies
   release_claims
-  local port; port="$(recorded_metro_port)"
   if [ -f "$metro_pid_file" ]; then
-    local pid tree; pid="$(cat "$metro_pid_file")"
-    case "$pid" in
-      ''|*[!0-9]*) ;;
-      *)
-        # the whole tree: a package manager's script runs Metro as a grandchild, which keeps the port when only its parent is stopped
-        tree="$(descendants "$pid")"
-        kill "$pid" $tree 2>/dev/null ;;
-    esac
-    rm -f "$metro_pid_file"; log "stopped Metro"
+    local pid tree; pid="$(cat "$metro_pid_file" 2>/dev/null)"
+    if metro_pid_ours "$pid"; then
+      # the whole tree: a package manager's script runs Metro as a grandchild, which keeps the port when only its parent is stopped
+      tree="$(descendants "$pid")"
+      kill "$pid" $tree 2>/dev/null
+      log "stopped Metro"
+    else
+      log "stale metro.pid ($(printf '%s' "$pid" | tr -cd '0-9' | cut -c1-12)): not a Metro working in this worktree, so nothing was stopped"
+    fi
+    rm -f "$metro_pid_file"
   fi
   sweep_metro_port "$port"
   return 0
