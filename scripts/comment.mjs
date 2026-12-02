@@ -1,11 +1,12 @@
 // Writes the factory's comments for people, and reads replies back. See scripts/comment-lib.mjs for the shape.
 //
 //   comment.mjs compose --kind phase|question|factory|summary|coverage|evidence --text TEXT [--detail TEXT]
-//                       [--ask TEXT] [--progress-file F]                    a block's decision (never cut), and the lines under Done so far
+//                       [--ask TEXT | --ask-file F] [--progress-file F]     a block's decision (a file keeps it away from any shell),
+//                                                                            and the lines under Done so far
 //                       [--assignee TAG] [--reporter TAG] [--format text]   prints the comment
-//   comment.mjs compose --format html --kind K --text TEXT [--detail TEXT] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
+//   comment.mjs compose --format html --kind K --text TEXT [--detail TEXT] [--ask TEXT | --ask-file F] [--progress-file F] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
 //                                                                    prints HTML with real mention elements, for an MCP server whose comment tool takes HTML
-//   comment.mjs compose-adf --kind K --text TEXT [--detail TEXT] [--ask TEXT] [--progress-file F] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
+//   comment.mjs compose-adf --kind K --text TEXT [--detail TEXT] [--ask TEXT | --ask-file F] [--progress-file F] [--assignee-id ID --assignee-name N] [--reporter-id ID --reporter-name N]
 //                                                                    prints an Atlassian Document with real mention nodes
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
 //   comment.mjs fix --file COMMENTS.json [--pr-open true]            the fix request on the ticket, or null
@@ -18,7 +19,7 @@ import { isMain } from './is-main.mjs';
 // name is its value, taken as it is whatever it looks like, so a reason that quotes a flag ("--format=html") is plain text. An unknown
 // --name is skipped with its value, a --name=value token is not an option of ours, and any other token is skipped alone.
 const ID_OPTIONS = ['assignee-id', 'assignee-name', 'reporter-id', 'reporter-name'];
-const COMPOSE_OPTIONS = ['kind', 'text', 'detail', 'ask', 'progress-file', 'assignee', 'reporter', 'format', ...ID_OPTIONS];
+const COMPOSE_OPTIONS = ['kind', 'text', 'detail', 'ask', 'ask-file', 'progress-file', 'assignee', 'reporter', 'format', ...ID_OPTIONS];
 
 // --progress-file: one line each, blank lines skipped (what progress-lib.mjs prints)
 const readProgress = (file) =>
@@ -29,6 +30,11 @@ const readProgress = (file) =>
 				.map((l) => l.trim())
 				.filter(Boolean)
 		: [];
+// --ask-file: the decision as it is, so backticks and $(...) in an agent's words never pass through a shell
+const readAsk = (ask, file) => {
+	if (typeof ask === 'string' && typeof file === 'string') throw new Error('give --ask or --ask-file, not both');
+	return typeof file === 'string' ? fs.readFileSync(file, 'utf8') : ask;
+};
 function parseCompose(args) {
 	const opts = {};
 	const names = new Set();
@@ -70,7 +76,8 @@ if (isMain(import.meta.url)) {
 				throw new Error('--assignee-id and the other id/name options need --format html');
 			if (format === 'html' && ['assignee', 'reporter'].some((n) => o.names.has(n)))
 				throw new Error('--assignee and --reporter are for --format text; use --assignee-id/--assignee-name with --format html');
-			const { kind, text, ask } = o.opts;
+			const { kind, text } = o.opts;
+			const ask = readAsk(o.opts.ask, o.opts['ask-file']);
 			const detail = o.opts.detail ?? '';
 			const progress = readProgress(o.opts['progress-file']);
 			if (format === 'html') {
@@ -86,7 +93,7 @@ if (isMain(import.meta.url)) {
 					composeAdf({
 						kind: val('kind'),
 						text: val('text'),
-						ask: val('ask'),
+						ask: readAsk(val('ask'), val('ask-file')),
 						progress: readProgress(val('progress-file')),
 						detail: val('detail') ?? '',
 						people,

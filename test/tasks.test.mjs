@@ -229,6 +229,48 @@ test('tasks block passes reason and decision as headline and ask, and adds the p
 	assert.match(c, /\n\nDone so far:\n- Add the export button \[TASK-1\]\n- QA: 1 case\(s\), pass\n\n\[dev-factory\] blocked: question$/);
 });
 
+// A decision that quotes an agent can hold backticks and $(...), which a shell would run: a file carries it as it is.
+test('tasks block reads the decision from --decision-file, verbatim', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const decision = 'pick `a` or $(b), "c"';
+	const r = cli('block', 'TASK-1', '--reason', 'two ways', '--decision-file', file('d.txt', `${decision}\n`));
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(JSON.parse(cli('get', 'TASK-1').stdout).comments.at(-1).includes(`two ways\nDecision needed: ${decision}\n`));
+	const both = cli('block', 'TASK-1', '--reason', 'r', '--decision', 'x', '--decision-file', file('d2.txt', 'y'));
+	assert.equal(both.status, 3, both.stderr);
+});
+
+// A label without its comment tells the person nothing: everything that can fail is read before the first label goes on.
+test('tasks block changes nothing when the progress or decision file cannot be read', () => {
+	const { cli, file, root } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	cli('set-state', 'TASK-1', 'inProgress');
+	const before = JSON.parse(cli('get', 'TASK-1').stdout);
+	const r = cli('block', 'TASK-1', '--reason', 'stuck', '--decision', 'x', '--progress-file', path.join(root, 'missing.txt'));
+	assert.notEqual(r.status, 0);
+	const after = JSON.parse(cli('get', 'TASK-1').stdout);
+	assert.deepEqual(after.labels, before.labels, 'no label was added');
+	assert.equal(after.state, 'inProgress');
+	assert.deepEqual(after.comments, before.comments);
+	const d = cli('block', 'TASK-1', '--reason', 'stuck', '--decision-file', path.join(root, 'missing.txt'));
+	assert.notEqual(d.status, 0);
+	assert.deepEqual(JSON.parse(cli('get', 'TASK-1').stdout).labels, before.labels);
+});
+
+test('tasks block without --reason still blocks, with the headline "blocked"', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('block', 'TASK-1', '--decision', 'which one');
+	assert.equal(r.status, 0, r.stderr);
+	const t = JSON.parse(cli('get', 'TASK-1').stdout);
+	assert.ok(t.labels.includes('factory-blocked'));
+	assert.match(t.comments.at(-1), /(^| )blocked\nDecision needed: which one\n/m);
+});
+
 test('comments reads the activity of a task through the CLI, and a source without them says where to look', async () => {
 	const { cli, file } = repo();
 	cli('init');
