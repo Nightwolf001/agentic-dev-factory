@@ -358,3 +358,94 @@ test('prStateFor takes the PR whose title ends in the key, preferring an open on
 	);
 	assert.equal(prStateFor('GH-1', run([{ number: 5, title: 'Mentions GH-1 in the middle', state: 'OPEN' }])), null);
 });
+
+// ---- stacked work: the fingerprint follows the blocker's state and head, and a stack step is not paid for forever ----
+const stackOn = () => ({ ...load(), tasks: { ...load().tasks, unblockOnPr: true } });
+const openPr = (head, extra = {}) => ({
+	state: 'OPEN',
+	number: 1,
+	headRefName: 'task/a',
+	headRefOid: head,
+	baseRefName: 'develop',
+	onOrigin: true,
+	chain: ['task/a'],
+	reviews: [],
+	comments: [],
+	...extra,
+});
+const stackedQueue = (pr, extra = {}) =>
+	deps(
+		{ ready: [task('B-2', { blockedBy: [{ key: 'A-1', done: false }] })], inReview: [task('A-1', { state: 'inReview' })], ...extra },
+		pr === undefined ? {} : { 'A-1': pr },
+	);
+
+test('a stackable task whose blocker came back with a new head is claimable again within frontierRepeatHours', async () => {
+	const first = await decide({ cfg: stackOn(), deps: stackedQueue(openPr('aaa')), state: null });
+	assert.equal(first.run, true);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	const again = await decide({ cfg: stackOn(), deps: stackedQueue(openPr('aaa')), state });
+	assert.equal(again.run, false, 'an unchanged blocker head stays skipped');
+	const moved = await decide({ cfg: stackOn(), deps: stackedQueue(openPr('bbb')), state });
+	assert.equal(moved.run, true, 'a new head is a new decision');
+	assert.notEqual(moved.fingerprint, first.fingerprint);
+});
+
+test('a blocker with no head or a PR that cannot be read does not make the fingerprint change every pass', async () => {
+	const noHead = await decide({ cfg: stackOn(), deps: stackedQueue(openPr(undefined)), state: null });
+	assert.equal(noHead.run, true);
+	const state = { fingerprint: noHead.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: stackOn(), deps: stackedQueue(openPr(undefined)), state })).run, false, 'a stable token');
+	// the review loop reads the blocker's PR once; the stack check reads it again and fails
+	let reads = 0;
+	const unreadable = {
+		...stackedQueue(openPr('aaa')),
+		prState: async () => (reads++ ? Promise.reject(new Error('gh: 502')) : openPr('aaa')),
+	};
+	const out = await decide({ cfg: stackOn(), deps: unreadable, state: null });
+	assert.equal(out.run, false, 'a blocker that cannot be read is not stacked on, and does not throw out of the preflight');
+});
+
+test('decisionFingerprint adds the stack rows only when there are any, and a changed token is a new decision', () => {
+	const queue = fingerprintOf([task('A')]);
+	assert.equal(decisionFingerprint({ queue, stacks: [] }), queue);
+	const s1 = decisionFingerprint({ queue, stacks: [{ key: 'B', token: 'A-1:inReview:aaa' }] });
+	const s2 = decisionFingerprint({ queue, stacks: [{ key: 'B', token: 'A-1:inReview:bbb' }] });
+	assert.match(s1, /^v2:[0-9a-f]{40}$/);
+	assert.notEqual(s1, s2);
+	assert.equal(decisionFingerprint({ queue, stacks: [{ key: 'B', token: 'A-1:inReview:aaa' }] }), s1, 'stable');
+});
+
+test('an in-review stack step that already started a pass is not started again for the same head', async () => {
+	const merged = (head) => ({
+		...openPr(head, { number: 2, headRefName: 'task/b', baseRefName: 'task/a' }),
+		author: 'bot',
+		stack: { number: 1, branch: 'task/a', state: 'MERGED', baseRefName: 'develop', containsHead: true, containsMerge: false },
+	});
+	const queue = (head) => deps({ inReview: [task('B-2', { state: 'inReview' })] }, { 'B-2': merged(head) });
+	const first = await decide({ cfg: stackOn(), deps: queue('h1'), state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /retarget/);
+	assert.ok(first.fingerprint, 'the step is remembered');
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: stackOn(), deps: queue('h1'), state })).run, false, 'same head, inside the window');
+	assert.equal((await decide({ cfg: stackOn(), deps: queue('h2'), state })).run, true, 'a new head');
+	const later = Date.now() + 7 * 3600_000;
+	assert.equal((await decide({ cfg: stackOn(), deps: queue('h1'), state, now: later })).run, true, 'after the window');
+});
+
+test('an approved stacked PR (state reviewed) whose blocker merged answers retarget', async () => {
+	const pr = {
+		...openPr('h1', { number: 2, headRefName: 'task/b', baseRefName: 'task/a' }),
+		author: 'bot',
+		stack: { number: 1, branch: 'task/a', state: 'MERGED', baseRefName: 'develop', containsHead: true, containsMerge: false },
+	};
+	const d = await decide({ cfg: stackOn(), deps: deps({ reviewed: [task('B-2', { state: 'reviewed' })] }, { 'B-2': pr }), state: null });
+	assert.equal(d.run, true);
+	assert.match(d.reason, /retarget/);
+	const idle = await decide({
+		cfg: stackOn(),
+		deps: deps({ reviewed: [task('C-3', { state: 'reviewed' })] }, { 'C-3': openPr('h') }),
+		state: null,
+	});
+	assert.equal(idle.run, false, 'a reviewed PR with nothing to do stays quiet');
+});
