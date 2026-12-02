@@ -825,3 +825,37 @@ process.stdin.on('data', (d) => {
 	assert.ok(fs.existsSync(path.join(other, 'usage.json')));
 	assert.equal(fs.existsSync(path.join(mine, 'usage.json')), false, 'nothing went to process.env’s folder');
 });
+
+test('throttle records a rejected stop as ISO, keeps the rest of the snapshot, and refuses any other status', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-throttle-'));
+	const epoch = Math.floor(Date.now() / 1000) + 3600;
+	// no snapshot yet: the throttle is recorded all the same
+	let r = cli(dir, ['throttle', '--status', 'rejected', '--resets-at', String(epoch)]);
+	assert.equal(r.status, 0, r.stderr);
+	let snap = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
+	assert.equal(snap.throttle.status, 'rejected');
+	assert.equal(snap.throttle.resetsAt, new Date(epoch * 1000).toISOString());
+	const at = snap.throttle.at;
+	// the same throttle again writes nothing new; an ISO date is taken as it is
+	r = cli(dir, ['throttle', '--status', 'rejected', '--resets-at', new Date(epoch * 1000).toISOString()]);
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8')).throttle.at, at);
+	// the figures already on record stay
+	fs.writeFileSync(path.join(dir, 'usage.json'), JSON.stringify({ ...snap, fiveHour: { pct: 12, resetsAt: '2099-01-01T00:00:00.000Z' } }));
+	r = cli(dir, ['throttle', '--status', 'rejected', '--resets-at', '2099-01-01T00:00:00Z']);
+	snap = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
+	assert.equal(snap.fiveHour.pct, 12);
+	assert.equal(snap.throttle.resetsAt, '2099-01-01T00:00:00.000Z');
+	// the gate now defers
+	assert.equal(JSON.parse(cli(dir, ['gate']).stdout).start, false);
+	for (const bad of [
+		['throttle', '--status', 'allowed_warning', '--resets-at', String(epoch)],
+		['throttle', '--status', 'rejected', '--resets-at', 'soon'],
+		['throttle', '--status', 'rejected'],
+		['throttle', '--resets-at', String(epoch)],
+	]) {
+		const before = fs.readFileSync(path.join(dir, 'usage.json'), 'utf8');
+		assert.equal(cli(dir, bad).status, 2, bad.join(' '));
+		assert.equal(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'), before, `${bad.join(' ')} changed nothing`);
+	}
+});

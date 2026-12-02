@@ -3,8 +3,10 @@
 //   usage.mjs read                         the snapshot and its state: fresh, stale or unknown
 //   usage.mjs gate [--improve] [--repo D]  how many new tasks this pass may start now: {start, slots, state, reason, nextCheckAt}
 //   usage.mjs report [--json]              the snapshot, the settings, the caps, the per-task estimate, the tasks in flight and the gate
+//   usage.mjs throttle --status rejected --resets-at T   record that the account refused work until T (ISO, or epoch seconds)
 // Each prints one line of JSON. Exit 0 on success (gate too when `start` is false: the caller reads the JSON), 2 on a usage error.
-// `refresh` runs claude, so it belongs to the scheduler and the doctor, outside the agent sandbox; an agent runs read, gate and report
+// `refresh` runs claude and `throttle` writes the snapshot, so both belong to the scheduler (and refresh to the doctor), outside the agent
+// sandbox; an agent runs read, gate and report
 // (scripts/guard-lib.mjs). The only way usage comes in is the official `claude` binary: no endpoint of the account, no stored token.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -412,6 +414,38 @@ export function gate({ improve = false, now = new Date(), env = process.env, con
 	return { ...decision, perTask, inFlight: flight };
 }
 
+class UsageArgError extends Error {}
+
+// The throttle a pass that hit the usage limit leaves in the snapshot (tick.sh, from its stream), through updateSnapshot. Only `rejected`
+// is a throttle: `allowed_warning` and the other statuses never stop new work, so they are refused here. `resetsAt` is an ISO date or
+// epoch seconds (what a rate_limit_event carries) and is stored as ISO. The same throttle already on record is left as it is, so the
+// pass's own watcher and this call never write it twice. -> the snapshot now on record
+export async function setThrottle({ status, resetsAt, now = new Date(), env = process.env } = {}) {
+	if (status !== 'rejected') throw new UsageArgError(`throttle takes only --status rejected (got ${status})`);
+	const raw = String(resetsAt ?? '');
+	const ms = /^\d+(\.\d+)?$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw);
+	if (!Number.isFinite(ms)) throw new UsageArgError(`--resets-at is not a date: ${raw}`);
+	const iso = new Date(ms).toISOString();
+	return updateSnapshot(
+		(cur) => {
+			if (cur?.throttle?.status === status && cur.throttle.resetsAt === iso) return cur;
+			const base = cur ?? {
+				fetchedAt: null,
+				source: 'get_usage',
+				subscription: null,
+				fiveHour: null,
+				week: null,
+				scoped: [],
+				activeLimit: null,
+				error: null,
+				errorAt: null,
+			};
+			return { ...base, throttle: { status, resetsAt: iso, at: now.toISOString() } };
+		},
+		{ env },
+	);
+}
+
 export function report({ now = new Date(), env = process.env, config, repoState } = {}) {
 	const settings = usageSettings({ config, env });
 	const snap = readSnapshot(env);
@@ -427,22 +461,31 @@ export function report({ now = new Date(), env = process.env, config, repoState 
 	};
 }
 
-const USAGE = 'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json]';
+const USAGE =
+	'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json] | throttle --status rejected --resets-at <ISO or epoch s>';
+const VALUED = ['--repo', '--status', '--resets-at'];
 
 // -> { cmd, flags } or null when the command line is not one of the forms above
 function parseArgs(argv) {
 	const [cmd, ...rest] = argv;
-	const allowed = { refresh: ['--force'], read: [], gate: ['--improve', '--repo'], report: ['--json'] }[cmd];
+	const allowed = {
+		refresh: ['--force'],
+		read: [],
+		gate: ['--improve', '--repo'],
+		report: ['--json'],
+		throttle: ['--status', '--resets-at'],
+	}[cmd];
 	if (!allowed) return null;
 	const flags = {};
 	for (let i = 0; i < rest.length; i++) {
 		const a = rest[i];
 		if (!allowed.includes(a)) return null;
-		if (a === '--repo') {
+		if (VALUED.includes(a)) {
 			if (!rest[i + 1] || rest[i + 1].startsWith('--')) return null;
-			flags.repo = rest[++i];
+			flags[a.slice(2)] = rest[++i];
 		} else flags[a.slice(2)] = true;
 	}
+	if (cmd === 'throttle' && (!flags.status || !flags['resets-at'])) return null;
 	return { cmd, flags };
 }
 
@@ -460,7 +503,15 @@ async function main(argv) {
 		const snap = readSnapshot();
 		out = { ...(snap ?? {}), state: snapshotState(snap, now, usageSettings().pollMinutes) };
 	} else if (cmd === 'gate') out = gate({ now, improve: Boolean(flags.improve), repoState: flags.repo });
-	else out = report({ now });
+	else if (cmd === 'throttle') {
+		try {
+			out = await setThrottle({ status: flags.status, resetsAt: flags['resets-at'], now });
+		} catch (e) {
+			if (!(e instanceof UsageArgError)) throw e;
+			console.error(`usage.mjs: ${e.message}`);
+			process.exit(2);
+		}
+	} else out = report({ now });
 	console.log(JSON.stringify(out));
 }
 
