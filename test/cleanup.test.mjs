@@ -290,6 +290,23 @@ test('the ports lock goes when its owner is gone, stays while the owner runs, go
 	assert.equal(fs.existsSync(path.join(live, 'ports.lock')), false);
 });
 
+test('the walk lock goes when its owner is gone and stays while the owner runs, even with takeover', async () => {
+	const lockOf = (owner) => {
+		const state = tmp();
+		fs.mkdirSync(path.join(state, 'walk.lock'));
+		fs.writeFileSync(path.join(state, 'walk.lock', 'owner'), `${owner} APP-1\n`);
+		return state;
+	};
+	const dead = lockOf(321);
+	const d = await cleanup({ run: machine({ alive: [] }).run, state: dead, cfg: load() });
+	assert.equal(fs.existsSync(path.join(dead, 'walk.lock')), false);
+	assert.ok(d.done.some((x) => x.what === 'walk lock released'));
+	const live = lockOf(322);
+	const r = await cleanup({ takeover: true, run: machine({ alive: [322] }).run, state: live, cfg: load() });
+	assert.equal(fs.existsSync(path.join(live, 'walk.lock')), true);
+	assert.match(r.left.find((l) => l.what === 'walk lock').why, /pid 322.*APP-1/);
+});
+
 test('cleanup passes its own state folder to the commands it runs', async () => {
 	const { state, cfg } = noWorktreeState();
 	const calls = [];
