@@ -32,6 +32,7 @@ export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver
 
 export const ENV_OVERRIDES = {
 	'caps.maxOpenPrs': 'DF_MAX_OPEN_PRS',
+	'caps.maxStackedPrs': 'DF_MAX_STACKED_PRS',
 	'caps.maxConcurrent': 'DF_MAX_CONCURRENT',
 	'caps.maxBudgetUsd': 'DF_MAX_BUDGET_USD',
 	'tasks.source': 'DF_TASK_SOURCE',
@@ -418,6 +419,9 @@ export function validate(config) {
 	if (unblock !== undefined && typeof unblock !== 'boolean') problems.push('tasks.unblockOnPr must be true or false');
 	const depth = dig(config, 'caps.maxStackDepth');
 	if (depth !== undefined && !(Number.isInteger(depth) && depth >= 1)) problems.push('caps.maxStackDepth must be a positive integer');
+	const stackedCap = dig(config, 'caps.maxStackedPrs');
+	if (stackedCap !== undefined && !(Number.isInteger(stackedCap) && stackedCap >= 1))
+		problems.push('caps.maxStackedPrs must be a positive integer');
 	if (dig(config, 'cleanup.takeover') !== undefined)
 		problems.push(
 			'cleanup.takeover is not a setting: a repository file cannot grant takeover. The machine owner sets DF_TAKEOVER=1 in <state>/.env.local (or the shell that starts a run)',

@@ -1,7 +1,7 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { countOpen, factoryPrs, mentionsKey } from '../scripts/open-prs.mjs';
+import { atCap, countOpen, factoryPrs, mentionsKey, splitStacked } from '../scripts/open-prs.mjs';
 
 const prs = [
 	{ number: 1, title: 'Fix the arm button [APP-390]', headRefName: 'bug/APP-390-fix-arm' },
@@ -41,7 +41,57 @@ test('the count comes from tickets in progress or in review, and the person’s 
 		prs: async () => prs,
 	});
 	assert.deepEqual(asked, ['inProgress', 'inReview']);
-	assert.deepEqual(r, { open: 2, keys: [1, 4], inFlight: 2 });
+	assert.deepEqual(r, { open: 2, keys: [1, 4], stacked: 0, stackedKeys: [], inFlight: 2 });
+});
+
+const note = (n, branch) => `Summary.\n\nThis PR is stacked on PR #${n} (branch \`${branch}\`): review only the commits after it.`;
+// n stacked PRs (keys S-1..S-n) and m ordinary ones (O-1..O-m)
+const mix = (stacked, ordinary) => ({
+	keys: [...Array.from({ length: stacked }, (_, i) => `S-${i + 1}`), ...Array.from({ length: ordinary }, (_, i) => `O-${i + 1}`)],
+	prs: [
+		...Array.from({ length: stacked }, (_, i) => ({
+			number: 100 + i,
+			title: `Stacked [S-${i + 1}]`,
+			headRefName: `task/S-${i + 1}-x`,
+			body: note(99, 'task/base'),
+		})),
+		...Array.from({ length: ordinary }, (_, i) => ({
+			number: 200 + i,
+			title: `Plain [O-${i + 1}]`,
+			headRefName: `task/O-${i + 1}-x`,
+			body: 'Just a summary.',
+		})),
+	],
+});
+const counted = async ({ keys, prs }) => countOpen({ list: async () => keys.map((key) => ({ key })), prs: async () => prs });
+const caps = { max: 3, maxStacked: 10 };
+
+test('stacked PRs are counted apart: nine stacked and two ordinary PRs leave room under the caps (3 and 10)', async () => {
+	const r = await counted(mix(9, 2));
+	assert.equal(r.open, 2, 'the ordinary count leaves the stacked ones out');
+	assert.equal(r.stacked, 9);
+	assert.equal(r.stackedKeys.length, 9);
+	assert.deepEqual(atCap(r, caps), { open: false, stacked: false, any: false });
+});
+
+test('ten stacked PRs are at the stacked cap, and a stack never trips the ordinary cap', async () => {
+	const ten = await counted(mix(10, 2));
+	assert.deepEqual(atCap(ten, caps), { open: false, stacked: true, any: true });
+	const eleven = await counted(mix(11, 2));
+	assert.equal(eleven.stacked, 11);
+	assert.equal(atCap(eleven, caps).stacked, true, 'an eleventh is over');
+	const ordinary = await counted(mix(0, 3));
+	assert.deepEqual(atCap(ordinary, caps), { open: true, stacked: false, any: true });
+	assert.equal(atCap(await counted(mix(8, 0)), { max: 1, maxStacked: 10 }).any, false, 'a long stack alone is under a cap of 1');
+});
+
+test('a PR whose body is missing or has no stack note is ordinary', () => {
+	const r = factoryPrs([{ number: 1, title: 'x [A-1]', headRefName: 'b' }], ['A-1']);
+	assert.deepEqual(
+		splitStacked(r).ordinary.map((p) => p.number),
+		[1],
+	);
+	assert.deepEqual(splitStacked(r).stacked, []);
 });
 
 test('a failure is an error, not a zero: unknown never claims', async () => {

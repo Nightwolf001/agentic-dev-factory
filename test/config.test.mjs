@@ -896,3 +896,16 @@ test('setIn refuses to write into a settings file that is not a JSON object and 
 		assert.equal(fs.readFileSync(userFile, 'utf8'), text, `${what}: bytes unchanged`);
 	}
 });
+
+test('caps.maxStackedPrs defaults to 10, takes DF_MAX_STACKED_PRS, and must be a positive integer', () => {
+	const c = load();
+	assert.equal(c.caps.maxStackedPrs, 10);
+	assert.equal(get('caps.maxStackedPrs', { config: c, env: { DF_MAX_STACKED_PRS: '4' } }), 4);
+	for (const bad of [0, -1, 2.5, '10', null]) {
+		assert.ok(
+			validate({ ...c, caps: { ...c.caps, maxStackedPrs: bad } }).some((p) => /caps\.maxStackedPrs must be a positive integer/.test(p)),
+			String(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, caps: { ...c.caps, maxStackedPrs: 1 } }), []);
+});

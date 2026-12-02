@@ -132,7 +132,8 @@
 		"maxResumes": 2,
 		"maxDecisions": 1,
 		"frontierRepeatHours": 6,
-		"maxStackDepth": 3
+		"maxStackDepth": 3,
+		"maxStackedPrs": 10
 	},
 	"models": {
 		"orchestrator": "sonnet",

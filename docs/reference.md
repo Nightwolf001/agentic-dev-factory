@@ -326,6 +326,7 @@ dev-factory config validate                   # lists every problem; also part o
 | Setting                     | Variable                        |
 | --------------------------- | ------------------------------- |
 | `caps.maxOpenPrs`           | `DF_MAX_OPEN_PRS`               |
+| `caps.maxStackedPrs`        | `DF_MAX_STACKED_PRS`            |
 | `caps.maxConcurrent`        | `DF_MAX_CONCURRENT`             |
 | `caps.maxBudgetUsd`         | `DF_MAX_BUDGET_USD`             |
 | `caps.maxResumes`           | `DF_MAX_RESUMES`                |
@@ -495,6 +496,7 @@ Every setting, with its default. `see config.json` means the default is a longer
 | `caps.maxDecisions`        | `1`     | Decisions an agent may make on one task (`blocked.agentDecides`) before it is blocked for a person.                                                                                 |
 | `caps.frontierRepeatHours` | `6`     | Hours before an unchanged queue is looked at again by a paid session.                                                                                                               |
 | `caps.maxStackDepth`       | `3`     | PRs in one stack, the new one included; a task that would be deeper waits for a merge.                                                                                              |
+| `caps.maxStackedPrs`       | `10`    | Stacked factory PRs open at once (PRs whose body carries the stack note); they do not count toward `caps.maxOpenPrs`. A pass stops claiming at this number.                         |
 
 #### Blocked tasks
 
@@ -772,7 +774,7 @@ A scheduled job runs in a real environment: `TERM=xterm-256color` (project scrip
 
 `dev-factory install --apply` adds the marketplaces and runs `dev-factory plugins sync`, which installs the optional plugins too (`DF_INSTALL_OPTIONAL=0` skips them), then `dev-factory mcp sync` after it has written the launcher, so a server saved earlier that starts through it (`jira`) is added now (without `--apply` both only print their plan); it exits 1 when a plugin, marketplace or MCP server cannot be installed, after trying the rest. `dev-factory update` refreshes the marketplaces, updates every installed copy of the plugin, checks each copy's version and files on disk, and removes cached versions nothing refers to (not an installed one, not the newest of a plugin, not one changed in the last 24 hours, `DF_PRUNE_KEEP_HOURS`); `--check` changes nothing and says what would change. After a successful update it runs `dev-factory mcp sync` and `dev-factory plugins sync` from the newest installed copy, so what Claude holds follows your settings under the new version's rules; a failure there is a warning, not a failed update. A running session keeps the version it started with.
 
-A pass that cannot reach a tool it needs (the task source, GitHub) waits for MCP servers still connecting, then ends with `tick: aborted <reason>` and claims, comments and blocks nothing. The scheduler does not remember that queue as looked at, so the next pass reads it again. The open-PR cap counts only the factory's own PRs (`scripts/open-prs.mjs`): those whose title or branch carries, as a whole word, the key of a task in progress or in review. A count that fails is "unknown", and unknown never claims.
+A pass that cannot reach a tool it needs (the task source, GitHub) waits for MCP servers still connecting, then ends with `tick: aborted <reason>` and claims, comments and blocks nothing. The scheduler does not remember that queue as looked at, so the next pass reads it again. The open-PR cap counts only the factory's own PRs (`scripts/open-prs.mjs`): those whose title or branch carries, as a whole word, the key of a task in progress or in review. PRs that carry the stack note are counted apart against `caps.maxStackedPrs` (`stacked` in its output), so a stack of dependent PRs does not use up `caps.maxOpenPrs`; reaching either cap stops claiming. A count that fails is "unknown", and unknown never claims.
 
 Every agent a command dispatches runs with the model and effort its settings name: `dev-factory config agent <role>` prints `{"model","effort"}` from `models.<role>`, `models.efforts.<role>` and `models.effort`, and the commands pass both to the Agent tool, so `models.reviewer` and the others take effect. A pass record (`~/.dev-factory/runs/runs.jsonl`) carries `wallMs`, the clock time of the whole pass (`durationMs` covers only the last session), and `subtype`, how the session ended.
 
