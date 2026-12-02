@@ -119,18 +119,44 @@ function bindings(env, { all = false, now = Date.now() } = {}) {
 	return out;
 }
 
+// The newest modification time (ms) among the binding file, the worktree's .dev-factory/run.json and the files directly in its
+// .dev-factory folder (the hand-off, build and QA markers an agent writes as it works); a folder inside it is not looked into.
+function newestActivity(env, agentId, root) {
+	const dir = path.join(root, '.dev-factory');
+	const files = [path.join(bindingsDir(env), `${agentId}.json`)];
+	try {
+		for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isFile()) files.push(path.join(dir, e.name));
+	} catch {
+		// no folder: the binding's own file is all there is
+	}
+	let newest = 0;
+	for (const f of files) {
+		try {
+			newest = Math.max(newest, fs.statSync(f).mtimeMs);
+		} catch {
+			// removed meanwhile
+		}
+	}
+	return newest;
+}
+
 // The worktrees in the state folder of `env` that have a factory agent working in them at `now` (ms): a binding on record that is not
 // past MAX_BINDING_AGE_MS, whose worktree still holds a run, and whose run is still for the binding's role. That is the reading
 // boundRun gives a hook, so a stage that moved on, a worktree that is gone and a binding left by an agent that died long ago are not
 // counted; the stop gate and the scheduler's role write remove a binding as soon as its agent stops. Several agents in one worktree
 // count once. Never throws.
-export function liveWorktrees(env = process.env, now = Date.now()) {
+//
+// `activeMs` adds a bound on activity, for a count that must not be held by an agent killed without a stop: the binding also needs
+// something it owns to have changed within that time (see newestActivity). Without it the binding's age alone decides.
+export function liveWorktrees(env = process.env, now = Date.now(), { activeMs } = {}) {
 	const roots = new Set();
 	try {
-		for (const [, b] of bindings(env, { now })) {
+		for (const [id, b] of bindings(env, { now })) {
 			const root = canon(b.worktree);
 			const run = readRun(root);
-			if (run && runRoleOf(run) === b.role) roots.add(root);
+			if (!run || runRoleOf(run) !== b.role) continue;
+			if (activeMs > 0 && now - newestActivity(env, id, root) > activeMs) continue;
+			roots.add(root);
 		}
 	} catch {
 		// an unreadable folder holds no live agent

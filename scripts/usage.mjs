@@ -65,36 +65,74 @@ function writeSnapshot(snap, env) {
 	}
 }
 
-// A lock is a folder made with mkdir, which only one caller can do. One older than LOCK_STALE_MS was left by a process that died: it is
-// moved aside (one rename wins) and made again. The lock covers a probe, so it is held for 20 seconds at most.
-async function withLock(fn, { env = process.env, waitMs = LOCK_WAIT_MS } = {}) {
+// A lock is a folder made with mkdir, which only one caller can do, holding a file `owner` with the token of the process that made it.
+// One older than LOCK_STALE_MS was left by a process that died. Taking it over is itself one process at a time, under a second folder
+// made the same way (`usage.lock.reclaim`): the reclaimer looks at the lock again once it holds that folder, so a lock another waiter
+// made a moment ago is fresh and stays. A holder removes the lock on release only while the token in it is its own, so a lock that
+// was taken over from it is left to its new owner. The lock covers a probe, so it is held for 20 seconds at most.
+const RECLAIM_STALE_MS = 30000;
+const ownerToken = () => crypto.randomBytes(8).toString('hex');
+const ageOf = (f) => Date.now() - fs.statSync(f).mtimeMs;
+
+// -> whether it removed the stale lock
+function reclaim(lock) {
+	const mutex = `${lock}.reclaim`;
+	try {
+		fs.mkdirSync(mutex);
+	} catch (e) {
+		// a reclaim folder older than a few milliseconds' work was left by a process that died
+		try {
+			if (e.code === 'EEXIST' && ageOf(mutex) > RECLAIM_STALE_MS) fs.rmSync(mutex, { recursive: true, force: true });
+		} catch {
+			// gone already
+		}
+		return false;
+	}
+	try {
+		if (ageOf(lock) <= LOCK_STALE_MS) return false;
+		fs.rmSync(lock, { recursive: true, force: true });
+		return true;
+	} catch {
+		return false; // the lock is gone
+	} finally {
+		fs.rmSync(mutex, { recursive: true, force: true });
+	}
+}
+
+async function withLock(fn, { env = process.env, waitMs = LOCK_WAIT_MS, onStale } = {}) {
 	const lock = lockPath(env);
 	fs.mkdirSync(machineDir(env), { recursive: true });
 	const deadline = Date.now() + waitMs;
+	const token = ownerToken();
 	for (;;) {
 		try {
 			fs.mkdirSync(lock);
+			fs.writeFileSync(path.join(lock, 'owner'), token);
 			break;
 		} catch (e) {
 			if (e.code !== 'EEXIST') throw e;
 		}
+		let stale = false;
 		try {
-			if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
-				const aside = `${lock}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.stale`;
-				fs.renameSync(lock, aside);
-				fs.rmSync(aside, { recursive: true, force: true });
-				continue;
-			}
+			stale = ageOf(lock) > LOCK_STALE_MS;
 		} catch {
-			continue; // gone or moved by another process: try again
+			continue; // gone: try again
+		}
+		if (stale) {
+			await onStale?.();
+			if (reclaim(lock)) continue;
 		}
 		if (Date.now() > deadline) throw new Error('the usage lock is held by another process');
-		await sleep(25);
+		await sleep(stale ? 10 : 25);
 	}
 	try {
 		return await fn();
 	} finally {
-		fs.rmSync(lock, { recursive: true, force: true });
+		try {
+			if (fs.readFileSync(path.join(lock, 'owner'), 'utf8') === token) fs.rmSync(lock, { recursive: true, force: true });
+		} catch {
+			// the lock is gone or no longer ours
+		}
 	}
 }
 
@@ -114,7 +152,25 @@ export async function updateSnapshot(mutator, opts = {}) {
 
 // Runs claude with the get_usage request and collects its stream-json output until the answer to the request (id u1) arrives, then ends
 // its input and stops it. -> { lines: object[], timedOut } ; rejects when claude cannot be started. `opts.command` and `opts.args`
-// stand in for claude and its arguments (tests).
+// stand in for claude and its arguments (tests); `opts.env` is the environment it runs in (its folder is that environment's machine folder).
+// The file a bare command name stands for on the PATH of `env`: the spawn call looks a name up on this process's own PATH, not the
+// environment it is given, so a caller's PATH would be ignored. A name with a slash, or one that is not found, is left as it is.
+function resolveCommand(command, env) {
+	if (command.includes('/')) return command;
+	for (const dir of String(env.PATH ?? '')
+		.split(path.delimiter)
+		.filter(Boolean)) {
+		const file = path.join(dir, command);
+		try {
+			fs.accessSync(file, fs.constants.X_OK);
+			if (fs.statSync(file).isFile()) return file;
+		} catch {
+			// not here
+		}
+	}
+	return command;
+}
+
 export function runProbe(args, stdinLine, timeoutMs, opts = {}) {
 	return new Promise((resolve, reject) => {
 		const lines = [];
@@ -131,6 +187,12 @@ export function runProbe(args, stdinLine, timeoutMs, opts = {}) {
 				// already closed
 			}
 			child?.kill();
+			// a probe that ignores the stop signal is killed outright; the timer does not keep this process alive
+			const hard = setTimeout(() => {
+				if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+			}, 2000);
+			hard.unref();
+			child?.stdout.destroy();
 			resolve({ lines, timedOut });
 		};
 		const take = (text) => {
@@ -145,8 +207,13 @@ export function runProbe(args, stdinLine, timeoutMs, opts = {}) {
 		};
 		const timer = setTimeout(() => finish(true), timeoutMs);
 		try {
-			fs.mkdirSync(machineDir(), { recursive: true });
-			child = spawn(opts.command ?? 'claude', opts.args ?? args, { cwd: machineDir(), stdio: ['pipe', 'pipe', 'ignore'] });
+			const env = opts.env ?? process.env;
+			fs.mkdirSync(machineDir(env), { recursive: true });
+			child = spawn(resolveCommand(opts.command ?? 'claude', env), opts.args ?? args, {
+				cwd: machineDir(env),
+				env,
+				stdio: ['pipe', 'pipe', 'ignore'],
+			});
 		} catch (e) {
 			clearTimeout(timer);
 			return reject(e);
@@ -173,6 +240,15 @@ export function runProbe(args, stdinLine, timeoutMs, opts = {}) {
 		});
 		child.stdin.write(`${stdinLine}\n`);
 	});
+}
+
+// The promise, or a timed-out result when it has not settled after `ms`: a runner that never answers must not hold the lock.
+function withDeadline(promise, ms) {
+	let timer;
+	const late = new Promise((resolve) => {
+		timer = setTimeout(() => resolve({ lines: [], timedOut: true }), ms);
+	});
+	return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
 // The get_usage payload out of a probe's output, or an Error that says why there is none.
@@ -205,14 +281,7 @@ const recent = (iso, now, minutes) => {
 // Reads the usage from claude unless the snapshot (or the last failed attempt) is younger than pollMinutes, or --force. At most one probe
 // runs at a time on the machine: the others wait for the lock and then find the snapshot fresh. A failure (no answer in 20 s, claude
 // missing, a changed shape) keeps the old figures and records `error` and `errorAt`; it never throws. -> the snapshot
-export async function refresh({
-	run = runProbe,
-	now = new Date(),
-	force = false,
-	pollMinutes,
-	timeoutMs = PROBE_TIMEOUT_MS,
-	env = process.env,
-} = {}) {
+export async function refresh({ run, now = new Date(), force = false, pollMinutes, timeoutMs = PROBE_TIMEOUT_MS, env = process.env } = {}) {
 	const poll = Number.isFinite(pollMinutes) ? pollMinutes : Number(settingOf('pollMinutes', load(), env)) || DEFAULTS.pollMinutes;
 	const fresh = (s) => !force && s && (recent(s.fetchedAt, now, poll) || recent(s.errorAt, now, poll));
 	const quick = readSnapshot(env);
@@ -222,7 +291,11 @@ export async function refresh({
 			async (cur) => {
 				if (fresh(cur)) return cur;
 				try {
-					const payload = payloadOf(await run(PROBE_ARGS, PROBE_LINE, timeoutMs), timeoutMs);
+					const result = await withDeadline(
+						run ? run(PROBE_ARGS, PROBE_LINE, timeoutMs) : runProbe(PROBE_ARGS, PROBE_LINE, timeoutMs, { env }),
+						timeoutMs + 1000,
+					);
+					const payload = payloadOf(result, timeoutMs);
 					return { ...parseGetUsage(payload, now), throttle: cur?.throttle ?? null };
 				} catch (e) {
 					const why = e instanceof UsageShapeError ? `get_usage shape changed: ${e.message}` : e?.message || String(e);
@@ -272,11 +345,12 @@ function stateFolders(machine) {
 // agent binding in a state folder's agents/ (`liveWorktrees` in scripts/run-context.mjs: the binding is not past its 12 hours and its
 // worktree still holds a run for the binding's role, the reading the hooks use, and the stop gate removes a binding when its agent
 // stops), counted once however many agents are bound to it. A task waiting for review, for QA or for the next pass has no live binding.
-export function countInFlight({ machineDir: machine = machineDir(), now = new Date() } = {}) {
+export function countInFlight({ machineDir: machine = machineDir(), now = new Date(), stallMinutes = usageSettings().stallMinutes } = {}) {
 	const byRepo = {};
 	const all = new Set();
+	const activeMs = stallMinutes > 0 ? stallMinutes * 60000 : undefined;
 	for (const { key, dir } of stateFolders(machine)) {
-		const roots = liveWorktrees({ ...process.env, DF_STATE_DIR: dir }, now.getTime());
+		const roots = liveWorktrees({ ...process.env, DF_STATE_DIR: dir }, now.getTime(), { activeMs });
 		if (!roots.length) continue;
 		byRepo[key] = roots.length;
 		for (const r of roots) all.add(r);
@@ -306,7 +380,7 @@ export function perTaskEstimate({ machine = machineDir(), settings = usageSettin
 export function gate({ improve = false, now = new Date(), env = process.env, config, repoState } = {}) {
 	const settings = usageSettings({ config, env });
 	const machine = machineDir(env);
-	const inFlight = countInFlight({ machineDir: machine, now });
+	const inFlight = countInFlight({ machineDir: machine, now, stallMinutes: settings.stallMinutes });
 	const own = path.resolve(repoState ?? env.DF_STATE_DIR ?? machine);
 	const key = own === path.resolve(machine) ? '.' : path.basename(own);
 	const flight = { machine: inFlight.machine, repo: inFlight.byRepo[key] ?? 0 };

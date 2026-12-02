@@ -364,11 +364,10 @@ test('a hanging probe is cut at the timeout and keeps the old snapshot', async (
 	machine();
 	const t0 = new Date(Date.now() - 10 * 60000);
 	await usage.refresh({ run: stubRun().run, now: t0 });
-	const hang = async (args, line, timeoutMs) => {
-		await new Promise((r) => setTimeout(r, timeoutMs));
-		return { lines: [], timedOut: true };
-	};
+	const hang = () => new Promise(() => {}); // never answers, never rejects
+	const started = Date.now();
 	const snap = await usage.refresh({ run: hang, now: new Date(), timeoutMs: 50 });
+	assert.ok(Date.now() - started < 3000, 'refresh gives up one second after the timeout');
 	assert.equal(snap.fiveHour.pct, 11, 'the old figures stay');
 	assert.equal(snap.fetchedAt, t0.toISOString());
 	assert.match(snap.error, /timeout/);
@@ -660,4 +659,156 @@ test('refresh through the CLI with no claude on the PATH records the error and e
 	const out = JSON.parse(r.stdout);
 	assert.ok(out.error, 'the failure is in the snapshot');
 	assert.equal(JSON.parse(cli(dir, ['read'], { PATH: empty }).stdout).state, 'unknown');
+});
+
+// ---- fix round 1: the lock, the activity bound, the probe's process ----
+
+const fakeClaude = (dir, body) => {
+	const f = path.join(dir, 'claude');
+	fs.writeFileSync(f, `#!/usr/bin/env node\n${body}`, { mode: 0o755 });
+	return f;
+};
+const alive = (pid) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('two waiters that find the same stale lock reclaim it one at a time: exactly one holder', async () => {
+	const dir = machine();
+	const lock = path.join(dir, 'usage.lock');
+	fs.mkdirSync(lock);
+	const old = new Date(Date.now() - 120000);
+	fs.utimesSync(lock, old, old);
+	let waiting = 0;
+	// both see the lock as stale before either reclaims it
+	const onStale = async () => {
+		waiting++;
+		while (waiting < 2) await sleep(5);
+	};
+	let active = 0;
+	let most = 0;
+	const mutate = async (s) => {
+		active++;
+		most = Math.max(most, active);
+		await sleep(60);
+		active--;
+		return { n: (s?.n ?? 0) + 1 };
+	};
+	await Promise.all([usage.updateSnapshot(mutate, { onStale }), usage.updateSnapshot(mutate, { onStale })]);
+	assert.equal(most, 1, 'never two holders at once');
+	assert.equal(usage.readSnapshot().n, 2, 'no lost update');
+	assert.equal(fs.existsSync(lock), false);
+	assert.equal(fs.existsSync(`${lock}.reclaim`), false, 'the reclaim mutex is released');
+});
+
+test('a release by a non-owner leaves the current owner’s lock in place', async () => {
+	const dir = machine();
+	const lock = path.join(dir, 'usage.lock');
+	await usage.updateSnapshot(async () => {
+		// the lock was taken over while this holder ran: it now belongs to someone else
+		fs.writeFileSync(path.join(lock, 'owner'), 'someone-else');
+		return { n: 1 };
+	});
+	assert.equal(fs.readFileSync(path.join(lock, 'owner'), 'utf8'), 'someone-else', 'the other owner keeps its lock');
+	fs.rmSync(lock, { recursive: true });
+	await usage.updateSnapshot(() => ({ n: 2 }));
+	assert.equal(fs.existsSync(lock), false, 'an owner releases its own lock');
+});
+
+test('a task whose binding and run files have been quiet for stallMinutes is not in flight; a touched one is', () => {
+	const dir = machine();
+	const a = repoState(dir, 'app-aaaa');
+	const wt = worktree();
+	bind(a, 'agent1', wt);
+	const hoursAgo = (h) => new Date(Date.now() - h * 3600000);
+	const age = (file, when) => fs.utimesSync(file, when, when);
+	const files = () => [path.join(a, 'agents', 'agent1.json'), path.join(wt, '.dev-factory', 'run.json')];
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'build.done'), '');
+	const quiet = () => {
+		for (const f of [...files(), path.join(wt, '.dev-factory', 'build.done')]) age(f, hoursAgo(2));
+	};
+	quiet();
+	const count = (stallMinutes) => usage.countInFlight({ machineDir: dir, now: new Date(), stallMinutes });
+	assert.deepEqual(count(90), { machine: 0, byRepo: {} }, 'two hours quiet against 90 minutes');
+	assert.equal(count(180).machine, 1, 'inside a longer stall time it still counts');
+	// each kind of activity brings it back
+	age(path.join(wt, '.dev-factory', 'build.done'), new Date(Date.now() - 60000));
+	assert.deepEqual(count(90), { machine: 1, byRepo: { 'app-aaaa': 1 } }, 'a file in .dev-factory touched a minute ago');
+	quiet();
+	age(files()[1], new Date(Date.now() - 60000));
+	assert.equal(count(90).machine, 1, 'run.json touched a minute ago');
+	quiet();
+	age(files()[0], new Date(Date.now() - 60000));
+	assert.equal(count(90).machine, 1, 'the binding touched a minute ago');
+	quiet();
+	// a subfolder of .dev-factory is not looked into: only the files directly in it
+	fs.mkdirSync(path.join(wt, '.dev-factory', 'qa'));
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'qa', 'run-1.json'), '{}');
+	assert.equal(count(90).machine, 0);
+	assert.equal(usage.countInFlight({ machineDir: dir, now: new Date() }).machine, 0, 'caps.stallMinutes (90) is the default');
+});
+
+test('the gate counts a quiet binding as not in flight, so a dead agent does not hold the slot', async () => {
+	const dir = machine();
+	await writeSnap();
+	const a = repoState(dir, 'app-aaaa');
+	const wt = worktree();
+	bind(a, 'agent1', wt);
+	assert.deepEqual(JSON.parse(cli(a, ['gate']).stdout).inFlight, { machine: 1, repo: 1 });
+	assert.equal(JSON.parse(cli(a, ['gate']).stdout).slots, 0, 'a live agent holds the one slot');
+	const old = new Date(Date.now() - 3 * 3600000);
+	for (const f of [path.join(a, 'agents', 'agent1.json'), path.join(wt, '.dev-factory', 'run.json')]) fs.utimesSync(f, old, old);
+	const d = JSON.parse(cli(a, ['gate']).stdout);
+	assert.deepEqual(d.inFlight, { machine: 0, repo: 0 });
+	assert.equal(d.slots, 1);
+});
+
+test('a probe that ignores the stop signal is killed outright after 2 seconds', async () => {
+	const dir = machine();
+	const pidFile = path.join(dir, 'pid');
+	const fake = fakeClaude(
+		dir,
+		`require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`,
+	);
+	const r = await usage.runProbe(usage.PROBE_ARGS, usage.PROBE_LINE, 600, { command: fake });
+	assert.equal(r.timedOut, true);
+	const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+	assert.equal(alive(pid), true, 'still running right after the stop signal');
+	const end = Date.now() + 5000;
+	while (alive(pid) && Date.now() < end) await sleep(100);
+	assert.equal(alive(pid), false, 'gone after the kill');
+});
+
+test('refresh gives the probe the environment it was given: its folder, its PATH, its snapshot', async () => {
+	const mine = machine(); // process.env points here; the call below must not use it
+	const other = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-env-'));
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-bin-'));
+	const cwdFile = path.join(other, 'cwd.txt');
+	fakeClaude(
+		bin,
+		`require('node:fs').writeFileSync(${JSON.stringify(cwdFile)}, process.cwd());
+let buf = '';
+process.stdin.on('data', (d) => {
+	buf += d;
+	if (!buf.includes('\\n')) return;
+	const req = JSON.parse(buf.split('\\n')[0]);
+	process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { subscription_type: 'max', rate_limits_available: true, rate_limits: { five_hour: { utilization: 33, resets_at: '2099-01-01T00:00:00Z' }, seven_day: { utilization: 44, resets_at: '2099-01-02T00:00:00Z' } } } } }) + '\\n');
+});
+`,
+	);
+	const env = { ...process.env, DF_STATE_DIR: other, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+	const snap = await usage.refresh({ env, now: new Date() });
+	assert.equal(snap.error, null);
+	assert.equal(snap.fiveHour.pct, 33);
+	assert.equal(fs.realpathSync(fs.readFileSync(cwdFile, 'utf8')), fs.realpathSync(other), 'claude ran in the given machine folder');
+	assert.ok(fs.existsSync(path.join(other, 'usage.json')));
+	assert.equal(fs.existsSync(path.join(mine, 'usage.json')), false, 'nothing went to process.env’s folder');
 });
