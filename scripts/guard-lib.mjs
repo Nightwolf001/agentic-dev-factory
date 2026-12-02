@@ -982,6 +982,13 @@ const MACHINE_WHY = {
 	secret: 'credentials (ssh and cloud keys, the gh token)',
 };
 
+// The usage figures the scheduler sizes passes by, in a state folder: the machine's usage snapshot, a pass's running spend and a runs
+// ledger. Only the factory's scripts write them (usage.mjs, usage-ledger.mjs, run-record.mjs, in node, where no hook sees it), so the edit
+// tools and a shell write are refused for every session, the scheduler's own included, which may otherwise keep its state.
+const USAGE_FILES = /(^|\/)(usage\.json|pass-spend\.json|runs\/runs\.jsonl)$/i;
+const USAGE_WHY = "the usage snapshot, the pass spend and the runs ledger are written only by the factory's scripts";
+const usageFile = (abs, place) => place === 'state' && USAGE_FILES.test(abs);
+
 // -> a reason, or null. `st` carries the directory the command is in and the variables paths are built from.
 function denyMachinePaths(seg, inv, ctx, st) {
 	const { cmd, args, tokens, head } = inv;
@@ -990,6 +997,7 @@ function denyMachinePaths(seg, inv, ctx, st) {
 	let runState = false;
 	let runStateDir = false;
 	let ancestor = false;
+	let usage = false;
 	// a link made in, into or from the owner's settings folder (hard or symbolic): a write through it lands outside the cases
 	let underProjectDir = cmd === 'ln' && hasProjectDir(st.cwd);
 	const writer = FILE_WRITERS.has(cmd);
@@ -1014,6 +1022,7 @@ function denyMachinePaths(seg, inv, ctx, st) {
 				if (!place && runStatePlace(real, ctx.key)) runState = true;
 				if (cmd === 'ln' && hasProjectDir(real)) underProjectDir = true;
 			}
+			if (usageFile(abs, place) || (abs.startsWith('/') && usageFile(realPath(abs), protectedPlace(realPath(abs), ctx)))) usage = true;
 			// the scheduler's own passes keep their state; only a factory agent is kept out of it
 			if (place === 'state' && !FACTORY_ROLES.has(ctx.role)) continue;
 			// recorded as the shell passes it on, so it compares with the command's own (unquoted) script and launcher words
@@ -1024,6 +1033,7 @@ function denyMachinePaths(seg, inv, ctx, st) {
 	// credentials are not read either
 	const secret = hits.find((h) => h.place === 'secret');
 	if (secret) return `${MACHINE_WHY.secret} are not available to a run, not even to read`;
+	if (usage && (WRITE_LIKE.test(seg) || writer) && !readsOnly(seg, cmd, args)) return USAGE_WHY;
 	// the folder that holds run state or the factory's files, removed or moved whole
 	if (runStateDir && /^(rm|rmdir|mv|unlink|shred|truncate)$/.test(cmd))
 		return 'the folders that hold run state and factory files (.dev-factory, .factory, dev-factory, .claude) are not removed or moved from a run';
@@ -1440,6 +1450,8 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	const abs = path.posix.resolve(root, filePath);
 	const real = realPath(abs);
 	const place = protectedPlace(abs, ctx) ?? protectedPlace(real, ctx);
+	if (usageFile(abs, protectedPlace(abs, ctx)) || usageFile(real, protectedPlace(real, ctx)))
+		return { deny: true, reason: `dev-factory guard: ${USAGE_WHY} (${rel})` };
 	if (place && !(place === 'state' && !run))
 		return { deny: true, reason: `dev-factory guard: ${MACHINE_WHY[place]} cannot be changed from a run (${rel})` };
 	// Where the file really is, relative to the worktree's real location: a link inside the worktree that leads to run state is run

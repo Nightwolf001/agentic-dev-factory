@@ -548,3 +548,29 @@ test('docker desktop is found past the global options and their values, and a va
 		denied(c);
 	for (const c of ['docker --context desktop ps', 'docker -H unix:///x ps', 'docker --context default compose ps']) allowed(c);
 });
+
+// The usage figures the scheduler sizes passes by: written only by the factory's scripts (usage.mjs, usage-ledger.mjs, run-record.mjs, in
+// node), never by the edit tools or a shell redirection, not even by the scheduler's own session, which may write the rest of its state.
+test('the usage snapshot, the pass spend and the runs ledger are not written from a session, the scheduler included', () => {
+	const repoState = `${STATE}/app-1234`;
+	const files = [`${STATE}/usage.json`, `${repoState}/pass-spend.json`, `${repoState}/runs/runs.jsonl`, `${STATE}/runs/runs.jsonl`];
+	for (const role of [undefined, 'builder']) {
+		for (const f of files) {
+			for (const c of [`echo '{}' > ${f}`, `echo x >> ${f}`, `tee ${f} < /tmp/x`, `cp /tmp/x ${f}`, `rm ${f}`, `sed -i '' s/a/b/ ${f}`])
+				denied(c, { role, stateDir: repoState });
+			allowed(`cat ${f}`, { role, stateDir: repoState });
+		}
+		allowed(`node /plugin/scripts/usage.mjs gate`, { role, stateDir: repoState });
+	}
+	allowed('echo x > ~/.dev-factory/frontier.json', { role: undefined });
+	allowed('echo x > /work/app/usage.json', { role: undefined }, 'a file of that name in a repository is the repository’s');
+	allowed('echo x > /work/app/usage.json');
+	const e = (filePath, run) => evaluateEdit({ filePath, root: '/work/app', active: true, run, home: HOME, stateDir: repoState });
+	for (const f of files) {
+		assert.equal(e(f, null).deny, true, `the scheduler's Write of ${f}`);
+		assert.match(e(f, null).reason, /written only by the factory's scripts/);
+		assert.equal(e(f, { role: 'builder', key: 'APP-1' }).deny, true, f);
+	}
+	assert.equal(e(`${STATE}/frontier.json`, null).deny, false, 'the rest of the state stays the scheduler’s');
+	assert.equal(e('/work/app/usage.json', { role: 'builder', key: 'APP-1' }).deny, false);
+});
