@@ -5,6 +5,7 @@
 //   run-record.mjs learnings --worktree W --key K       index the ticket's short learnings for later builds
 //   run-record.mjs preload --text-file F                the few learnings that match the paths a ticket mentions
 //   run-record.mjs clusters [--since ISO] [--min N]                recurring causes, as JSON
+//   run-record.mjs budget-stop --at ISO                 true when the pass running at that time was stopped by its budget
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -126,6 +127,22 @@ export function passRecord(res, { started = null, exit = 0, now = new Date(), us
 		...windowFields(usageEnd, 'End'),
 		...(outcome ? { outcome } : {}),
 	};
+}
+
+// The subtype claude's result gives a session that --max-budget-usd stopped.
+export const BUDGET_STOP = 'error_max_budget_usd';
+
+// Whether a pass record says its session was stopped by the pass budget. One budget covers every task of the pass, so the tasks it
+// left in flight were not stalled by anything of their own: resuming them is not charged against caps.maxResumes.
+export const endedOnBudget = (record) => record?.type === 'pass' && record.subtype === BUDGET_STOP;
+
+// Whether the pass that was running at `at` (a stray's last update) ended on the budget. A time outside every recorded pass, or one
+// that is not a time, is not a budget stop.
+export function budgetStopAt(records, at) {
+	const t = Date.parse(at ?? '');
+	if (!Number.isFinite(t)) return false;
+	const pass = records.find((r) => r?.type === 'pass' && Date.parse(r.startedAt ?? '') <= t && t <= Date.parse(r.at ?? ''));
+	return endedOnBudget(pass);
 }
 
 export function append(record, file = runsFile()) {
@@ -263,8 +280,10 @@ if (isMain(import.meta.url)) {
 		console.log(preload({ entries, ticketText: fs.readFileSync(a['text-file'], 'utf8') }).join('\n'));
 	} else if (cmd === 'clusters') {
 		console.log(JSON.stringify(clusters(readRuns(runsFile(), a.since), Number(a.min ?? 2)), null, 2));
+	} else if (cmd === 'budget-stop') {
+		console.log(String(budgetStopAt(readRuns(), a.at)));
 	} else {
-		console.error('usage: run-record.mjs ticket|pass|clusters');
+		console.error('usage: run-record.mjs ticket|pass|learnings|preload|clusters|budget-stop');
 		process.exit(3);
 	}
 }

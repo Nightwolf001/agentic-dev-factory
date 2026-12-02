@@ -536,3 +536,13 @@ test('improve.md says a dry run prints the final answer on the terminal', () => 
 	assert.doesNotMatch(improve, /prints this output on the terminal as well as in the log/);
 	assert.match(improve, /prints the scan's final answer on the terminal/);
 });
+
+// One pass budget covers every task, so a pass stopped by it leaves innocent tasks behind: resuming them is not their stall.
+test('a stray left by a pass that hit its budget is resumed without counting toward caps.maxResumes, and the comment says budget', () => {
+	const tick = read('tick.md');
+	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
+	assert.match(strays, /run-record\.mjs" budget-stop --at </, 'the tick asks how the pass that left the stray ended');
+	assert.match(strays, /phase: resume started \(budget\)/, 'the resume comment says budget');
+	assert.match(strays, /without `\(budget\)`/, 'only the other resume comments are counted');
+	assert.match(strays, /does not count toward `caps\.maxResumes`/, 'a budget resume is not counted');
+});
