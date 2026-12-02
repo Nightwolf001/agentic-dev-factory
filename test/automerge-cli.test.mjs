@@ -672,3 +672,27 @@ test('a status context from Bugbot is pending until it is SUCCESS, FAILURE or ER
 		assert.equal(result.action, 'merged');
 	}
 });
+
+test("the cli reads decisions from the worktree's run.json", async () => {
+	const h = harness();
+	fs.mkdirSync(path.join(h.wt, '.dev-factory'), { recursive: true });
+	const runJson = path.join(h.wt, '.dev-factory', 'run.json');
+	fs.writeFileSync(runJson, JSON.stringify({ key: 'APP-1', decisions: [{ option: 'CSV', why: 'in scope', followup: 'XLSX' }] }));
+	const refused = await run(h.args(), h.deps);
+	assert.equal(refused.code, EXIT.REFUSED);
+	assert.match(refused.result.reasons.join('|'), /allowDecisions is off/);
+	assert.deepEqual(h.writes(), []);
+	const on = harness({ config: withCfg({ autoMerge: { ...cfg.autoMerge, allowDecisions: true } }) });
+	fs.mkdirSync(path.join(on.wt, '.dev-factory'), { recursive: true });
+	fs.copyFileSync(runJson, path.join(on.wt, '.dev-factory', 'run.json'));
+	const merged = await run(on.args(), on.deps);
+	assert.equal(merged.result.action, 'merged');
+	assert.deepEqual(merged.result.notes, ['carries decisions made without a person']);
+	// no run.json, or one that cannot be read, is no recorded decision: the body is still read
+	const none = harness();
+	assert.equal((await run(none.args(), none.deps)).result.action, 'merged');
+	const bad = harness();
+	fs.mkdirSync(path.join(bad.wt, '.dev-factory'), { recursive: true });
+	fs.writeFileSync(path.join(bad.wt, '.dev-factory', 'run.json'), '{nope');
+	assert.equal((await run(bad.args(), bad.deps)).result.action, 'merged');
+});

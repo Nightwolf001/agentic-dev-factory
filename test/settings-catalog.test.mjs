@@ -127,3 +127,13 @@ test('caps.maxStackedPrs is an option in Caps and budgets, a number with the env
 	assert.equal(o.env, 'DF_MAX_STACKED_PRS');
 	assert.equal(dig(config, 'caps.maxStackedPrs'), 10);
 });
+
+test('autoMerge.allowDecisions is a project boolean in Git and pull requests, off by default', () => {
+	const o = catalog.options['autoMerge.allowDecisions'];
+	assert.ok(o, 'in settings/options.json');
+	assert.equal(o.group, 'Git and pull requests');
+	assert.equal(o.type, 'boolean');
+	assert.equal(o.title, 'Auto-merge PRs that carry agent decisions');
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(dig(config, 'autoMerge.allowDecisions'), false);
+});

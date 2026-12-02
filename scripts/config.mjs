@@ -603,6 +603,8 @@ export function validate(config, { env = process.env } = {}) {
 	if (keepUpToDate !== undefined && typeof keepUpToDate !== 'boolean') problems.push('pr.keepUpToDate must be true or false');
 	const autoMergeOn = dig(config, 'autoMerge.enabled');
 	if (autoMergeOn !== undefined && typeof autoMergeOn !== 'boolean') problems.push('autoMerge.enabled must be true or false');
+	const allowDecisions = dig(config, 'autoMerge.allowDecisions');
+	if (allowDecisions !== undefined && typeof allowDecisions !== 'boolean') problems.push('autoMerge.allowDecisions must be true or false');
 	const autoMergeLabel = dig(config, 'autoMerge.label');
 	if (autoMergeLabel !== undefined && (typeof autoMergeLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(autoMergeLabel)))
 		problems.push('autoMerge.label must be a label name (letters, digits, . _ : -)');

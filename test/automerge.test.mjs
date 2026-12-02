@@ -213,8 +213,29 @@ test('scope answers small, label or null from the config, the labels and the PR 
 	assert.equal(scope({}), null);
 });
 
-test('a PR with decisions made without a person still merges, with a note', () => {
-	const r = decide(withPr({ body: 'Summary\n\n## Decisions made without a person\n\n- chose X' }));
+const DECIDED = 'Summary\n\n## Decisions made without a person\n\n- chose X';
+
+test('a PR with a decisions section is refused while allowDecisions is off', () => {
+	for (const c of [cfg, withCfg({ allowDecisions: false }), withCfg({ allowDecisions: 'true' })]) {
+		const r = decide(withPr({ body: DECIDED }, { cfg: c }));
+		assert.equal(r.action, 'refused');
+		assert.deepEqual(r.reasons, ['carries decisions made without a person (autoMerge.allowDecisions is off)']);
+	}
+	// a draft too: it is not readied for a merge that would be refused
+	assert.equal(decide(withPr({ body: DECIDED, isDraft: true })).action, 'refused');
+});
+
+test('decisions recorded in run.json refuse it even when the body lost the section', () => {
+	const r = decide(base({ decisions: 2 }));
+	assert.equal(r.action, 'refused');
+	assert.match(r.reasons[0], /allowDecisions is off/);
+	assert.equal(decide(base({ decisions: 0 })).action, 'merge');
+});
+
+test('with allowDecisions on it merges and carries the note', () => {
+	const on = withCfg({ allowDecisions: true });
+	assert.equal(decide(base({ cfg: on, decisions: 1 })).action, 'merge');
+	const r = decide(withPr({ body: DECIDED }, { cfg: on }));
 	assert.equal(r.action, 'merge');
 	assert.ok(
 		r.notes.some((n) => n.includes('carries decisions made without a person')),
