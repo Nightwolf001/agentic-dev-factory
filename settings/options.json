@@ -217,7 +217,7 @@
 		},
 		"models.improver": {
 			"group": "Models",
-			"title": "Improver model",
+			"title": "Improver and improvement scan model",
 			"type": "string",
 			"scopeHint": "user"
 		},
