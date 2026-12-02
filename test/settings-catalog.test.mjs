@@ -159,4 +159,9 @@ test('report.publish and report.command are project strings in Review and QA', (
 	}
 	assert.equal(dig(config, 'report.publish'), 'pr-comment');
 	assert.equal(dig(config, 'report.command'), null);
+	const env = catalog.options['report.commandEnv'];
+	assert.equal(env?.type, 'list');
+	assert.equal(env.group, 'Review and QA');
+	assert.equal(env.scopeHint, 'project');
+	assert.deepEqual(dig(config, 'report.commandEnv'), []);
 });

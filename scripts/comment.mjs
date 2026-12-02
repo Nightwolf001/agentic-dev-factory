@@ -29,10 +29,24 @@
 //                                                                    tracker's own limit, default 30000) as posted. Comments need
 //                                                                    editId to be edited; with --self only that account's are. A
 //                                                                    section file the scrub rule refuses is an error
+//   comment.mjs tldr-posted --file COMMENTS.json --head SHA [--self ACCOUNT]
+//                                                                    true when the task already carries the TL;DR of the QA run at that
+//                                                                    head (marker `tldr: ... head=<sha7>`), only that account's with --self
 //   comment.mjs phases --file COMMENTS.json                          every phase on the task, oldest first: [{text, runId, commentId}]
 import fs from 'node:fs';
 import { get, load } from './config.mjs';
-import { compose, composeAdf, composeHtml, decisionCount, findFixRequest, findReplies, linkify, parseDecisions, renderHtml } from './comment-lib.mjs';
+import {
+	compose,
+	composeAdf,
+	composeHtml,
+	decisionCount,
+	findFixRequest,
+	findReplies,
+	linkify,
+	parseDecisions,
+	renderHtml,
+	tldrPosted,
+} from './comment-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { SECTIONS, phaseHistory, scrubSections, updateStatus } from './status-lib.mjs';
 
@@ -212,11 +226,14 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'decisions') {
 			const comments = JSON.parse(fs.readFileSync(val('file'), 'utf8'));
 			console.log(argv.includes('--count') ? String(decisionCount(comments)) : JSON.stringify(parseDecisions(comments), null, 2));
+		} else if (cmd === 'tldr-posted') {
+			const self = typeof val('self') === 'string' && !val('self').startsWith('--') ? val('self') : null;
+			console.log(String(tldrPosted(JSON.parse(fs.readFileSync(val('file'), 'utf8')), { head: val('head'), self })));
 		} else if (cmd === 'phases') {
 			console.log(JSON.stringify(phaseHistory(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
 		} else
 			throw new Error(
-				'usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases|decisions (see the header of this file)',
+				'usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases|decisions|tldr-posted (see the header of this file)',
 			);
 	} catch (e) {
 		console.error(`comment: ${e.message}`);

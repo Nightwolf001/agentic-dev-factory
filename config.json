@@ -187,7 +187,8 @@
 	},
 	"report": {
 		"publish": "pr-comment",
-		"command": null
+		"command": null,
+		"commandEnv": []
 	},
 	"coverage": {
 		"command": null,

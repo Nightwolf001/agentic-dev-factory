@@ -1210,7 +1210,7 @@ test('coverage.lcovPath must be a path or a list of paths', () => {
 const withReport = (report, tasks = {}) => validate(merge(load(), { report, tasks }), { env: {} });
 
 test('report.publish defaults to pr-comment and must be one of the four', () => {
-	assert.deepEqual(load().report, { publish: 'pr-comment', command: null });
+	assert.deepEqual(load().report, { publish: 'pr-comment', command: null, commandEnv: [] });
 	assert.deepEqual(withReport({}), []);
 	for (const bad of ['comment', '', null, 3, 'PR-comment'])
 		assert.match(
@@ -1232,4 +1232,14 @@ test('report.command is required for command, and is a command or null', () => {
 	assert.deepEqual(withReport({ publish: 'command', command: 'bin/publish-report' }), []);
 	for (const bad of ['', 3, ['a']])
 		assert.match(withReport({ command: bad }).join('\n'), /report\.command must be a command or null/, JSON.stringify(bad));
+});
+
+test('report.commandEnv is a list of variable names, empty by default', () => {
+	assert.deepEqual(withReport({ commandEnv: ['REPORT_TOKEN', 'S3_BUCKET'] }), []);
+	for (const bad of ['REPORT_TOKEN', ['A=B'], ['1X'], [''], [3], null])
+		assert.match(
+			withReport({ commandEnv: bad }).join('\n'),
+			/report\.commandEnv must be a list of environment variable names/,
+			JSON.stringify(bad),
+		);
 });

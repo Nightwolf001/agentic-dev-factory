@@ -260,6 +260,7 @@ test('build writes report.md and tldr.json into the run folder', () => {
 	assert.equal(out.run, 2, 'the newest finished run of the key');
 	assert.equal(out.file, '.dev-factory/evidence/TASK-7/run-2/report.md');
 	assert.equal(out.upload, 'TASK-7-run-2-report.md');
+	assert.equal(out.head, '2bc1234', 'the QA head, which keys the TL;DR');
 	const text = fs.readFileSync(path.join(root, out.file), 'utf8');
 	assert.match(text, /^# QA report: TASK-7, run 2$/m);
 	assert.match(text, /orders-api step 1: `GET localhost:3000\/orders`, expected 200, got 200 \(ok\)/);
@@ -296,9 +297,23 @@ test('publish pr-comment finds the existing report comment to edit', () => {
 			{ id: 'IC_c', author: { login: 'bot' }, url: 'https://example.test/pr/3#issuecomment-13', body: '[dev-factory] phase: x' },
 		],
 	};
-	const out = publish({ root, key: 'TASK-7', comments, cfg: load() });
+	const out = publish({ root, key: 'TASK-7', comments, self: 'bot', cfg: load() });
 	assert.deepEqual(out, { action: 'pr-comment', edit: '11', file: '.dev-factory/evidence/TASK-7/run-2/report.md' });
 	assert.equal(publish({ root, key: 'TASK-7', comments, self: 'someone-else', cfg: load() }).edit, null, 'only the factory account’s');
+	assert.equal(publish({ root, key: 'TASK-7', comments, cfg: load() }).edit, null, 'without --self nothing is edited');
+});
+
+test('a person’s look-alike report comment is never edited: a new comment is made', () => {
+	const root = worktree();
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const lookalike = {
+		id: 'IC_p',
+		author: { login: 'jane' },
+		url: 'https://example.test/pr/3#issuecomment-21',
+		body: 'my notes\n\n[dev-factory] report',
+	};
+	for (const self of ['bot', null])
+		assert.equal(publish({ root, key: 'TASK-7', comments: { comments: [lookalike] }, self, cfg: load() }).edit, null, String(self));
 });
 
 test('publish pr-comment with no report comment creates one', () => {
@@ -371,6 +386,31 @@ test('the command gets the file through DF_REPORT_FILE, not its text', () => {
 	assert.equal(seen.env.DF_REPORT_RUN, '2');
 	assert.equal(seen.cmd, cfg.report.command, 'the command text as configured');
 	assert.doesNotMatch(seen.cmd, /QA report/);
+});
+
+test('the command runs in the main checkout with a minimal environment', () => {
+	const main = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-main-')));
+	execFileSync('git', ['init', '-q'], { cwd: main });
+	execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'x'], { cwd: main });
+	const root = path.join(main, '.wt', 'TASK-7');
+	execFileSync('git', ['worktree', 'add', '-q', '--detach', root], { cwd: main });
+	const qaFrom = worktree();
+	fs.cpSync(path.join(qaFrom, '.dev-factory'), path.join(root, '.dev-factory'), { recursive: true });
+	build({ root, key: 'TASK-7', coverageImpl: noCoverage });
+	const env = { PATH: '/usr/bin:/bin', HOME: '/home/x', GH_TOKEN: 'ghp_secret', JIRA_API_TOKEN: 'j', REPORT_TOKEN: 'r' };
+	let seen;
+	const run = (cmd, e, cwd) => ((seen = { e, cwd }), { status: 0, stdout: '{"url":"https://r.test/x"}' });
+	const cfg = merge(load(), { report: { publish: 'command', command: 'bin/publish', commandEnv: ['REPORT_TOKEN', 'NOT_SET'] } });
+	publish({ root, key: 'TASK-7', cfg, env, run });
+	assert.equal(seen.cwd, main, 'the main checkout, not the ticket worktree');
+	assert.deepEqual(Object.keys(seen.e).sort(), ['DF_REPORT_FILE', 'DF_REPORT_KEY', 'DF_REPORT_RUN', 'HOME', 'PATH', 'REPORT_TOKEN']);
+	assert.ok(path.isAbsolute(seen.e.DF_REPORT_FILE));
+	assert.equal(seen.e.DF_REPORT_FILE, path.join(root, '.dev-factory/evidence/TASK-7/run-2/report.md'));
+	// the real shell sees the same: no token it was not given, and the main checkout as its folder
+	const real = merge(load(), {
+		report: { publish: 'command', command: 'echo "{\\"url\\": \\"https://r.test/${GH_TOKEN:-none}/$(basename "$PWD")\\"}"' },
+	});
+	assert.deepEqual(publish({ root, key: 'TASK-7', cfg: real, env }), { action: 'command', url: `https://r.test/none/${path.basename(main)}` });
 });
 
 test('report.mjs build and publish from the command line print one JSON line', () => {

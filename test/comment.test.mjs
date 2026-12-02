@@ -16,6 +16,7 @@ import {
 	findFixRequest,
 	findReplies,
 	isFixLine,
+	tldrPosted,
 	linkify,
 	markerLine,
 	markerOf,
@@ -949,4 +950,24 @@ test('comment.mjs compose --kind tldr reads --tldr-file, takes --link, and rende
 	const adf = run('compose-adf', '--kind', 'tldr', '--tldr-file', f);
 	assert.deepEqual(JSON.parse(adf.stdout), composeAdf({ kind: 'tldr', tldr: { ...TLDR, link: null } }), adf.stderr);
 	assert.equal(run('compose', '--kind', 'tldr').status, 1, 'a tldr needs its file');
+});
+
+test('a TL;DR is posted once per QA head, whatever its run number, and only the factory’s own counts', () => {
+	const t = (detail, author = 'bot') => ({ id: detail, author, body: compose({ kind: 'tldr', tldr: TLDR, detail }) });
+	const comments = [t('run 2 head=abc1234'), { id: 'x', author: 'jane', body: 'thanks' }];
+	assert.equal(tldrPosted(comments, { head: 'abc1234' }), true);
+	assert.equal(tldrPosted(comments, { head: 'abc1234def0000' }), true, 'a longer head is cut to seven');
+	// .dev-factory/qa was recreated and run numbers restarted: run 2 again, at another head, is a new TL;DR
+	assert.equal(tldrPosted(comments, { head: 'fff9999' }), false);
+	assert.equal(tldrPosted([t('run 2')], { head: 'abc1234' }), false, 'an older marker with no head names no head');
+	assert.equal(tldrPosted([t('run 2 head=abc1234', 'jane')], { head: 'abc1234', self: 'bot' }), false, 'a person’s look-alike');
+	assert.equal(tldrPosted([t('run 2 head=abc1234', 'bot')], { head: 'abc1234', self: 'bot' }), true);
+	assert.equal(tldrPosted([{ id: 'q', body: 'quoted\n> [dev-factory] tldr: run 2 head=abc1234' }], { head: 'abc1234' }), false);
+	assert.throws(() => tldrPosted([], { head: 'zz' }), /head/);
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-tp-')), 'c.json');
+	fs.writeFileSync(f, JSON.stringify(comments));
+	const run = (...a) => spawnSync(process.execPath, [bin, 'tldr-posted', '--file', f, ...a], { encoding: 'utf8' });
+	assert.equal(run('--head', 'abc1234').stdout.trim(), 'true');
+	assert.equal(run('--head', 'abc1234', '--self', 'other').stdout.trim(), 'false');
 });

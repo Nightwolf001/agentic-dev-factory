@@ -522,6 +522,28 @@ export function findFixRequest(comments, { fixComment = 'dev-factory fix', prOpe
 	return null;
 }
 
+// Whether the task already carries the TL;DR of the QA run at this head: a comment whose marker line (its last line) is
+// `[dev-factory] tldr: ... head=<sha7>`. Keyed on the head, not the run number, which restarts when a worktree's QA folder is made
+// again. With self (the factory's account, when the source can say) only that account's comments count, so a person's look-alike
+// does not stop the TL;DR.
+export function tldrPosted(comments, { head, self = null } = {}) {
+	const h = String(head ?? '')
+		.trim()
+		.slice(0, 7)
+		.toLowerCase();
+	if (!/^[0-9a-f]{7}$/.test(h)) throw new Error('tldrPosted needs the QA head (at least seven hex characters)');
+	return (comments ?? []).some((c) => {
+		if (self != null && String(c?.author?.login ?? c?.author ?? '') !== String(self)) return false;
+		const last =
+			String(c?.body ?? '')
+				.trimEnd()
+				.split(/\r?\n/)
+				.at(-1) ?? '';
+		const m = /^\s*\[dev-factory\]/i.test(last) ? markerOf(last) : null;
+		return m?.name === 'tldr' && new RegExp(`(?:^|\\s)head=${h}(?:\\s|$)`, 'i').test(m.rest);
+	});
+}
+
 // The decisions on a task, oldest first: [{ option, why, followup, id }]. A decision comment is one whose marker is `decision`; its
 // lines are read from the typed form (`Chose:`, `Why:`, `Follow-up:` lines) or, for comments written before it, from the one-line
 // form `[dev-factory] decision: <reason>. Chose: <option>. Why: <reason>. Follow-up: <option>`. A decision marker with neither form

@@ -674,7 +674,8 @@ test('tick builds and publishes the report and posts one tldr per run', () => {
 	// the scrub rule on the report before it goes anywhere
 	assert.ok(at('qa.mjs" scrub --file <worktree>/<file>') > build);
 	// the PR's comments in a file, then publish, then act on its line
-	const publish = at('report.mjs" publish --worktree <worktree> --key <KEY> --comments-file <comments file>');
+	const publish = at('report.mjs" publish --worktree <worktree> --key <KEY> --comments-file <comments file> --self "$(gh api user --jq .login)"');
+	assert.ok(publish >= 0, 'publish passes the factory’s own login, so only its own report comment is edited');
 	assert.ok(publish > at('gh pr view <N> --json comments > <comments file>'));
 	assert.ok(publish > at('qa.mjs" scrub --file <worktree>/<file>'), 'scrubbed before it is published');
 	for (const act of [
@@ -688,8 +689,11 @@ test('tick builds and publishes the report and posts one tldr per run', () => {
 	// the TL;DR: composed from tldr.json with the report's URL, scrubbed, once per run
 	const tldr = at('comment.mjs" compose --kind tldr --tldr-file <worktree>/.dev-factory/evidence/<KEY>/run-<N>/tldr.json --link <report url>');
 	assert.ok(tldr > publish, 'the TL;DR after the report has a URL');
-	assert.match(post.slice(tldr), /--detail "run <N>"/);
-	assert.match(post, /once per run[^.]*`\[dev-factory\] tldr: run <N>`/);
+	assert.match(post.slice(tldr), /--detail "run <N> head=<head>"/);
+	// once per QA head, not per run number, which restarts when .dev-factory/qa is recreated
+	const posted = at('comment.mjs" tldr-posted --file <task comments file> --head <head>');
+	assert.ok(posted > publish && posted < tldr, 'the check comes before the compose');
+	assert.match(post, /once per QA head/);
 	assert.match(post.slice(tldr), /scrub/);
 	assert.ok(at('SET it `inReview`') > tldr);
 	// the skills say how each tracker takes the report

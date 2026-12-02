@@ -2,20 +2,23 @@
 //
 //   report.mjs build --worktree W --key K [--pr URL] [--task-url URL] [--base REF] [--limit N]
 //        writes .dev-factory/evidence/<KEY>/run-<N>/report.md (redacted, checked against the scrub rule, within --limit characters,
-//        default 30000) and tldr.json beside summary.md, and prints {file, run, upload, tldr}: `upload` is the name a tracker
-//        attaches it under (<KEY>-run-<N>-report.md)
+//        default 30000) and tldr.json beside summary.md, and prints {file, run, head, upload, tldr}: `upload` is the name a tracker
+//        attaches it under (<KEY>-run-<N>-report.md), `head` the QA run's head cut to seven, which keys the TL;DR
 //   report.mjs publish --worktree W --key K [--comments-file F] [--self LOGIN]
 //        prints one JSON line saying what the scheduler does with report.md, by report.publish:
-//          pr-comment   {action: 'pr-comment', edit, file}: edit is the id of the PR comment whose marker is `report` (from F, what
-//                       `gh pr view <N> --json comments` printed; with --self only that account's), or null to create one
+//          pr-comment   {action: 'pr-comment', edit, file}: edit is the id of the factory's own PR comment whose marker is `report`
+//                       (from F, what `gh pr view <N> --json comments` printed, written by --self), or null to create one; without
+//                       --self nothing is edited, so a person's look-alike comment is never rewritten
 //          attachment   {action: 'attach', run, fileName: 'report.md', upload, file}
 //          notion-page  {action: 'notion-page', title: '<KEY> QA report, run <N>', file}
-//          command      runs report.command with sh -c and DF_REPORT_FILE, DF_REPORT_KEY and DF_REPORT_RUN in its environment
-//                       (nothing is put into the command's text), reads a {"url": "https://..."} line from what it prints and
+//          command      runs report.command with sh -c in the main checkout (the repository the scheduler runs in, never the
+//                       ticket's worktree, whose branch could change what it resolves), with only PATH, HOME, the variables
+//                       report.commandEnv names and DF_REPORT_FILE (absolute), DF_REPORT_KEY and DF_REPORT_RUN in its environment
+//                       (nothing is put into the command's text, and the scheduler's tokens are not passed), reads a {"url": "https://..."} line from what it prints and
 //                       prints {action: 'command', url}, or exits 1 with the reason
 //
 // It writes no comment and calls no network itself: the scheduler is the only writer to the tracker and GitHub.
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { baseFor, repoRoot } from '../bin/qa.mjs';
@@ -126,7 +129,13 @@ export function build({ root, key, pr = null, taskUrl = null, base, limit = 3000
 	const file = path.join(dir, 'report.md');
 	fs.writeFileSync(file, text);
 	fs.writeFileSync(path.join(dir, 'tldr.json'), JSON.stringify(t, null, 2) + '\n');
-	return { file: rel(root, file), run: m.run, upload: uploadName({ key, run: m.run, name: 'report.md' }), tldr: t };
+	return {
+		file: rel(root, file),
+		run: m.run,
+		head: String(m.head ?? '').slice(0, 7),
+		upload: uploadName({ key, run: m.run, name: 'report.md' }),
+		tldr: t,
+	};
 }
 
 // The PR comment that holds the report: the newest whose marker line (its last line) is `report`. -> the id to PATCH, or null.
@@ -136,7 +145,7 @@ function reportComment(comments, self) {
 	for (let i = list.length - 1; i >= 0; i--) {
 		const c = list[i];
 		const author = c?.author?.login ?? c?.author ?? null;
-		if (self != null && String(author) !== String(self)) continue;
+		if (self == null || String(author) !== String(self)) continue;
 		const last =
 			String(c?.body ?? '')
 				.trimEnd()
@@ -147,6 +156,15 @@ function reportComment(comments, self) {
 		if (id) return id;
 	}
 	return null;
+}
+
+// The repository the scheduler runs in: the folder that holds the git directory shared by every worktree of the ticket's repository
+function mainCheckout(root) {
+	const common = execFileSync('git', ['-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'ignore'],
+	}).trim();
+	return fs.realpathSync(path.dirname(common));
 }
 
 const runCommand = (cmd, env, cwd) => spawnSync('sh', ['-c', cmd], { cwd, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 1 << 20 });
@@ -169,8 +187,11 @@ export function publish({ root, key, comments = null, self = null, cfg = load(),
 	if (mode !== 'command') throw new Error(`report.publish ${JSON.stringify(mode)} is not one this script knows`);
 	const cmd = get('report.command', { config: cfg });
 	if (typeof cmd !== 'string' || !cmd.trim()) throw new Error('report.command is required when report.publish is command');
-	const childEnv = { ...env, DF_REPORT_FILE: file, DF_REPORT_KEY: key, DF_REPORT_RUN: String(m.run) };
-	const r = (run ?? ((c, e) => runCommand(c, e, root)))(cmd, childEnv);
+	const childEnv = {};
+	for (const n of ['PATH', 'HOME', ...(get('report.commandEnv', { config: cfg }) ?? [])]) if (typeof env[n] === 'string') childEnv[n] = env[n];
+	Object.assign(childEnv, { DF_REPORT_FILE: path.resolve(file), DF_REPORT_KEY: key, DF_REPORT_RUN: String(m.run) });
+	const cwd = mainCheckout(root);
+	const r = (run ?? runCommand)(cmd, childEnv, cwd);
 	if (r?.error) throw new Error(`report.command could not run: ${r.error.code ?? r.error.message}`);
 	if (r?.status !== 0)
 		throw new Error(

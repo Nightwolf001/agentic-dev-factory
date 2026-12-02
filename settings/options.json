@@ -761,6 +761,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"report.commandEnv": {
+			"group": "Review and QA",
+			"title": "Variables the report command may read",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"coverage.command": {
 			"group": "Review and QA",
 			"title": "Coverage command",

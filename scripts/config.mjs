@@ -637,6 +637,10 @@ export function validate(config, { env = process.env } = {}) {
 	if (reportCommand != null && (typeof reportCommand !== 'string' || !reportCommand.trim()))
 		problems.push('report.command must be a command or null');
 	else if (reportPublish === 'command' && reportCommand == null) problems.push('report.command is required when report.publish is command');
+	// the command runs with PATH and HOME only, plus these: the scheduler's own tokens are never passed by default
+	const reportEnv = dig(config, 'report.commandEnv');
+	if (reportEnv !== undefined && !(Array.isArray(reportEnv) && reportEnv.every((n) => typeof n === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n))))
+		problems.push('report.commandEnv must be a list of environment variable names');
 	const bugbot = dig(config, 'review.bugbot');
 	if (bugbot !== undefined && typeof bugbot !== 'boolean') problems.push('review.bugbot must be true or false');
 	if (bugbot === true)
