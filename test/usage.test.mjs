@@ -859,3 +859,107 @@ test('throttle records a rejected stop as ISO, keeps the rest of the snapshot, a
 		assert.equal(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'), before, `${bad.join(' ')} changed nothing`);
 	}
 });
+
+// ---- report: consumption by repository, in flight, top tasks ----
+
+const runsOf = (dir, slug, records) => {
+	const f = path.join(dir, slug, 'runs');
+	fs.mkdirSync(f, { recursive: true });
+	fs.appendFileSync(path.join(f, 'runs.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+};
+const ago = (h) => new Date(NOW.getTime() - h * 3600000).toISOString();
+const urec = (key, role, cost, hoursAgo, extra = {}) => ({
+	type: 'usage',
+	at: ago(hoursAgo),
+	pass: 'p1',
+	key,
+	role,
+	costEquivUsd: cost,
+	turns: 3,
+	durationMs: 60000,
+	tokens: { input: 100, output: 50, cacheRead: 1000, cacheWrite: 10 },
+	...extra,
+});
+const reportAt = (dir) => usage.report({ now: NOW, env: { ...process.env, DF_STATE_DIR: dir } });
+
+test('report groups consumption by repository and window', () => {
+	const dir = machine();
+	runsOf(dir, 'app-aaaa', [
+		urec('T-1', 'builder', 2, 1),
+		urec('T-1', 'reviewer', 1, 10),
+		urec('T-2', 'builder', 4, 72),
+		urec('T-OLD', 'builder', 100, 8 * 24),
+		urec(null, 'unattributed', -0.5, 1, { tokens: undefined, models: {} }),
+		urec('T-A', 'builder', 0.5, 2, { approx: true, tokens: { total: 500 } }),
+		{ type: 'ticket', at: ago(5), key: 'T-1', reviewRounds: 2, qaAttempts: 1, costUsd: 3 },
+		{ type: 'pass', at: ago(1), costUsd: 9 },
+	]);
+	runsOf(dir, 'web-bbbb', [urec('T-9', 'builder', 3.5, 2)]);
+	fs.mkdirSync(path.join(dir, 'empty-cccc'));
+	const r = reportAt(dir);
+	assert.deepEqual(
+		r.byRepo.map((x) => x.repo),
+		['app-aaaa', 'web-bbbb'],
+		'a folder with no records is left out',
+	);
+	const app = r.byRepo[0];
+	// 5h: T-1 builder 2, unattributed -0.5, T-A 0.5 = 2; the unattributed record has no tokens and no task
+	assert.deepEqual(app.last5h, { costEquivUsd: 2, tokens: 1160 + 500, tasks: 2 });
+	assert.deepEqual(app.last24h, { costEquivUsd: 3, tokens: 1160 * 2 + 500, tasks: 2 });
+	assert.deepEqual(app.last7d, { costEquivUsd: 7, tokens: 1160 * 3 + 500, tasks: 3 });
+	assert.deepEqual(r.byRepo[1].last7d, { costEquivUsd: 3.5, tokens: 1160, tasks: 1 });
+	assert.deepEqual(
+		r.top.map((t) => [t.repo, t.key, t.costEquivUsd]),
+		[
+			['app-aaaa', 'T-2', 4],
+			['web-bbbb', 'T-9', 3.5],
+			['app-aaaa', 'T-1', 3],
+			['app-aaaa', 'T-A', 0.5],
+		],
+		'highest cost first, summed per repository and task, last 7 days only, no unattributed',
+	);
+	assert.deepEqual(r.top[2], { repo: 'app-aaaa', key: 'T-1', costEquivUsd: 3, turns: 6, durationS: 120, reviewRounds: 2, qaAttempts: 1 });
+	assert.deepEqual([r.top[0].reviewRounds, r.top[0].qaAttempts], [null, null], 'no ticket record: null');
+});
+
+test('report keeps the 10 highest tasks, lists the tasks in flight with their roles, and carries the settings and the note', async () => {
+	const dir = machine();
+	await writeSnap();
+	const wt = worktree();
+	const key = path.basename(wt);
+	bind(repoState(dir, 'app-aaaa'), 'agentZ', wt);
+	runsOf(dir, 'app-aaaa', [
+		...Array.from({ length: 12 }, (_, i) => urec(`K-${i}`, 'builder', i + 1, 1)),
+		urec(key, 'builder', 1.25, 1, { turns: 7 }),
+		urec(key, 'reviewer', 0.5, 1, { turns: 2 }),
+		urec(key, 'unattributed', -0.1, 1),
+	]);
+	const r = usage.report({ env: { ...process.env, DF_STATE_DIR: dir } });
+	assert.equal(r.top.length, 10);
+	assert.equal(r.top[0].key, 'K-11');
+	assert.deepEqual(r.inFlight, [
+		{ repo: 'app-aaaa', key, roles: { builder: { costEquivUsd: 1.25, turns: 7 }, reviewer: { costEquivUsd: 0.5, turns: 2 } } },
+	]);
+	assert.equal(r.state, 'fresh');
+	assert.equal(r.mode, 'standard');
+	assert.equal(r.share, 85);
+	assert.equal(r.slots, 1);
+	assert.deepEqual(Object.keys(r.perTask).sort(), ['learned', 'perTask5h', 'perTaskWeek', 'samples']);
+	assert.equal(r.note, 'Scheduled passes only; interactive builds are not counted.');
+	assert.equal(r.snapshot.fiveHour.pct, 60);
+});
+
+test('report prints a text form without --json, and the JSON form with it', async () => {
+	const dir = machine();
+	await writeSnap();
+	runsOf(dir, 'app-aaaa', [urec('T-1', 'builder', 2, 1, { at: new Date(Date.now() - 3600000).toISOString() })]);
+	const text = cli(dir, ['report']);
+	assert.equal(text.status, 0, text.stderr);
+	assert.match(text.stdout, /^Usage: snapshot fresh/m);
+	assert.match(text.stdout, /^5h +60% +85% /m);
+	assert.match(text.stdout, /app-aaaa/);
+	assert.match(text.stdout, /Scheduled passes only; interactive builds are not counted\./);
+	const json = JSON.parse(cli(dir, ['report', '--json']).stdout);
+	assert.equal(json.byRepo[0].repo, 'app-aaaa');
+	assert.equal(json.byRepo[0].last5h.costEquivUsd, 2);
+});

@@ -467,3 +467,14 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 	);
 	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
 });
+
+test('status.md runs the usage report first', () => {
+	const status = read('status.md');
+	const cmd = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/usage.mjs" report --json';
+	assert.ok(status.includes(cmd), 'section 0 runs the report');
+	assert.ok(status.indexOf(cmd) < status.indexOf('1. Frontier'), 'before the frontier');
+	assert.match(status, /^0\. Usage/m);
+	assert.match(status, /Usage: unavailable \(<msg>\)/, 'a failing report is one line, not a stop');
+	assert.match(status, /do not stop[^\n]*rest of the report|rest of (the )?status/i);
+	assert.match(status, /Scheduled passes only/);
+});

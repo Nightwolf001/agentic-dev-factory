@@ -2,9 +2,11 @@
 //   usage.mjs refresh [--force]            read the usage from claude (get_usage) unless the snapshot is younger than usage.pollMinutes
 //   usage.mjs read                         the snapshot and its state: fresh, stale or unknown
 //   usage.mjs gate [--improve] [--repo D]  how many new tasks this pass may start now: {start, slots, state, reason, nextCheckAt}
-//   usage.mjs report [--json]              the snapshot, the settings, the caps, the per-task estimate, the tasks in flight and the gate
+//   usage.mjs report [--json | --doctor]   the snapshot, the caps, mode, share and slots, the per-task estimate, what each repository consumed,
+//                                          the tasks in flight and the top tasks of the week: text, or one JSON object with --json;
+//                                          --doctor prints the lines doctor.sh shows (ok/warn <text>)
 //   usage.mjs throttle --status rejected --resets-at T   record that the account refused work until T (ISO, or epoch seconds)
-// Each prints one line of JSON. Exit 0 on success (gate too when `start` is false: the caller reads the JSON), 2 on a usage error.
+// Each prints one line of JSON (report prints text unless --json). Exit 0 on success (gate too when `start` is false: the caller reads the JSON), 2 on a usage error.
 // `refresh` runs claude and `throttle` writes the snapshot, so both belong to the scheduler (and refresh to the doctor), outside the agent
 // sandbox; an agent runs read, gate and report
 // (scripts/guard-lib.mjs). The only way usage comes in is the official `claude` binary: no endpoint of the account, no stored token.
@@ -17,7 +19,7 @@ import { isMain } from './is-main.mjs';
 import { liveWorktrees } from './run-context.mjs';
 import { readRuns } from './run-record.mjs';
 import { machineDir as stateMachineDir } from './state-env.mjs';
-import { UsageShapeError, estimatePerTask, factoryCaps, gateDecision, parseGetUsage, snapshotState } from './usage-lib.mjs';
+import { UsageShapeError, effectivePct, estimatePerTask, factoryCaps, gateDecision, parseGetUsage, snapshotState } from './usage-lib.mjs';
 
 export const PROBE_TIMEOUT_MS = 20000;
 export const LOCK_STALE_MS = 60000;
@@ -350,14 +352,22 @@ function stateFolders(machine) {
 export function countInFlight({ machineDir: machine = machineDir(), now = new Date(), stallMinutes = usageSettings().stallMinutes } = {}) {
 	const byRepo = {};
 	const all = new Set();
-	const activeMs = stallMinutes > 0 ? stallMinutes * 60000 : undefined;
-	for (const { key, dir } of stateFolders(machine)) {
-		const roots = liveWorktrees({ ...process.env, DF_STATE_DIR: dir }, now.getTime(), { activeMs });
-		if (!roots.length) continue;
+	for (const { key, roots } of liveRoots(machine, now, stallMinutes)) {
 		byRepo[key] = roots.length;
 		for (const r of roots) all.add(r);
 	}
 	return { machine: all.size, byRepo };
+}
+
+// The live worktrees of every state folder that has any: [{ key: folder name, roots: [worktree path] }].
+function liveRoots(machine, now, stallMinutes) {
+	const activeMs = stallMinutes > 0 ? stallMinutes * 60000 : undefined;
+	const out = [];
+	for (const { key, dir } of stateFolders(machine)) {
+		const roots = liveWorktrees({ ...process.env, DF_STATE_DIR: dir }, now.getTime(), { activeMs });
+		if (roots.length) out.push({ key, roots });
+	}
+	return out;
 }
 
 // The pass and ticket records of every repository's runs/runs.jsonl on the machine, oldest first by `at`.
@@ -446,23 +456,268 @@ export async function setThrottle({ status, resetsAt, now = new Date(), env = pr
 	);
 }
 
+const NOTE = 'Scheduled passes only; interactive builds are not counted.';
+const HOUR_MS = 3600000;
+const WINDOWS = [
+	['last5h', 5 * HOUR_MS],
+	['last24h', 24 * HOUR_MS],
+	['last7d', 7 * 24 * HOUR_MS],
+];
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+const num = (v) => (isNum(v) ? v : 0);
+const round6 = (n) => Math.round(n * 1e6) / 1e6;
+
+// What a usage record's tokens add up to: the four kinds, or `total` for a record that has no split (approx).
+function tokensOf(r) {
+	const t = r?.tokens;
+	if (!t || typeof t !== 'object') return 0;
+	const split = num(t.input) + num(t.output) + num(t.cacheRead) + num(t.cacheWrite);
+	return split > 0 ? split : num(t.total);
+}
+
+// Every state folder's usage and ticket records: [{ repo: folder name, usage: [...], tickets: [...] }], folders with no records left out.
+// The folder name is the repository's slug; the machine folder itself (a pass outside any repository) is '.'.
+function readRepoRecords(machine) {
+	const out = [];
+	for (const { key, dir } of stateFolders(machine)) {
+		const records = readRuns(path.join(dir, 'runs', 'runs.jsonl'));
+		const usageRecs = records.filter((r) => r?.type === 'usage' && Number.isFinite(Date.parse(r.at)));
+		const tickets = records.filter((r) => r?.type === 'ticket');
+		if (usageRecs.length || tickets.length) out.push({ repo: key, usage: usageRecs, tickets });
+	}
+	return out.sort((a, b) => a.repo.localeCompare(b.repo));
+}
+
+// Cost, tokens and tasks per repository for the last 5 hours, 24 hours and 7 days. Unattributed records (the signed difference that makes
+// a pass add up to its real spend) count in the cost and tokens, but are no task.
+function consumptionOf(repos, now) {
+	return repos.map(({ repo, usage: recs }) => {
+		const row = { repo };
+		for (const [name, ms] of WINDOWS) {
+			const inWin = recs.filter((r) => {
+				const age = now.getTime() - Date.parse(r.at);
+				return age >= 0 && age < ms;
+			});
+			row[name] = {
+				costEquivUsd: round6(inWin.reduce((n, r) => n + num(r.costEquivUsd), 0)),
+				tokens: inWin.reduce((n, r) => n + tokensOf(r), 0),
+				tasks: new Set(inWin.filter((r) => r.key).map((r) => r.key)).size,
+			};
+		}
+		return row;
+	});
+}
+
+// The 10 tasks that cost most in the last 7 days, summed per repository and key. Rounds come from the task's latest ticket record.
+function topTasks(repos, now) {
+	const rows = [];
+	for (const { repo, usage: recs, tickets } of repos) {
+		const by = new Map();
+		for (const r of recs) {
+			const age = now.getTime() - Date.parse(r.at);
+			if (!r.key || r.role === 'unattributed' || age < 0 || age >= 7 * 24 * HOUR_MS) continue;
+			const t = by.get(r.key) ?? { costEquivUsd: 0, turns: 0, durationMs: 0 };
+			t.costEquivUsd += num(r.costEquivUsd);
+			t.turns += num(r.turns);
+			t.durationMs += num(r.durationMs);
+			by.set(r.key, t);
+		}
+		for (const [key, t] of by) {
+			const ticket = tickets
+				.filter((x) => x.key === key)
+				.sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')))
+				.pop();
+			rows.push({
+				repo,
+				key,
+				costEquivUsd: round6(t.costEquivUsd),
+				turns: t.turns,
+				durationS: round6(t.durationMs / 1000),
+				reviewRounds: isNum(ticket?.reviewRounds) ? ticket.reviewRounds : null,
+				qaAttempts: isNum(ticket?.qaAttempts) ? ticket.qaAttempts : null,
+			});
+		}
+	}
+	return rows.sort((a, b) => b.costEquivUsd - a.costEquivUsd || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key)).slice(0, 10);
+}
+
+// The tasks with an agent running now, each with what it has used so far per role (all of its usage records, unattributed left out).
+function inFlightTasks(repos, machine, now, stallMinutes) {
+	const out = [];
+	for (const { key: repo, roots } of liveRoots(machine, now, stallMinutes)) {
+		const recs = repos.find((r) => r.repo === repo)?.usage ?? [];
+		for (const key of new Set(roots.map((r) => path.basename(r)))) {
+			const roles = {};
+			for (const r of recs) {
+				if (r.key !== key || r.role === 'unattributed') continue;
+				const role = (roles[r.role ?? 'unknown'] ??= { costEquivUsd: 0, turns: 0 });
+				role.costEquivUsd = round6(role.costEquivUsd + num(r.costEquivUsd));
+				role.turns += num(r.turns);
+			}
+			out.push({ repo, key, roles });
+		}
+	}
+	return out.sort((a, b) => a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key));
+}
+
+// The whole report: the snapshot and its state, the caps, the mode, the share and the slots now, the per-task estimate, what each repository
+// consumed, the tasks in flight, the 10 costliest tasks of the week and a note on what is not counted. `settings` and `gate` carry the rest.
 export function report({ now = new Date(), env = process.env, config, repoState } = {}) {
 	const settings = usageSettings({ config, env });
+	const machine = machineDir(env);
 	const snap = readSnapshot(env);
 	const caps = factoryCaps({ share: settings.factoryShare, mode: settings.mode, week: snap?.week ?? null, now });
+	const decision = gate({ now, env, config, repoState });
+	const repos = readRepoRecords(machine);
 	return {
-		state: snapshotState(snap, now, settings.pollMinutes),
 		snapshot: snap,
-		settings,
+		state: snapshotState(snap, now, settings.pollMinutes),
 		caps,
-		perTask: perTaskEstimate({ machine: machineDir(env), settings }),
-		inFlight: countInFlight({ machineDir: machineDir(env), now }),
-		gate: gate({ now, env, config, repoState }),
+		mode: settings.mode,
+		share: settings.factoryShare,
+		slots: decision.slots,
+		perTask: perTaskEstimate({ machine, settings }),
+		byRepo: consumptionOf(repos, now),
+		inFlight: inFlightTasks(repos, machine, now, settings.stallMinutes),
+		top: topTasks(repos, now),
+		note: NOTE,
+		settings,
+		gate: decision,
 	};
 }
 
+const two = (n) => String(n).padStart(2, '0');
+const clock = (iso) => `${two(new Date(iso).getHours())}:${two(new Date(iso).getMinutes())}`;
+const dayClock = (iso) => `${new Date(iso).toLocaleDateString('en-GB', { weekday: 'short' })} ${clock(iso)}`;
+const pctText = (n) => `${Number(n.toFixed(1))}%`;
+
+// Why there is no usable figure: the last probe's error, no rate limits in the account, or an old snapshot. null when the snapshot is usable.
+export function unknownReason(rep, now = new Date()) {
+	const snap = rep.snapshot;
+	if (rep.state === 'fresh') return null;
+	if (!snap) return 'no usage snapshot yet';
+	if (snap.error) return snap.error;
+	if (snap.fetchedAt && !snap.fiveHour) return 'no rate limits reported';
+	const at = Date.parse(snap.fetchedAt);
+	return Number.isFinite(at) ? `snapshot ${Math.round((now.getTime() - at) / 60000)} minutes old` : 'no usage snapshot yet';
+}
+
+// The one line doctor and the text report print.
+export function usageLine(rep, now = new Date()) {
+	const why = unknownReason(rep, now);
+	if (why) return `usage: unknown (${why})`;
+	const { fiveHour: f, week: w } = rep.snapshot;
+	return `usage: 5h ${pctText(effectivePct(f, now))} (resets ${clock(f.resetsAt)}) · week ${pctText(effectivePct(w, now))} (resets ${dayClock(w.resetsAt)}) · factory share ${rep.share}% · mode ${rep.mode} · slots ${rep.slots}`;
+}
+
+// The checks doctor prints for the snapshot as it stands (the probe has run): [{ level: 'ok' | 'warn', text }]. Never a failure: a machine that
+// cannot read its usage still runs one task at a time.
+export function doctorLines(rep, now = new Date(), pollMinutes = rep.settings.pollMinutes) {
+	if (rep.settings.enabled === false) return [{ level: 'ok', text: 'usage: scheduling is off (usage.enabled is false)' }];
+	const snap = rep.snapshot;
+	const out = [];
+	const reachable = Boolean(snap?.fetchedAt) && !snap.error;
+	if (!reachable)
+		out.push({
+			level: 'warn',
+			text: `usage: get_usage unreachable (${snap?.error ?? 'no usage snapshot yet'}): one task at a time until it answers`,
+		});
+	else {
+		out.push({ level: 'ok', text: 'usage: hooks-off probe works' });
+		if (!snap.fiveHour)
+			out.push({ level: 'warn', text: 'usage: get_usage reports no rate limits (rate_limits_available is false): one task at a time' });
+		else out.push({ level: 'ok', text: 'usage: get_usage reachable, rate limits available' });
+	}
+	const at = Date.parse(snap?.fetchedAt);
+	if (snap?.fiveHour && Number.isFinite(at) && now.getTime() - at > 3 * pollMinutes * 60000)
+		out.push({
+			level: 'warn',
+			text: `usage: snapshot is ${Math.round((now.getTime() - at) / 60000)} minutes old (older than 3 x usage.pollMinutes)`,
+		});
+	out.push({ level: rep.state === 'fresh' ? 'ok' : 'warn', text: usageLine(rep, now) });
+	return out;
+}
+
+const table = (rows) => {
+	const widths = rows[0].map((_, c) => Math.max(...rows.map((r) => String(r[c]).length)));
+	return rows.map((r) =>
+		r
+			.map((cell, c) => String(cell).padEnd(widths[c]))
+			.join('  ')
+			.trimEnd(),
+	);
+};
+const usd = (n) => `$${n.toFixed(2)}`;
+const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+
+// The report as text: the windows, the pacing, what each repository consumed, the tasks in flight, the costliest tasks and the note.
+export function formatReport(rep, now = new Date()) {
+	const snap = rep.snapshot;
+	const lines = [];
+	const age = Number.isFinite(Date.parse(snap?.fetchedAt)) ? `, ${Math.round((now.getTime() - Date.parse(snap.fetchedAt)) / 60000)} min old` : '';
+	lines.push(`Usage: snapshot ${rep.state} (${snap?.source ?? 'none'}${age})${snap?.error ? `, last probe failed: ${snap.error}` : ''}`);
+	if (snap?.fiveHour && snap?.week) {
+		const row = (name, win, cap) => [
+			name,
+			pctText(effectivePct(win, now)),
+			pctText(cap),
+			`${Number(Math.max(0, cap - effectivePct(win, now)).toFixed(1))} pts`,
+			name === 'week' ? dayClock(win.resetsAt) : clock(win.resetsAt),
+		];
+		lines.push(
+			...table([
+				['window', 'used', 'factory cap', 'headroom', 'resets'],
+				row('5h', snap.fiveHour, rep.caps.cap5h),
+				row('week', snap.week, rep.caps.capWeek),
+			]),
+		);
+	}
+	if (snap?.throttle?.status === 'rejected' && Date.parse(snap.throttle.resetsAt) > now.getTime())
+		lines.push(`Throttled until ${dayClock(snap.throttle.resetsAt)} (usage limit reached)`);
+	const per = rep.perTask;
+	lines.push(
+		`mode ${rep.mode} · factory share ${rep.share}% · slots ${rep.slots} · a task is about ${Number(per.perTask5h.toFixed(1))}% of 5h and ${Number(per.perTaskWeek.toFixed(1))}% of the week (${per.learned ? 'learned estimate' : 'starting estimate'})`,
+	);
+	lines.push('', 'Factory consumption (cost-equivalent, tokens, tasks)');
+	if (!rep.byRepo.length) lines.push('none recorded');
+	else {
+		const cell = (w) => `${usd(w.costEquivUsd)} / ${tok(w.tokens)} / ${w.tasks}`;
+		lines.push(...table([['repo', '5h', '24h', '7d'], ...rep.byRepo.map((r) => [r.repo, cell(r.last5h), cell(r.last24h), cell(r.last7d)])]));
+	}
+	lines.push('', 'In flight');
+	if (!rep.inFlight.length) lines.push('none');
+	else
+		for (const t of rep.inFlight) {
+			const roles = Object.entries(t.roles).map(([r, v]) => `${r} ${usd(v.costEquivUsd)} (${v.turns} turns)`);
+			lines.push(`${t.repo}  ${t.key}  ${roles.join(', ') || 'no usage yet'}`);
+		}
+	lines.push('', 'Top tasks, last 7 days');
+	if (!rep.top.length) lines.push('none');
+	else {
+		const n = (v) => (v === null ? '-' : v);
+		lines.push(
+			...table([
+				['repo', 'task', 'cost', 'turns', 'duration', 'review', 'qa'],
+				...rep.top
+					.slice(0, 5)
+					.map((t) => [
+						t.repo,
+						t.key,
+						usd(t.costEquivUsd),
+						t.turns,
+						`${Math.round(t.durationS / 60)} min`,
+						n(t.reviewRounds),
+						n(t.qaAttempts),
+					]),
+			]),
+		);
+	}
+	lines.push('', rep.note);
+	return lines.join('\n');
+}
+
 const USAGE =
-	'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json] | throttle --status rejected --resets-at <ISO or epoch s>';
+	'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json | --doctor] | throttle --status rejected --resets-at <ISO or epoch s>';
 const VALUED = ['--repo', '--status', '--resets-at'];
 
 // -> { cmd, flags } or null when the command line is not one of the forms above
@@ -472,7 +727,7 @@ function parseArgs(argv) {
 		refresh: ['--force'],
 		read: [],
 		gate: ['--improve', '--repo'],
-		report: ['--json'],
+		report: ['--json', '--doctor'],
 		throttle: ['--status', '--resets-at'],
 	}[cmd];
 	if (!allowed) return null;
@@ -511,7 +766,18 @@ async function main(argv) {
 			console.error(`usage.mjs: ${e.message}`);
 			process.exit(2);
 		}
-	} else out = report({ now });
+	} else {
+		const rep = report({ now });
+		if (flags.doctor) {
+			for (const l of doctorLines(rep, now)) console.log(`${l.level} ${l.text}`);
+			return;
+		}
+		if (!flags.json) {
+			console.log(formatReport(rep, now));
+			return;
+		}
+		out = rep;
+	}
 	console.log(JSON.stringify(out));
 }
 
