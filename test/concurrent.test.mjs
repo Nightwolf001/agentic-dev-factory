@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { checkAll, handedOff, parseFor, waitAny } from '../scripts/handoff.mjs';
 import { parseTarget } from '../scripts/port-proxy.mjs';
-import { engineNamesContainers, portsMode } from '../scripts/ports-mode.mjs';
+import { engineNamesContainers, portsMode, portsReport } from '../scripts/ports-mode.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const cfg = (environment = {}, caps = {}) => ({
@@ -37,6 +37,70 @@ test('auto: direct wherever the engine names containers, so tasks of this reposi
 		'a device always needs the backend',
 	);
 	assert.equal(portsMode({ cfg: cfg({}), namesContainers: orb }), 'canonical');
+});
+
+test('direct picked only because caps.maxConcurrent is above 1, on an engine that does not name containers, carries a warning that names environment.directHost', () => {
+	const web = { webBaseUrl: 'http://localhost:3000' };
+	for (const device of [false, true]) {
+		const r = portsReport({ cfg: cfg(web, { maxConcurrent: 3 }), device, namesContainers: () => false });
+		assert.equal(r.mode, 'direct');
+		assert.match(r.warning, /environment\.directHost/);
+		assert.match(r.warning, /caps\.maxConcurrent/);
+		assert.match(r.warning, /unverified/i, 'Docker Desktop could not be tried: the warning says so');
+	}
+});
+
+test('no warning once environment.directHost is set to something other than the OrbStack naming', () => {
+	const web = { webBaseUrl: 'http://localhost:3000' };
+	const set = portsReport({ cfg: cfg({ ...web, directHost: '{service}.{project}.test' }, { maxConcurrent: 3 }), namesContainers: () => false });
+	assert.deepEqual(set, { mode: 'direct', warning: null });
+	const dflt = portsReport({
+		cfg: cfg({ ...web, directHost: '{service}.{project}.orb.local' }, { maxConcurrent: 3 }),
+		namesContainers: () => false,
+	});
+	assert.match(dflt.warning, /environment\.directHost/, 'the shipped default is not a choice');
+});
+
+test('OrbStack carries none, nor does direct set by hand or any other mode', () => {
+	const web = { webBaseUrl: 'http://localhost:3000' };
+	assert.deepEqual(portsReport({ cfg: cfg(web, { maxConcurrent: 3 }), namesContainers: () => true }), { mode: 'direct', warning: null });
+	assert.deepEqual(portsReport({ cfg: cfg({ ...web, ports: 'direct' }, { maxConcurrent: 3 }), namesContainers: () => false }), {
+		mode: 'direct',
+		warning: null,
+	});
+	assert.deepEqual(portsReport({ cfg: cfg({}, { maxConcurrent: 3 }), namesContainers: () => false }), { mode: 'none', warning: null });
+});
+
+test('maxConcurrent 1 is unchanged: no warning, the same mode as before', () => {
+	const web = { webBaseUrl: 'http://localhost:3000' };
+	assert.deepEqual(portsReport({ cfg: cfg(web), namesContainers: () => false }), { mode: 'canonical', warning: null });
+	assert.deepEqual(portsReport({ cfg: cfg(web), namesContainers: () => true }), { mode: 'direct', warning: null });
+	for (const c of [cfg(web), cfg(web, { maxConcurrent: 3 }), cfg({}), cfg({}, { maxConcurrent: 2 }), cfg({ ports: 'none' })])
+		for (const device of [false, true])
+			for (const names of [true, false])
+				assert.equal(
+					portsMode({ cfg: c, device, namesContainers: () => names }),
+					portsReport({ cfg: c, device, namesContainers: () => names }).mode,
+				);
+});
+
+test('ports-mode.mjs --warning prints the warning alone, and nothing on OrbStack', () => {
+	const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ports-'));
+	fs.mkdirSync(path.join(repo, '.devfactory'));
+	fs.writeFileSync(
+		path.join(repo, '.devfactory/config.json'),
+		JSON.stringify({ environment: { webBaseUrl: 'http://localhost:3000' }, caps: { maxConcurrent: 3 } }),
+	);
+	const run = (context, ...args) =>
+		spawnSync(process.execPath, [path.join(ROOT, 'scripts/ports-mode.mjs'), ...args], {
+			cwd: repo,
+			encoding: 'utf8',
+			env: { ...process.env, DOCKER_CONTEXT: context },
+		});
+	assert.equal(run('desktop-linux').stdout.trim(), 'direct');
+	assert.match(run('desktop-linux', '--warning').stdout, /environment\.directHost/);
+	assert.equal(run('orbstack', '--warning').stdout, '');
+	assert.equal(run('orbstack', '--warning', '--device').status, 0);
 });
 
 test('environment.ports set by hand wins, and none is never used for a device task', () => {

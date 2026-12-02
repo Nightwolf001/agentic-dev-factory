@@ -933,6 +933,20 @@ test("a direct start records the stack's own address, strips the published ports
 	assert.doesNotMatch(f.log(), /config --format json/, 'no busy-ports check');
 });
 
+test('a direct start on an engine that does not name containers logs the ports warning before the ping; on OrbStack it does not', () => {
+	const concurrent = { ...DIRECT_CFG, caps: { maxConcurrent: 3 } };
+	const other = directFixture(concurrent, { env: { DOCKER_CONTEXT: 'desktop-linux' } });
+	const r = other.run('up', '--key', 'APP-1', '--ports', 'direct');
+	assert.equal(r.status, 0, r.stderr);
+	const at = r.stderr.search(/e2e-env: .*environment\.directHost.*unverified/i);
+	assert.ok(at !== -1, r.stderr);
+	assert.ok(at < r.stderr.indexOf('probing the direct address'), 'logged before the stack is waited on');
+	const orb = directFixture(concurrent, { env: { DOCKER_CONTEXT: 'orbstack' } });
+	const o = orb.run('up', '--key', 'APP-1', '--ports', 'direct');
+	assert.equal(o.status, 0, o.stderr);
+	assert.doesNotMatch(o.stderr, /unverified/i);
+});
+
 test('the host probe never uses the pingUrl: neither its query nor DF_PING_URL reaches the output, env.json or the probe', () => {
 	const f = directFixture(DIRECT_CFG, { env: { DF_PING_URL: 'http://localhost:3000/health?token=ENVSECRET' } });
 	const r = f.run('up', '--key', 'APP-1', '--ports', 'direct');

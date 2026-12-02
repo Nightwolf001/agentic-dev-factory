@@ -618,6 +618,13 @@ do_up() {
   FAIL_CODE=""; FAIL_TAIL=""
   # setup steps may refresh lockfiles: seal them so QA does not read them as the ticket's edits
   node "$SELF_DIR/env-build-files.mjs" seal --worktree "$WORKTREE" >&2 || true
+  # direct ports picked for concurrency on an engine that may not serve the direct address: say so before the wait that would time out
+  if [ "$PORTS" = direct ]; then
+    local ports_warning
+    if [ "$DEVICE" = 1 ]; then ports_warning="$(node "$SELF_DIR/ports-mode.mjs" --warning --device 2>/dev/null || true)"
+    else ports_warning="$(node "$SELF_DIR/ports-mode.mjs" --warning 2>/dev/null || true)"; fi
+    [ -n "$ports_warning" ] && log "$ports_warning"
+  fi
   wait_verified "$project"
   FAIL_CODE=""; FAIL_TAIL=""
   STEP="direct address"

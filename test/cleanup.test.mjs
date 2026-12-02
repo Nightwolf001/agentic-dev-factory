@@ -290,6 +290,79 @@ test('the ports lock goes when its owner is gone, stays while the owner runs, go
 	assert.equal(fs.existsSync(path.join(live, 'ports.lock')), false);
 });
 
+test('the walk lock goes when its owner is gone and stays while the owner runs, even with takeover', async () => {
+	const lockOf = (owner) => {
+		const state = tmp();
+		fs.mkdirSync(path.join(state, 'walk.lock'));
+		fs.writeFileSync(path.join(state, 'walk.lock', 'owner'), `${owner} APP-1\n`);
+		return state;
+	};
+	const dead = lockOf(321);
+	const d = await cleanup({ run: machine({ alive: [] }).run, state: dead, cfg: load() });
+	assert.equal(fs.existsSync(path.join(dead, 'walk.lock')), false);
+	assert.ok(d.done.some((x) => x.what === 'walk lock released'));
+	const live = lockOf(322);
+	const r = await cleanup({ takeover: true, run: machine({ alive: [322] }).run, state: live, cfg: load() });
+	assert.equal(fs.existsSync(path.join(live, 'walk.lock')), true);
+	assert.match(r.left.find((l) => l.what === 'walk lock').why, /pid 322.*APP-1/);
+});
+
+test("cleanup --worktree removes the walk lock its run's key holds, whatever the pid, and never another key's", async () => {
+	const wt = tmp();
+	fs.mkdirSync(path.join(wt, '.dev-factory'), { recursive: true });
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', role: 'builder' }));
+	const lockOf = (key) => {
+		const state = tmp();
+		fs.mkdirSync(path.join(state, 'walk.lock'));
+		fs.writeFileSync(path.join(state, 'walk.lock', 'owner'), `322 ${key}\n`);
+		return state;
+	};
+	// the pass (pid 322) still runs, but the builder that took the lock for APP-1 died mid-walk
+	const mine = lockOf('APP-1');
+	const r = await cleanup({ worktree: wt, run: machine({ alive: [322] }).run, state: mine, cfg: load() });
+	assert.equal(fs.existsSync(path.join(mine, 'walk.lock')), false);
+	assert.ok(r.done.some((x) => x.what === 'walk lock released'));
+	const theirs = lockOf('APP-2');
+	const t = await cleanup({ worktree: wt, run: machine({ alive: [322] }).run, state: theirs, cfg: load() });
+	assert.equal(fs.existsSync(path.join(theirs, 'walk.lock')), true);
+	assert.match(t.left.find((l) => l.what === 'walk lock').why, /APP-2/);
+	const dry = lockOf('APP-1');
+	const d = await cleanup({ worktree: wt, dryRun: true, run: machine({ alive: [322] }).run, state: dry, cfg: load() });
+	assert.ok(d.done.some((x) => x.what === 'walk lock released' && x.result === 'would run'));
+	assert.equal(fs.existsSync(path.join(dry, 'walk.lock')), true, 'a dry run removes nothing');
+});
+
+test('EPERM from kill -0 is a running owner, for the walk lock and the ports lock alike', async () => {
+	const state = tmp();
+	fs.mkdirSync(path.join(state, 'walk.lock'));
+	fs.writeFileSync(path.join(state, 'walk.lock', 'owner'), '322 APP-1\n');
+	fs.mkdirSync(path.join(state, 'ports.lock'));
+	fs.writeFileSync(path.join(state, 'ports.lock', 'owner'), '322\n');
+	const base = machine({ alive: [] });
+	const run = (cmd, args, opts) =>
+		cmd === 'kill' && args[0] === '-0' && args[1] === '322'
+			? { status: 1, stdout: '', stderr: 'kill: 322: Operation not permitted' }
+			: base.run(cmd, args, opts);
+	const r = await cleanup({ run, state, cfg: load() });
+	assert.equal(fs.existsSync(path.join(state, 'walk.lock')), true);
+	assert.equal(fs.existsSync(path.join(state, 'ports.lock')), true);
+	assert.ok(r.left.some((l) => l.what === 'walk lock'));
+	assert.ok(r.left.some((l) => l.what === 'ports lock'));
+});
+
+test("a walk lock whose owner pid now belongs to another process (another start time) is a dead owner's", async () => {
+	const state = tmp();
+	fs.mkdirSync(path.join(state, 'walk.lock'));
+	fs.writeFileSync(path.join(state, 'walk.lock', 'owner'), '322 APP-1 Wed Dec 2 10:00:00 2026\n');
+	const base = machine({ alive: [322] });
+	const startIs = (s) => (cmd, args, opts) =>
+		cmd === 'ps' && args.includes('lstart=') ? { status: 0, stdout: `${s}\n`, stderr: '' } : base.run(cmd, args, opts);
+	await cleanup({ run: startIs('Wed Dec  2 10:00:00 2026'), state, cfg: load() });
+	assert.equal(fs.existsSync(path.join(state, 'walk.lock')), true, 'the same process');
+	await cleanup({ run: startIs('Thu Dec  3 08:00:00 2026'), state, cfg: load() });
+	assert.equal(fs.existsSync(path.join(state, 'walk.lock')), false, 'the pid was reused');
+});
+
 test('cleanup passes its own state folder to the commands it runs', async () => {
 	const { state, cfg } = noWorktreeState();
 	const calls = [];
