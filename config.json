@@ -141,7 +141,8 @@
 		"maxAssumed": 2,
 		"frontierRepeatHours": 6,
 		"maxStackDepth": 3,
-		"maxStackedPrs": 10
+		"maxStackedPrs": 10,
+		"maxCiFixRounds": 2
 	},
 	"models": {
 		"orchestrator": "sonnet",
@@ -281,6 +282,7 @@
 	"review": {
 		"readFirst": [],
 		"bugbot": false,
+		"fixFailedChecks": false,
 		"bugbotComment": "bugbot run",
 		"bugbotAuthor": "cursor[bot]",
 		"specialistAxes": {

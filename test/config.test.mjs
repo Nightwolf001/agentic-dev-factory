@@ -1331,3 +1331,22 @@ test('report.commandEnv is a list of variable names, empty by default', () => {
 			JSON.stringify(bad),
 		);
 });
+
+test('review.fixFailedChecks is off by default and caps.maxCiFixRounds is a positive integer, 2 by default', () => {
+	assert.equal(get('review.fixFailedChecks', { config: load(), env: {} }), false);
+	assert.equal(get('review.fixFailedChecks', { config: load(), env: { DF_FIX_FAILED_CHECKS: 'true' } }), true);
+	assert.equal(get('caps.maxCiFixRounds', { config: load(), env: {} }), 2);
+	assert.equal(get('caps.maxCiFixRounds', { config: load(), env: { DF_MAX_CI_FIX_ROUNDS: '4' } }), 4);
+	assert.deepEqual(withSetting('review.fixFailedChecks', true), []);
+	assert.deepEqual(withSetting('caps.maxCiFixRounds', 1), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('review.fixFailedChecks', bad).some((p) => /review\.fixFailedChecks must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const bad of [0, -1, 1.5, '2'])
+		assert.ok(
+			withSetting('caps.maxCiFixRounds', bad).some((p) => /caps\.maxCiFixRounds must be a positive integer/.test(p)),
+			JSON.stringify(bad),
+		);
+});

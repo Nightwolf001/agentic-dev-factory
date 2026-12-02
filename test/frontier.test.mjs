@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { load } from '../scripts/config.mjs';
 import {
+	checksOf,
 	commitPending,
 	decide,
 	discardPending,
@@ -773,4 +774,144 @@ test('a pass reads each task’s comments once, and names the tasks whose commen
 	assert.equal(failing.fingerprint, ok.fingerprint, 'a read that failed is not part of the decision');
 	assert.match(failing.reason, /comments unreadable for 1 task\(s\) \(R\)/);
 	assert.doesNotMatch(ok.reason, /comments unreadable/);
+});
+
+// ---- a failing CI check is a fix item (review.fixFailedChecks), one pass per failing head ----
+const run_ = (name, status, conclusion) => ({
+	__typename: 'CheckRun',
+	name,
+	status,
+	conclusion,
+	detailsUrl: `https://example.test/actions/runs/11/job/${name}`,
+});
+const ctx_ = (context, state) => ({ __typename: 'StatusContext', context, state, targetUrl: `https://ci.example.test/${context}` });
+const failingPr = (head = 'h1', extra = {}) =>
+	openPr(head, {
+		author: 'bot',
+		headCommittedAt: '2026-01-01T00:00:00Z',
+		checks: checksOf([run_('test', 'COMPLETED', 'FAILURE'), run_('lint', 'COMPLETED', 'SUCCESS')]),
+		...extra,
+	});
+const ci = { fixFailedChecks: true, keepUpToDate: true };
+const ciCfg = () => merge(load(), { review: { fixFailedChecks: true } });
+
+test('checksOf: failures, timeouts, cancellations and failed status contexts fail; neutral, skipped and success do not; unfinished is pending', () => {
+	const c = checksOf([
+		run_('a', 'COMPLETED', 'FAILURE'),
+		run_('b', 'COMPLETED', 'TIMED_OUT'),
+		run_('c', 'COMPLETED', 'CANCELLED'),
+		run_('d', 'COMPLETED', 'ACTION_REQUIRED'),
+		run_('e', 'COMPLETED', 'STARTUP_FAILURE'),
+		run_('f', 'COMPLETED', 'NEUTRAL'),
+		run_('g', 'COMPLETED', 'SKIPPED'),
+		run_('h', 'COMPLETED', 'SUCCESS'),
+		run_('i', 'IN_PROGRESS', null),
+		run_('j', 'QUEUED', null),
+		ctx_('k', 'FAILURE'),
+		ctx_('l', 'ERROR'),
+		ctx_('m', 'SUCCESS'),
+		ctx_('n', 'PENDING'),
+	]);
+	assert.deepEqual(
+		c.failing.map((f) => f.name),
+		['a', 'b', 'c', 'd', 'e', 'k', 'l'],
+	);
+	assert.equal(c.pending, 3);
+	assert.equal(c.failing[0].conclusion, 'FAILURE');
+	assert.match(c.failing[0].url, /actions\/runs\/11/);
+	assert.equal(c.failing.find((f) => f.name === 'l').url, 'https://ci.example.test/l');
+	assert.deepEqual(checksOf(null), { failing: [], pending: 0 });
+	assert.deepEqual(checksOf([]), { failing: [], pending: 0 });
+});
+
+test('a failing check on an open PR answers ci when fixFailedChecks is on', () => {
+	assert.equal(prNeedsAction(failingPr(), ci), 'ci');
+});
+
+test('off, a failing check answers nothing, and the setting defaults to off', async () => {
+	assert.equal(prNeedsAction(failingPr(), { keepUpToDate: true }), null);
+	assert.equal(prNeedsAction(failingPr(), {}), null);
+	assert.equal(load().review.fixFailedChecks, false);
+	assert.equal(load().caps.maxCiFixRounds, 2);
+	const d = await decide({ cfg: load(), deps: deps({ inReview: [task('R-1', { state: 'inReview' })] }, { 'R-1': failingPr() }), state: null });
+	assert.equal(d.run, false, 'with the default settings a failing check starts nothing, as before');
+	assert.equal(d.ciHeads, undefined);
+});
+
+test('a pending check waits, even beside a failing one', () => {
+	const waiting = failingPr('h1', { checks: checksOf([run_('test', 'COMPLETED', 'FAILURE'), run_('e2e', 'IN_PROGRESS', null)]) });
+	assert.equal(prNeedsAction(waiting, ci), null);
+});
+
+test('NEUTRAL and SKIPPED are not failures', () => {
+	const fine = failingPr('h1', {
+		checks: checksOf([run_('a', 'COMPLETED', 'NEUTRAL'), run_('b', 'COMPLETED', 'SKIPPED'), run_('c', 'COMPLETED', 'SUCCESS')]),
+	});
+	assert.equal(prNeedsAction(fine, ci), null);
+	assert.equal(prNeedsAction(failingPr('h1', { checks: undefined }), ci), null, 'no checks read is not a failure');
+});
+
+test('review feedback, a conflict and a stack step outrank ci; a merged or closed PR is never ci', () => {
+	const asked = failingPr('h1', { reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }] });
+	assert.equal(prNeedsAction(asked, ci), 'fix');
+	assert.equal(prNeedsAction(failingPr('h1', { mergeable: 'CONFLICTING' }), ci), 'conflict');
+	const stacked = failingPr('h1', { stack: { number: 9, branch: 'task/b', state: 'MERGED', baseRefName: 'develop', containsMerge: false } });
+	assert.equal(prNeedsAction(stacked, ci), 'retarget');
+	assert.equal(prNeedsAction(failingPr('h1', { state: 'CLOSED' }), ci), null);
+	assert.equal(prNeedsAction(failingPr('h1', { state: 'MERGED' }), ci), 'advance');
+});
+
+test('the same failing head is not started twice, even after the repeat window, and a new head is', async () => {
+	const queue = (head) => deps({ inReview: [task('R-1', { state: 'inReview' })] }, { 'R-1': failingPr(head) });
+	const first = await decide({ cfg: ciCfg(), deps: queue('h1'), state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /R-1 PR has failing checks/);
+	assert.deepEqual(first.ciHeads, ['R-1|h1']);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString(), ciHeads: first.ciHeads };
+	assert.equal((await decide({ cfg: ciCfg(), deps: queue('h1'), state })).run, false, 'same head, inside the window');
+	const later = await decide({ cfg: ciCfg(), deps: queue('h1'), state, now: Date.now() + 7 * 3600_000 });
+	assert.equal(later.run, false, 'one fix pass per failing head: the window does not start another');
+	const next = await decide({ cfg: ciCfg(), deps: queue('h2'), state });
+	assert.equal(next.run, true, 'a new head');
+	assert.deepEqual(next.ciHeads, ['R-1|h2']);
+});
+
+test('a head already tried does not hide another PR, and stays remembered while it still fails', async () => {
+	const state = { fingerprint: 'x', at: new Date().toISOString(), ciHeads: ['R-1|h1'] };
+	const d = await decide({
+		cfg: ciCfg(),
+		deps: deps(
+			{ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] },
+			{ 'R-1': failingPr('h1'), 'R-2': failingPr('h7') },
+		),
+		state,
+	});
+	assert.equal(d.run, true);
+	assert.match(d.reason, /R-2/);
+	assert.doesNotMatch(d.reason, /R-1/);
+	assert.deepEqual(d.ciHeads, ['R-1|h1', 'R-2|h7']);
+});
+
+test('the heads tried go with the pending fingerprint and are kept only once the session ends cleanly', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ci-'));
+	savePending(dir, 'v2:abc', new Date(), { ciHeads: ['R-1|h1'] });
+	assert.equal(commitPending(dir), true);
+	const kept = JSON.parse(fs.readFileSync(path.join(dir, 'frontier.json'), 'utf8'));
+	assert.deepEqual(kept.ciHeads, ['R-1|h1']);
+	savePending(dir, 'v2:def');
+	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'frontier.pending.json'), 'utf8')).ciHeads, undefined, 'no heads, the old shape');
+});
+
+test('prStateFor reads the check rollup and returns checks', () => {
+	const calls = [];
+	const run = (args) => {
+		calls.push(args);
+		if (args[1] === 'list') return JSON.stringify([{ number: 7, title: 'x [K-1]', state: 'OPEN' }]);
+		return JSON.stringify({ number: 7, state: 'OPEN', headRefOid: 'abc', body: '', statusCheckRollup: [run_('test', 'COMPLETED', 'FAILURE')] });
+	};
+	const pr = prStateFor('K-1', run, {});
+	assert.equal(pr.checks.failing.length, 1);
+	assert.equal(pr.checks.pending, 0);
+	const view = calls.find((a) => a[1] === 'view');
+	assert.match(view[view.indexOf('--json') + 1], /statusCheckRollup/);
 });

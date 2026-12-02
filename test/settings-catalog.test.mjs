@@ -226,3 +226,22 @@ test('scheduler.wake is a project boolean in Runtime, off by default, with the e
 	assert.equal(o.env, 'DF_SCHEDULER_WAKE');
 	assert.equal(dig(config, 'scheduler.wake'), false);
 });
+
+test('the failing-check options: review.fixFailedChecks off and caps.maxCiFixRounds 2, both project settings', () => {
+	const on = catalog.options['review.fixFailedChecks'];
+	assert.ok(on, 'review.fixFailedChecks in settings/options.json');
+	assert.equal(on.group, 'Review and QA');
+	assert.equal(on.type, 'boolean');
+	assert.equal(on.env, 'DF_FIX_FAILED_CHECKS');
+	assert.equal(dig(config, 'review.fixFailedChecks'), false);
+	const cap = catalog.options['caps.maxCiFixRounds'];
+	assert.ok(cap, 'caps.maxCiFixRounds in settings/options.json');
+	assert.equal(cap.group, 'Caps and budgets');
+	assert.equal(cap.type, 'number');
+	assert.equal(cap.env, 'DF_MAX_CI_FIX_ROUNDS');
+	assert.equal(dig(config, 'caps.maxCiFixRounds'), 2);
+	for (const o of [on, cap]) {
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+});

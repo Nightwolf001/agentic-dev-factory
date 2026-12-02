@@ -101,6 +101,8 @@ export const ENV_OVERRIDES = {
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
 	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
 	'caps.maxAssumed': 'DF_MAX_ASSUMED',
+	'caps.maxCiFixRounds': 'DF_MAX_CI_FIX_ROUNDS',
+	'review.fixFailedChecks': 'DF_FIX_FAILED_CHECKS',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
 	'scheduler.wake': 'DF_SCHEDULER_WAKE',
 	'usage.enabled': 'DF_USAGE_ENABLED',
@@ -787,6 +789,10 @@ export function validate(config, { env = process.env } = {}) {
 		)
 	)
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
+	const fixFailedChecks = dig(config, 'review.fixFailedChecks');
+	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
+	const ciRounds = dig(config, 'caps.maxCiFixRounds');
+	if (ciRounds !== undefined && !(Number.isInteger(ciRounds) && ciRounds >= 1)) problems.push('caps.maxCiFixRounds must be a positive integer');
 	const wake = dig(config, 'scheduler.wake');
 	if (wake !== undefined && typeof wake !== 'boolean') problems.push('scheduler.wake must be true or false');
 	const publishPartial = dig(config, 'blocked.publishPartial');

@@ -317,6 +317,13 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"caps.maxCiFixRounds": {
+			"group": "Caps and budgets",
+			"title": "Fix rounds for failing CI checks",
+			"type": "number",
+			"scopeHint": "project",
+			"env": "DF_MAX_CI_FIX_ROUNDS"
+		},
 		"caps.maxQaFixAttempts": {
 			"group": "Caps and budgets",
 			"title": "Fix attempts after failed QA",
@@ -864,6 +871,13 @@
 			"title": "Bugbot review",
 			"type": "boolean",
 			"scopeHint": "project"
+		},
+		"review.fixFailedChecks": {
+			"group": "Review and QA",
+			"title": "Fix failing CI checks on factory PRs",
+			"type": "boolean",
+			"scopeHint": "project",
+			"env": "DF_FIX_FAILED_CHECKS"
 		},
 		"review.bugbotComment": {
 			"group": "Review and QA",
