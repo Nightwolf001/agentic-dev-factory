@@ -47,7 +47,8 @@
 				"pullRequest": "Pull request",
 				"evidence": "Evidence",
 				"qaVerdict": "QA verdict",
-				"project": "Project"
+				"project": "Project",
+				"assignee": "Assignee"
 			},
 			"states": {
 				"ready": ["Ready"],

@@ -5,7 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load } from '../scripts/config.mjs';
-import { commitPending, decide, discardPending, fingerprintOf, isBuildable, prNeedsAction, prStateFor, savePending } from '../scripts/frontier.mjs';
+import {
+	commitPending,
+	decide,
+	discardPending,
+	fingerprintOf,
+	isBuildable,
+	prNeedsAction,
+	prStateFor,
+	savePending,
+	sourceDeps,
+} from '../scripts/frontier.mjs';
+import { merge } from '../scripts/config.mjs';
+import { notionSource } from '../scripts/sources/notion.mjs';
 
 const cfg = load();
 const task = (key, extra = {}) => ({ key, state: 'ready', updated: '2026-10-15T10:00:00Z', labels: ['dev-factory'], blockedBy: [], ...extra });
@@ -642,4 +654,41 @@ test('a reviewed PR that cannot be read does not throw out of the preflight', as
 	};
 	const out = await decide({ cfg: stackOn(), deps: d, state: null });
 	assert.equal(out.run, true, 'the ready task is still decided');
+});
+
+test('a reply on a notion task starts a pass', async () => {
+	const ncfg = merge(load(), { tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1' } } });
+	const page = {
+		id: 'p5',
+		last_edited_time: '2026-10-15T10:00:00Z',
+		created_by: { id: 'u-c' },
+		properties: {
+			Name: { title: [{ plain_text: 'Export' }] },
+			Status: { status: { name: 'Ready' } },
+			Tags: { multi_select: ['dev-factory', 'factory-blocked', 'factory-question'].map((name) => ({ name })) },
+			ID: { unique_id: { prefix: 'TASK', number: 5 } },
+		},
+	};
+	const thread = [{ id: 'q', created_time: '2026-10-15T10:00:00Z', created_by: { id: 'u-bot' }, rich_text: [{ plain_text: Q }] }];
+	const fetchImpl = async (url, init = {}) => {
+		const u = new URL(url);
+		const respond = (j) => ({ ok: true, status: 200, json: async () => j });
+		if (u.pathname === '/v1/databases/db1') return respond({ properties: { Status: { type: 'status' } } });
+		if (u.pathname === '/v1/databases/db1/query') {
+			// the database answers the query's tag exclusion (a blocked page is not ready); the rest is matched by the source
+			const not = (JSON.parse(init.body).filter.and ?? []).map((c) => c.multi_select?.does_not_contain).filter(Boolean);
+			const tags = page.properties.Tags.multi_select.map((t) => t.name);
+			return respond({ results: not.some((n) => tags.includes(n)) ? [] : [page] });
+		}
+		if (u.pathname === '/v1/comments') return respond({ results: thread, has_more: false });
+		throw new Error(url);
+	};
+	// the deps are built the way the preflight builds them, from the configured source
+	const deps = sourceDeps(notionSource(ncfg, { env: { NOTION_TOKEN: 's' }, fetchImpl }), { prState: async () => null });
+	const waiting = await decide({ cfg: ncfg, deps, state: null });
+	assert.equal(waiting.run, false, waiting.reason);
+	thread.push({ id: 'a1', created_time: '2026-10-15T11:00:00Z', created_by: { id: 'u-p' }, rich_text: [{ plain_text: 'Use CSV' }] });
+	const d = await decide({ cfg: ncfg, deps, state: null });
+	assert.equal(d.run, true);
+	assert.match(d.reason, /answered question\(s\) \(TASK-5\)/);
 });

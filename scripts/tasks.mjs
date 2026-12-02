@@ -1,11 +1,13 @@
 // The factory's task-source commands, for the sources a script can drive on its own (local, github). Jira and Notion
-// are read by `list` here (preflight) and written through their MCP servers: see skills/task-source.
+// are read here (`list`, and `comments` and `people` where the adapter has them) and written through their MCP servers: see
+// skills/task-source.
 //
 //   tasks.mjs list   --state ready|inProgress|inReview|reviewed|done [--stale-minutes N]    JSON array of tasks
 //                    [--label NAME] [--updated-within-minutes N]                           narrow it further
 //                    [--not-label NAME] [--not-state STATE]                                exclude tasks with a label or in a state
 //   tasks.mjs get    KEY                                                                    JSON task with body and comments
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
+//   tasks.mjs people KEY                                                                    {assignee, reporter}: who a question asks
 //   tasks.mjs set-state KEY STATE                                                           move a task
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
 //   tasks.mjs label  KEY --add NAME | --remove NAME
@@ -18,7 +20,7 @@
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
 //   tasks.mjs init                                                                          create the labels or the folder
 //
-// Exit codes: 0 ok, 1 failure, 3 usage, 4 the active source is written through its MCP server, 21 a list that needs credentials this
+// Exit codes: 0 ok, 1 failure, 3 usage, 4 the active source is written through its MCP server, 21 a read that needs credentials this
 // machine lacks (an empty list would be a wrong answer, not an empty queue).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -48,12 +50,14 @@ export async function branchUrl(branch, resolve) {
 	return `${(await resolve()).replace(/\/$/, '')}/tree/${branch}`;
 }
 
-export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver = resolveRepoUrl } = {}) {
+export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver = resolveRepoUrl, env = process.env, fetchImpl } = {}) {
 	const [cmd, ...rest] = argv;
 	const a = parse(rest);
 	const name = get('tasks.source', { config: cfg });
-	const src = source ?? makeSource(cfg);
-	const needsWrite = !['list'].includes(cmd);
+	const src = source ?? makeSource(cfg, { env, ...(fetchImpl ? { fetchImpl } : {}) });
+	// comments and people are reads: any source whose adapter has them answers them here
+	const reads = ['comments', 'people'];
+	const needsWrite = !['list', ...reads].includes(cmd);
 	if (needsWrite && !source && !SCRIPTED.includes(name)) {
 		const err = new Error(`tasks.source is ${name}: its tasks are written through the ${name} MCP server (see skills/task-source/${name}.md)`);
 		err.code = 4;
@@ -67,7 +71,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'list': {
 			// Jira answers a search it is not allowed to run with an empty list, which reads as "no work". Without the credentials
 			// the answer would be wrong, not empty: say so, with a code a script can tell apart.
-			const missing = source ? null : missingCredentials(cfg);
+			const missing = source ? null : missingCredentials(cfg, env);
 			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
 			const stale = a['stale-minutes'] !== undefined ? Number(a['stale-minutes']) : undefined;
 			const within = a['updated-within-minutes'] !== undefined ? Number(a['updated-within-minutes']) : undefined;
@@ -87,8 +91,12 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'get':
 			return src.get(a._[0]);
 		case 'comments':
-			if (typeof src.comments !== 'function') throw Object.assign(new Error(`${name} comments are read through its MCP server`), { code: 4 });
-			return src.comments(a._[0]);
+		case 'people': {
+			if (typeof src[cmd] !== 'function') throw Object.assign(new Error(`${name} ${cmd} are read through its MCP server`), { code: 4 });
+			const missing = source ? null : missingCredentials(cfg, env);
+			if (missing) throw Object.assign(new Error(`cannot read ${name} ${cmd}: ${missing}`), { code: 21 });
+			return src[cmd](a._[0]);
+		}
 		case 'set-state':
 			await src.setState(a._[0], needState(a._[1]));
 			return { ok: true };
@@ -190,7 +198,9 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'init':
 			return src.init();
 		default:
-			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|set-state|comment|label|block|unblock|create|init'), { code: 3 });
+			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|people|set-state|comment|label|block|unblock|create|init'), {
+				code: 3,
+			});
 	}
 }
 

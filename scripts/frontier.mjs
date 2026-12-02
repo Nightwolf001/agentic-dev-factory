@@ -133,6 +133,16 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
 
+// What decide() reads, from a task source: its list, the PR state from GitHub, and its comments when the source can read them
+// (local, github, jira and notion can; without them a reply is seen only when a pass runs for another reason).
+export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined, o) } = {}) {
+	return {
+		list: (f) => source.list(f),
+		prState,
+		comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
+	};
+}
+
 // deps: { list({states, staleMinutes, label}) -> tasks[], prState(key) -> pr data for prNeedsAction, comments?(key) -> [{id, body}] }
 // state: { fingerprint, at } | null
 export async function decide({ cfg, deps, state, now = Date.now() }) {
@@ -394,16 +404,7 @@ async function main() {
 	} catch {
 		/* first pass */
 	}
-	const source = makeSource(cfg);
-	const d = await decide({
-		cfg,
-		deps: {
-			list: (f) => source.list(f),
-			prState: (k, o) => prStateFor(k, undefined, o),
-			comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
-		},
-		state,
-	});
+	const d = await decide({ cfg, deps: sourceDeps(makeSource(cfg)), state });
 	if (d.run && d.fingerprint) savePending(dir, d.fingerprint);
 	console.log(`frontier: ${d.run ? 'run' : 'skip'}: ${d.reason}`);
 	process.exit(d.run ? 0 : SKIP);

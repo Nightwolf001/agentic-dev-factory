@@ -1,6 +1,7 @@
-// Notion task source. Listing goes over the Notion API with NOTION_TOKEN (an internal integration shared with the
-// database), so a scheduled pass can decide cheaply whether there is work; everything that writes is done by the
-// session through the Notion MCP, as skills/task-source/notion.md describes.
+// Notion task source. Listing, a task's comments and its people go over the Notion API with NOTION_TOKEN (an internal
+// integration shared with the database, with the read-comments capability), so a scheduled pass can decide cheaply whether
+// there is work and see a reply to a question; everything that writes is done by the session through the Notion MCP, as
+// skills/task-source/notion.md describes.
 //
 // The database needs a title, a Status (status or select) property, a Tags (multi-select) property carrying
 // tasks.label, and a unique-ID property so each page has a stable key such as TASK-12. An optional relation
@@ -64,8 +65,47 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 		blockedBy: await Promise.all((page.properties?.['Blocked by']?.relation ?? []).map((r) => blockerOf(r.id))),
 	});
 
+	// The page of a task key (TASK-12): the database row whose unique ID is that number.
+	const pageFor = async (key) => {
+		const n = /-(\d+)$/.exec(String(key))?.[1];
+		const res = n
+			? await call('POST', `/databases/${db}/query`, { filter: { property: P.id, unique_id: { equals: Number(n) } }, page_size: 1 })
+			: null;
+		const page = res?.results?.[0];
+		if (!page) throw new Error(`no Notion page for ${key}`);
+		return page;
+	};
+	const person = (u) => (u?.id ? { id: u.id, name: u.name ?? null } : null);
+
 	return {
 		name: 'notion',
+		// the page's comments, oldest first, as text: [{ id, author, created, body }]. Paged: a reply is the newest comment.
+		async comments(key) {
+			const page = await pageFor(key);
+			const all = [];
+			let cursor;
+			for (let pages = 0; pages < 50; pages++) {
+				const q = new URLSearchParams({ block_id: page.id, page_size: '100' });
+				if (cursor) q.set('start_cursor', cursor);
+				const res = await call('GET', `/comments?${q}`);
+				all.push(...(res.results ?? []));
+				if (!res.has_more || !res.next_cursor) break;
+				cursor = res.next_cursor;
+			}
+			return all
+				.map((c) => ({
+					id: String(c.id),
+					author: c.created_by?.id ?? null,
+					created: c.created_time,
+					body: (c.rich_text ?? []).map((t) => t.plain_text ?? '').join(''),
+				}))
+				.sort((a, b) => Date.parse(a.created) - Date.parse(b.created));
+		},
+		// who to ask: the first person in the Assignee property, and whoever created the page
+		async people(key) {
+			const page = await pageFor(key);
+			return { assignee: person(page.properties?.[P.assignee]?.people?.[0]), reporter: person(page.created_by) };
+		},
 		async list(filter = {}) {
 			const kind = await typeOf(P.status, 'status');
 			const wanted = (filter.states ?? []).flatMap((s) => asList(states[s]));
