@@ -57,6 +57,8 @@ For GitHub Actions or a Claude routine, see [Unattended passes](docs/reference.m
 
 Just a small change and no task? `/dev-factory:quick "make the banner text match the design"`.
 
+A task with no acceptance criteria is blocked as a question by default; `tasks.missingCriteria` can instead have the factory propose criteria, or build a draft PR on assumed ones a person confirms ([Missing acceptance criteria](docs/reference.md#missing-acceptance-criteria)).
+
 ## Everyday commands
 
 | You want to                    | Do                                                          |

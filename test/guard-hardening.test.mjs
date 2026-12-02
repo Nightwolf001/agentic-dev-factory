@@ -834,3 +834,47 @@ test("an improver cannot edit the files that decide a run's identity, merges, ha
 	for (const name of ['tasks', 'frontier', 'handoff-notes', 'run-record'])
 		for (const prefix of [undefined, '']) assert.equal(e(name, prefix).deny, false, `${prefix ?? 'dev-factory/'}${name}`);
 });
+
+// ---- Missing criteria (tasks.missingCriteria propose or assume): a researcher dispatched to draft criteria ----
+
+const RESEARCHER = 'dev-factory:factory-researcher';
+const asCriteriaRun = (w, key, purpose = 'criteria') =>
+	fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key, role: 'researcher', ...(purpose ? { purpose } : {}) }));
+
+test("a criteria researcher's first Write of docs/plans/APP-1/criteria.md binds it and is allowed", () => {
+	const f = fixture('researcher');
+	asCriteriaRun(f.one, 'APP-1');
+	const q = who(RESEARCHER, 'c1');
+	const r = writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md'));
+	assert.equal(r.status, 0, r.stderr);
+	// bound: its next Write is judged by the same run
+	assert.equal(writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md')).status, 0);
+});
+
+test('a criteria researcher may not write research.md or anything else, and a plain researcher may not write criteria.md', () => {
+	const f = fixture('researcher');
+	asCriteriaRun(f.one, 'APP-1');
+	const q = who(RESEARCHER, 'c1');
+	assert.equal(writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md')).status, 0);
+	for (const rel of ['docs/plans/APP-1/research.md', 'docs/plans/APP-2/criteria.md', 'src/a.js', 'criteria.md']) {
+		const r = writeHook(f.env, f.repo, q, path.join(f.one, rel));
+		assert.equal(r.status, 2, rel);
+		assert.match(r.stderr, /a researcher drafting criteria writes only docs\/plans\/APP-1\/criteria\.md/, rel);
+	}
+	// a plain researcher (no purpose, as every run before this setting): research.md only, exactly as before
+	asCriteriaRun(f.two, 'APP-2', null);
+	const p = who(RESEARCHER, 'p1');
+	const refused = writeHook(f.env, f.repo, p, path.join(f.two, 'docs', 'plans', 'APP-2', 'criteria.md'));
+	assert.equal(refused.status, 2);
+	assert.match(refused.stderr, /a researcher writes only docs\/plans\/APP-2\/research\.md/);
+	assert.equal(writeHook(f.env, f.repo, p, path.join(f.two, 'docs', 'plans', 'APP-2', 'research.md')).status, 0);
+});
+
+test('evaluateEdit: a purpose other than criteria changes nothing, and no other role gains criteria.md', () => {
+	const root = '/work/app';
+	const e = (run, rel) => evaluateEdit({ filePath: path.join(root, rel), root, active: true, run, home: HOME, stateDir: STATE });
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'other' }, 'docs/plans/APP-1/research.md').deny, false);
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'other' }, 'docs/plans/APP-1/criteria.md').deny, true);
+	for (const role of ['reviewer', 'debugger', 'promoter'])
+		assert.equal(e({ key: 'APP-1', role, purpose: 'criteria' }, 'docs/plans/APP-1/criteria.md').deny, true, role);
+});

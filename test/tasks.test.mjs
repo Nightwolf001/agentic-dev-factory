@@ -215,6 +215,20 @@ test('a question block carries the question label, a factory block does not, and
 	);
 });
 
+test('unblock leaves the confirm label: only a person removes it', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('a.md', '## Summary\nno criteria\n'));
+	assert.equal(cli('label', 'TASK-1', '--add', 'factory-confirm').status, 0);
+	assert.equal(cli('block', 'TASK-1', '--reason', 'which format', '--decision', 'csv or tsv').status, 0);
+	const un = JSON.parse(cli('unblock', 'TASK-1').stdout);
+	assert.ok(!un.removed.includes('factory-confirm'));
+	assert.deepEqual(
+		JSON.parse(cli('get', 'TASK-1').stdout).labels.filter((l) => l.startsWith('factory-')),
+		['factory-confirm'],
+	);
+});
+
 test('tasks block passes reason and decision as headline and ask, and adds the progress file under Done so far', () => {
 	const { cli, file } = repo();
 	cli('init');

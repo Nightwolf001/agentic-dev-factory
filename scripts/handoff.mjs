@@ -2,14 +2,14 @@
 // as any of them has handed off, so one task's review never waits for another task's build.
 //
 //   handoff.mjs wait --for <worktree>=<phase> [--for ...] [--seconds 540] [--interval 5]
-//        <phase> is build, ship, review:<axis>, debug:<recorded before> or research:<KEY>. Prints one JSON line per worktree that
+//        <phase> is build, ship, review:<axis>, debug:<recorded before>, research:<KEY> or criteria:<KEY>. Prints one JSON line per worktree that
 //        has handed off, {"worktree","phase","result"}, and exits 0; prints STILL_WAITING and exits 10 when none has within the
 //        time. The results, in the order they win:
 //          blocked       .dev-factory/blocked.json exists (always first: a block is never hidden by a hand-off)
 //          needs_debug   (build) .dev-factory/needs_debug.json exists
 //          done          build: build.done exists and `qa.mjs build-ready` accepts it; ship: ship.done; review:<axis>: the record
 //                        .dev-factory/review/<HEAD>-<axis>.json; debug:<n>: more than n rounds recorded in .dev-factory/debug/;
-//                        research:<KEY>: docs/plans/<KEY>/research.md
+//                        research:<KEY>: docs/plans/<KEY>/research.md; criteria:<KEY>: docs/plans/<KEY>/criteria.md
 //   handoff.mjs check --for ...  the same, once, without waiting (exit 10 when none has handed off)
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -24,7 +24,7 @@ export function parseFor(text) {
 	if (at <= 0) return null;
 	const worktree = text.slice(0, at);
 	const phase = text.slice(at + 1);
-	if (!/^(build|ship|review:[a-z]+|debug:[0-9]+|research:[A-Za-z][A-Za-z0-9_]*-[0-9]+)$/.test(phase)) return null;
+	if (!/^(build|ship|review:[a-z]+|debug:[0-9]+|(?:research|criteria):[A-Za-z][A-Za-z0-9_]*-[0-9]+)$/.test(phase)) return null;
 	return { worktree: path.resolve(worktree), phase };
 }
 
@@ -69,6 +69,7 @@ export function handedOff({ worktree, phase }, { ready = buildReady, headOf = he
 	}
 	if (kind === 'debug') return recordedRounds(path.join(run, 'debug')) > Number(arg) ? 'done' : null;
 	if (kind === 'research') return fs.existsSync(path.join(worktree, 'docs', 'plans', arg, 'research.md')) ? 'done' : null;
+	if (kind === 'criteria') return fs.existsSync(path.join(worktree, 'docs', 'plans', arg, 'criteria.md')) ? 'done' : null;
 	return null;
 }
 
@@ -99,7 +100,9 @@ if (isMain(import.meta.url)) {
 		if (argv[i] === '--for') {
 			const it = parseFor(argv[++i]);
 			if (!it) {
-				console.error(`handoff: --for wants <worktree>=<phase> (build, ship, review:<axis>, debug:<n>, research:<KEY>), got ${argv[i]}`);
+				console.error(
+					`handoff: --for wants <worktree>=<phase> (build, ship, review:<axis>, debug:<n>, research:<KEY>, criteria:<KEY>), got ${argv[i]}`,
+				);
 				process.exit(3);
 			}
 			items.push(it);

@@ -700,3 +700,35 @@ test('tick builds and publishes the report and posts one tldr per run', () => {
 	assert.match(read('../skills/task-source/jira.md'), /report\.md[^\n]*uploadAttachmentToJiraIssue|uploadAttachmentToJiraIssue[^\n]*report\.md/);
 	assert.match(read('../skills/task-source/notion.md'), /QA report, run <N>/);
 });
+
+// tasks.missingCriteria propose or assume: the readiness block stays the default, and every other path is gated on the setting.
+test('the tick drafts criteria only when tasks.missingCriteria is propose or assume, and keeps block as the default', () => {
+	const tick = read('tick.md');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	// the default readiness block is still there, word for word
+	assert.match(claim, /If it fails, do not claim: BLOCK it as a question \(`--kind question`/);
+	assert.match(
+		claim,
+		/config\.mjs" get tasks\.missingCriteria` prints `propose` or `assume`; with `block`, the default, the paragraph above is the whole rule/,
+	);
+	assert.match(claim, /caps\.maxAssumed/);
+	assert.match(claim, /"role":"researcher","purpose":"criteria"/);
+	assert.match(claim, /ticket lint --file <file> --criteria-file <worktree>\/docs\/plans\/<KEY>\/criteria\.md/);
+	assert.match(claim, /criteria:<KEY>/);
+	// propose builds nothing; assume comments without a label, adds the confirm label and builds with the criteria as decisions
+	assert.match(claim, /`propose`: BLOCK it as a question[^\n]*build nothing/);
+	assert.match(claim, /`assume`: commit `criteria\.md`[^\n]*Add assumed criteria \[<KEY>\]/);
+	assert.match(claim, /add no blocked or question label/);
+	assert.match(claim, /Add `tasks\.confirmLabel` to the task[^\n]*only a person removes it/);
+	assert.match(claim, /"purpose":null/);
+	assert.match(claim, /Assumed criterion: <item>/);
+	assert.match(claim, /the PR stays a draft/);
+});
+
+test('the tick reads replies on tasks with the confirm label as a fix pass and never removes that label', () => {
+	const tick = read('tick.md');
+	const answers = tick.slice(tick.indexOf('3. Answers'), tick.indexOf('4. Advance finished work'));
+	assert.match(answers, /LIST the tasks carrying `tasks\.confirmLabel` that are not `done`/);
+	assert.match(answers, /fix pass with the reply verbatim/);
+	assert.match(answers, /Never remove the confirm label/);
+});

@@ -200,6 +200,19 @@ test('each phase ends on its own file, a build only once build-ready accepts it,
 		assert.equal(handedOff({ worktree: w, phase }, ready), 'blocked', phase);
 });
 
+test('a criteria researcher hands off on criteria.md, never on research.md, and a block still wins', () => {
+	assert.equal(parseFor('/w/TASK-1=criteria:TASK-1').phase, 'criteria:TASK-1');
+	assert.equal(parseFor('/w=criteria:$(x)'), null);
+	const w = worktree();
+	const ready = { ready: () => true, headOf: () => 'abc' };
+	put(w, 'docs/plans/TASK-1/research.md', '# notes');
+	assert.equal(handedOff({ worktree: w, phase: 'criteria:TASK-1' }, ready), null);
+	put(w, 'docs/plans/TASK-1/criteria.md', 'ASSUMED:\n- x\nQUESTIONS:\n- none\n');
+	assert.equal(handedOff({ worktree: w, phase: 'criteria:TASK-1' }, ready), 'done');
+	put(w, '.dev-factory/blocked.json');
+	assert.equal(handedOff({ worktree: w, phase: 'criteria:TASK-1' }, ready), 'blocked');
+});
+
 test('the wait ends as soon as any task hands off and names only those that did', async () => {
 	const a = worktree();
 	const b = worktree();

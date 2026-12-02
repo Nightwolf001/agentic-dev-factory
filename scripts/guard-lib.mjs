@@ -1844,6 +1844,12 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 			: { deny: true, reason: `dev-factory guard: a promoter edits only AGENTS.md files outside dev-factory/ (got ${rel})` };
 	}
 	if (run?.role === 'researcher') {
+		// The scheduler writes purpose 'criteria' only when tasks.missingCriteria is propose or assume: that researcher drafts the
+		// task's criteria and writes that one file instead of research.md, never both.
+		if (run.purpose === 'criteria') {
+			const own = `docs/plans/${run.key}/criteria.md`;
+			return rel === own ? { deny: false } : { deny: true, reason: `dev-factory guard: a researcher drafting criteria writes only ${own}` };
+		}
 		const own = `docs/plans/${run.key}/research.md`;
 		return rel === own ? { deny: false } : { deny: true, reason: `dev-factory guard: a researcher writes only ${own}` };
 	}

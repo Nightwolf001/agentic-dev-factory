@@ -521,6 +521,11 @@ export function writeRun(worktree, patch, env = process.env) {
 	if (merged.role !== undefined && !ROLES.includes(merged.role))
 		throw new Error(`role must be one of ${ROLES.join(', ')} (got ${JSON.stringify(merged.role)})`);
 	if (merged.decisions !== undefined) checkDecisions(merged.decisions);
+	// purpose 'criteria' marks a researcher dispatched to draft a task's acceptance criteria (tasks.missingCriteria propose or assume)
+	if (merged.purpose !== undefined && merged.purpose !== 'criteria')
+		throw new Error(`purpose must be criteria or null (got ${JSON.stringify(merged.purpose)})`);
+	if (merged.purpose === 'criteria' && merged.role !== 'researcher')
+		throw new Error('purpose criteria belongs to a researcher run: write purpose null with any other role');
 	// before the new role is on disk, so no agent of the old stage ever resolves to the new one
 	if (Object.hasOwn(patch, 'role')) unbindWorktree(worktree, env);
 	fs.mkdirSync(dir, { recursive: true });
