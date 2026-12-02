@@ -433,3 +433,25 @@ test('no qa.mjs or coverage.mjs invocation that reads a tree lacks --worktree', 
 test('a pass that could not count the open PRs claims nothing and ends as aborted, so the queue is read again next pass', () => {
 	assert.match(read('tick.md'), /21 \(could not count, which also means do not claim; .*`tick: aborted could not count the open PRs`/);
 });
+
+// The pass is sized by the usage gate, not by the repository ceiling alone: the gate already counts every repository's running tasks and applies
+// caps.maxConcurrent, so the tick takes its number from `slots` before each claim or resume and stops at 75% of the pass budget.
+test('tick.md asks the usage gate before claims and resumes', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /usage\.mjs" gate/);
+	assert.match(tick, /pass-spend\.json/);
+	assert.match(tick, /reached75/);
+	assert.match(tick, /deferred=<n> \(usage\)/);
+	assert.match(tick, /deferred=<n> \(budget\)/);
+	assert.match(tick, /DF_USAGE_SLOTS/);
+	assert.match(tick, /Do not subtract your own in-flight tasks/);
+	assert.doesNotMatch(tick, /usage-ledger\.mjs[^\n]*record/, 'no ledger record step: the stream is the source');
+	assert.doesNotMatch(
+		tick,
+		/as many of what remains as `DF_MAX_CONCURRENT` minus/,
+		'free slots no longer come from DF_MAX_CONCURRENT minus in-flight tasks',
+	);
+	assert.doesNotMatch(tick, /A resume counts against the same `DF_MAX_CONCURRENT` slots as a claim/);
+	assert.match(tick, /resume counts against the same slots as a claim/);
+	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
+});
