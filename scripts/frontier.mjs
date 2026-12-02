@@ -53,7 +53,7 @@ export const isFixComment = isFixLine;
 // other than the PR author after the latest commit, a comment with the fix phrase after it, or open Bugbot threads)
 // or null. A PR stacked on a blocker's PR also answers 'retarget' (the blocker merged), 'restack' (the blocker has new
 // commits) or 'abandoned' (the blocker was closed unmerged), all before a fix. With keepUpToDate, an open PR that GitHub
-// reports as CONFLICTING answers 'conflict' after those and before a fix: the base moved under it. UNKNOWN, which GitHub
+// reports as CONFLICTING, and that is not stacked (its base moves through the stack steps), answers 'conflict' after those and before a fix: the base moved under it. UNKNOWN, which GitHub
 // answers for a while after a push, and a missing field are not conflicts. A stacked PR merged into its blocker's
 // branch is neither reviewed nor done: only a later merge that reached pr.doneOnMergeInto counts. Any other comment is never a fix request: the text goes into a builder prompt, and a bot, CI, a question
 // or an LGTM would all start a paid pass.
@@ -67,7 +67,7 @@ export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment
 		if (!reviewedOn || pr.baseRefName === reviewedOn) return 'advance';
 		return null;
 	}
-	if (keepUpToDate && pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING') return 'conflict';
+	if (keepUpToDate && pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING' && !pr.stack) return 'conflict';
 	if (!reviewedOn && pr.reviewDecision === 'APPROVED') return 'advance';
 	const after = (at) => Date.parse(at) > Date.parse(pr.headCommittedAt);
 	// each reviewer's latest decision stands: a change request the same person later approved, or that was dismissed, is over

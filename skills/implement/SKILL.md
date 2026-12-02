@@ -24,7 +24,7 @@ Repository skills: `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get repoSkil
 
 A fix pass whose prompt says the base moved starts here, before any other work: the PR no longer merges into its base (`pr.keepUpToDate`, on by default, has the scheduler send it back).
 
-1. `git -C <worktree> merge --no-edit origin/<base>`. A merge, never a rebase and never a force push: the branch's pushed commits stay as they are, so the ship phase pushes plainly.
+1. `git -C <worktree> fetch --quiet origin <base>`, then `git -C <worktree> merge --no-edit origin/<base>`. A merge, never a rebase and never a force push: the branch's pushed commits stay as they are, so the ship phase pushes plainly.
 2. For each file in `git -C <worktree> diff --name-only --diff-filter=U`, read both sides and the commits behind them (`git -C <worktree> log --oneline HEAD...origin/<base> -- <file>`) until you can say in one line what each side meant.
 3. Settle a file only when the clash is mechanical: imports, registrations or list entries both sides added to (keep both), a lockfile (take the base's and regenerate it with the repository's own tool, in the container when there is one), or edits next to each other that do not touch the same logic. Commit the merge with the key in square brackets, then run the affected suites (step 4) and QA again from `start`.
 4. When both sides change the same behaviour in different ways, the choice is a person's: `git -C <worktree> merge --abort` and write `.dev-factory/blocked.json` with `{"kind": "question", "reason": "merge conflict with <base> in <files>", "decision": "<file>: this branch <intent>; <base> <intent>. Which should stand?"}`, one clause per file, then stop. Never settle such a clash by dropping one side.
