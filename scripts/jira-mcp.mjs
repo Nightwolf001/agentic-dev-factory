@@ -12,7 +12,8 @@
 // Comments and descriptions go in and out as text (see scripts/adf.mjs): `[~accountid:ID]` in a comment becomes a real mention.
 //
 // editJiraIssueComment edits only the factory's own status comment of a run (scripts/status-lib.mjs): the comment is read first and
-// the edit refused unless it is a status comment of that issue, written by this account, of the same run as the new text.
+// the edit refused unless it is a status comment of that issue, written by this account, of the same run as the new text, and
+// the newest comment on the issue.
 //
 // uploadAttachmentToJiraIssue reads only .dev-factory/evidence/<KEY>/run-N/ of the same ticket's worktree, takes a bare file name,
 // refuses a link that leads out of that folder, and does not upload a file already attached with the same name and size.
@@ -81,12 +82,25 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 			input: { issueIdOrKey: 'string' },
 			async run({ issueIdOrKey }) {
 				const k = issueKey(issueIdOrKey);
-				return flatten(
-					await call(
-						'GET',
-						`/issue/${k}?fields=summary,status,labels,issuetype,assignee,reporter,description,comment,issuelinks,attachment`,
-					),
+				const issue = await call(
+					'GET',
+					`/issue/${k}?fields=summary,status,labels,issuetype,assignee,reporter,description,comment,issuelinks,attachment`,
 				);
+				// the issue carries only the first comments; a reply is the newest one, on the last page of a long thread, so the
+				// comments are read page by page when there are more (as scripts/sources/jira.mjs reads them)
+				const embedded = issue?.fields?.comment;
+				if (embedded && (embedded.total ?? 0) > (embedded.comments ?? []).length) {
+					const all = [];
+					for (let startAt = 0, pages = 0; pages < 50; pages++) {
+						const page = await call('GET', `/issue/${k}/comment?orderBy=created&maxResults=100&startAt=${startAt}`);
+						const got = page?.comments ?? [];
+						all.push(...got);
+						startAt += got.length;
+						if (!got.length || startAt >= (page.total ?? startAt)) break;
+					}
+					issue.fields.comment = { ...embedded, comments: all };
+				}
+				return flatten(issue);
 			},
 		},
 		searchJiraIssuesUsingJql: {
@@ -153,6 +167,11 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 				const me = await call('GET', '/myself');
 				if (!me?.accountId || have?.author?.accountId !== me.accountId)
 					throw new Error('that status comment was not written by this account');
+				// a comment after it (a person's reply, a fix request) must stay after the factory's words: then the run writes a new
+				// status comment instead, which the caller does on this refusal
+				const newest = await call('GET', `/issue/${k}/comment?orderBy=-created&maxResults=1`);
+				if (String(newest?.comments?.[0]?.id ?? '') !== commentId)
+					throw new Error('that status comment is not the newest comment on the issue; add a new status comment instead');
 				await call('PUT', `/issue/${k}/comment/${commentId}`, { body: isDoc ? commentBody : textToAdf(commentBody) });
 				return { id: commentId };
 			},

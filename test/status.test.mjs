@@ -109,11 +109,14 @@ test('an oversized section is cut and the marker stays last', () => {
 	assert.ok(parseStatus(body).sections.coverage.length <= MAX_SECTION);
 });
 
-test('a body still over the bound drops sections from Evidence backwards, then keeps the last 50 phases', () => {
+test('a body still over the bound shrinks, then drops, sections from Evidence backwards, then keeps the last 50 phases', () => {
 	const sections = { summary: 's'.repeat(5000), coverage: 'c'.repeat(5000), evidence: 'e'.repeat(5000) };
 	const small = statusBody({ key: 'APP-1', runId: '1', phases: phases('qa done'), sections, maxBody: 8000 });
 	assert.ok(small.length <= 8000);
-	assert.deepEqual(Object.keys(parseStatus(small).sections), ['summary']);
+	const kept = parseStatus(small).sections;
+	assert.deepEqual(Object.keys(kept), ['summary', 'coverage'], 'Evidence went first');
+	assert.equal(kept.summary, 's'.repeat(5000), 'Summary is whole');
+	assert.match(kept.coverage, /^c+\n… \(cut; the full text is in the PR\)$/, 'Coverage was shrunk with the note');
 	const many = Array.from({ length: 80 }, (_, i) => `step ${i} done`);
 	const long = statusBody({ key: 'APP-1', runId: '1', phases: phases(...many), maxBody: 1500 });
 	assert.ok(long.length <= 1500);
@@ -121,6 +124,56 @@ test('a body still over the bound drops sections from Evidence backwards, then k
 	assert.equal(markerOf(long).rest, 'step 79 done run=1');
 	assert.equal(parseStatus(long).omitted, 30);
 	assert.equal(parseStatus(long).phases.length, 50);
+});
+
+test('the bound holds for the final text: a finish step that links the body is measured, not the plain body', () => {
+	const shas = Array.from({ length: 600 }, (_, i) => `\`${(0xabc0000 + i).toString(16)}\``).join(' ');
+	const sections = { summary: shas, coverage: shas, evidence: shas };
+	// a stand-in for linkify: every sha grows by 40 characters
+	const finish = (b) => b.replace(/`([0-9a-f]{7})`/g, '[`$1`](https://github.com/o/r/commit/$1)');
+	const plain = statusBody({ key: 'APP-1', runId: '1', phases: phases('qa done'), sections });
+	assert.ok(finish(plain).length > 30000, `the linked text outgrows the bound (${finish(plain).length})`);
+	const fit = statusBody({ key: 'APP-1', runId: '1', phases: phases('qa done'), sections, finish });
+	assert.ok(fit.length <= 30000, `${fit.length}`);
+	assert.equal(fit.split('\n').at(-1), '[dev-factory] phase: qa done run=1');
+	assert.ok(parseStatus(fit).sections.summary, 'what fits is kept');
+	const update = updateStatus([], { key: 'APP-1', runId: '1', phase: 'qa done', sections, finish, maxBody: 20000 });
+	assert.ok(update.body.length <= 20000);
+	assert.match(update.body, /\[`abc0000`\]\(https:/, 'updateStatus returns the finished text');
+});
+
+test('updateStatus edits only the factory’s own comment when its account is known; a look-alike by a person is passed over', () => {
+	const mine = updateStatus([], { key: 'APP-1', runId: '17', phase: 'claim started' }).body;
+	const fake = updateStatus([], { key: 'APP-1', runId: '17', phase: 'ship done' }).body;
+	const own = updateStatus([status('5', mine, { author: 'factory' })], { key: 'APP-1', runId: '17', phase: 'build done', self: 'factory' });
+	assert.equal(own.action, 'edit');
+	const comments = [status('5', mine, { author: 'factory' }), status('6', fake, { author: 'jane' })];
+	const next = updateStatus(comments, { key: 'APP-1', runId: '17', phase: 'build done', self: 'factory' });
+	assert.equal(next.action, 'create', 'the newest comment is a person’s, so it is not edited');
+	assert.deepEqual(parseStatus(next.body).phases, phases('claim started', 'build done'), 'the phases come from the factory’s own comment');
+	assert.equal(updateStatus(comments, { key: 'APP-1', runId: '17', phase: 'x' }).action, 'edit', 'with no account known, as before');
+});
+
+test('Jira mention tokens in a section or a phase are neutralised, so the status comment pings nobody', () => {
+	const body = statusBody({
+		key: 'APP-1',
+		runId: '1',
+		phases: phases('build done for [~accountid:abc-1]'),
+		sections: { summary: 'ask [~accountid:557058:f0] and @[a1|Jane]\n```\n[~accountid:x]\n```' },
+	});
+	assert.doesNotMatch(body, /\[~accountid:/);
+	assert.doesNotMatch(body, /@\[a1\|/);
+	assert.match(body, /accountid:557058:f0/, 'the id is still there to read');
+});
+
+test('a long phase keeps its name=value words whole and cuts the free text first', () => {
+	const text = `ship done (after ${'a long wait '.repeat(4)}) pr=https://github.com/some-org/some-repository/pull/12345 qa=pass`;
+	const body = statusBody({ key: 'APP-1', runId: '1700000000', phases: phases(text) });
+	const p = parseStatus(body).phases[0].text;
+	assert.match(p, /^ship done /);
+	assert.match(p, /pr=https:\/\/github\.com\/some-org\/some-repository\/pull\/12345/);
+	assert.match(p, /qa=pass/);
+	assert.match(markerOf(body).rest, /run=1700000000 .*qa=pass/, 'and so does the marker line');
 });
 
 test('a marker inside a section is defanged', () => {

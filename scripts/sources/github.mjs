@@ -24,6 +24,7 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 		return m[1];
 	};
 	const json = (args) => JSON.parse(gh(args) || 'null');
+	let selfLogin;
 
 	const stateFrom = (issue) => {
 		if (String(issue.state).toLowerCase() === 'closed') return 'done';
@@ -133,6 +134,11 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 			const out = gh(['issue', 'comment', numberOf(key), '--body-file', '-', ...repoArgs], text);
 			const id = /#issuecomment-(\d+)/.exec(String(out ?? ''))?.[1];
 			return id ? { id } : undefined;
+		},
+		// The login gh writes as, so a status comment is edited only when it is this account's own; read once
+		async self() {
+			if (selfLogin === undefined) selfLogin = String(gh(['api', 'user', '--jq', '.login']) ?? '').trim() || null;
+			return selfLogin;
 		},
 		// Rewrites one comment (the run's status comment): the body goes as JSON on stdin, never through a shell or an argument
 		async editComment(key, editId, text) {

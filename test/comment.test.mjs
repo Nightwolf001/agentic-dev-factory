@@ -766,3 +766,61 @@ test('comment.mjs decisions prints the typed list, and compose --kind decision t
 	assert.equal(r.status, 0, r.stderr);
 	assert.deepEqual(JSON.parse(r.stdout), [{ ...DECISION, id: '9' }]);
 });
+
+test('comment.mjs status keeps a link-heavy body within the limit after linking and rendering, marker last', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cl-'));
+	const f = path.join(dir, 'c.json');
+	fs.writeFileSync(f, '[]');
+	const heavy = Array.from({ length: 600 }, (_, i) => `\`${(0xabc0000 + i).toString(16)}\` APP-${i} #${i + 1}`).join('\n');
+	const files = ['summary', 'coverage', 'evidence'].map((s) => {
+		const p = path.join(dir, `${s}.md`);
+		fs.writeFileSync(p, heavy);
+		return [`--${s}-file`, p];
+	});
+	const args = [
+		'status',
+		'--file',
+		f,
+		'--key',
+		'APP-1',
+		'--run',
+		'17',
+		'--phase',
+		'qa done',
+		...files.flat(),
+		'--repo-url',
+		REPO,
+		'--task-url',
+		TASK,
+	];
+	const text = JSON.parse(run(...args).stdout);
+	assert.ok(text.body.length <= 30000, `text ${text.body.length}`);
+	assert.equal(text.body.split('\n').at(-1), '[dev-factory] phase: qa done run=17');
+	assert.ok(parseStatus(text.body).sections.summary.includes('/commit/abc0000'), 'linked, and what fits is kept');
+	const html = JSON.parse(run(...args, '--format', 'html', '--limit', '32767').stdout);
+	assert.ok(html.body.length <= 32767, `html ${html.body.length}`);
+	assert.ok(html.body.endsWith('<p>[dev-factory] phase: qa done run=17</p>'));
+	assert.match(html.body, /<a href="https:\/\/github\.com\/o\/r\/commit\/abc0000">/);
+	assert.equal(run(...args, '--limit', 'lots').status, 1, 'a limit is a number');
+});
+
+test('comment.mjs status refuses a section file the scrub rule refuses, and passes --self on', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cx-'));
+	const f = path.join(dir, 'c.json');
+	const s = path.join(dir, 's.md');
+	fs.writeFileSync(s, 'the user jane.doe@example.com saw it');
+	fs.writeFileSync(f, '[]');
+	const r = run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'qa done', '--summary-file', s);
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /summary.*email address/);
+	assert.doesNotMatch(r.stderr, /jane\.doe/, 'the finding is masked');
+	const fake = statusBody({ key: 'APP-1', runId: '17', phases: [{ text: 'claim started' }] });
+	fs.writeFileSync(f, JSON.stringify([{ id: '9', editId: '9', author: 'jane', created: 't', body: fake }]));
+	const base = ['status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'build done'];
+	assert.equal(JSON.parse(run(...base).stdout).action, 'edit');
+	assert.equal(JSON.parse(run(...base, '--self', 'factory-acc').stdout).action, 'create');
+});

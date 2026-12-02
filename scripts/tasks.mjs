@@ -10,7 +10,8 @@
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
 //   tasks.mjs status KEY --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
 //                    the run's one status comment (scripts/status-lib.mjs): edited while it is the task's newest comment, else a new
-//                    one that carries the run's phases. Prints {action, id}
+//                    one that carries the run's phases. Only the source's own account's comment is edited when it can say (self()).
+//                    The section files pass the scrub rule or nothing is written. Prints {action, id}
 //   tasks.mjs label  KEY --add NAME | --remove NAME
 //   tasks.mjs link   KEY [--branch NAME|URL] [--pr URL] [--qa-verdict pass|fail|not applicable] [--evidence F,F]   record where the work is
 //   tasks.mjs block  KEY --reason R --decision D|--decision-file F [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
@@ -30,7 +31,7 @@ import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { STATES } from './sources/common.mjs';
-import { SECTIONS, updateStatus } from './status-lib.mjs';
+import { SECTIONS, scrubSections, updateStatus } from './status-lib.mjs';
 import { SCRIPTED, makeSource, missingCredentials } from './sources/index.mjs';
 
 export const PHASE_PREFIX = '[dev-factory]';
@@ -107,7 +108,11 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			// every file is read before anything is written
 			const sections = {};
 			for (const s of SECTIONS) if (typeof a[`${s}-file`] === 'string') sections[s] = fs.readFileSync(a[`${s}-file`], 'utf8');
-			const next = updateStatus(await src.comments(key), { key, runId: a.run, phase: a.phase, sections });
+			// the scrub rule for every task comment, applied here so a section file cannot skip it
+			scrubSections(sections, get('telemetry.scrubPatterns', { config: cfg }) ?? []);
+			// the account the source writes as, when it can say: a person's look-alike status comment is never edited
+			const self = typeof src.self === 'function' ? await src.self().catch(() => null) : null;
+			const next = updateStatus(await src.comments(key), { key, runId: a.run, phase: a.phase, sections, self });
 			if (next.action === 'edit' && typeof src.editComment === 'function') {
 				await src.editComment(key, next.id, next.body);
 				return { action: 'edit', id: next.id };

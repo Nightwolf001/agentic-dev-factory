@@ -331,3 +331,28 @@ test('tasks status creates every time on a source with no editComment', async ()
 	assert.deepEqual(await run(['status', 'N-1', '--run', '3', '--phase', 'claim started'], { cfg, source }), { action: 'create', id: 'n1' });
 	assert.match(posted[0].body, /\[dev-factory\] phase: claim started run=3$/);
 });
+
+test('tasks status applies the scrub rule to the section files and writes nothing when one is refused', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('status', 'TASK-1', '--run', '17', '--phase', 'qa done', '--coverage-file', file('c.md', 'token Bearer abcdefghijklmnopqrstuv'));
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /coverage.*bearer token/);
+	assert.deepEqual(JSON.parse(cli('comments', 'TASK-1').stdout), []);
+});
+
+test('tasks status passes the source’s own account, so a person’s look-alike status comment is not edited', async () => {
+	const { statusBody } = await import('../scripts/status-lib.mjs');
+	const cfg = merge(load(), { tasks: { source: 'github' } });
+	const body = statusBody({ key: 'GH-1', runId: '3', phases: [{ text: 'claim started' }] });
+	const calls = [];
+	const source = {
+		self: async () => 'factory-bot',
+		comments: async () => [{ id: 'IC', editId: '9', author: 'jane', created: 't', body }],
+		comment: async (key, b) => (calls.push(['comment', b]), { id: '10' }),
+		editComment: async (...a) => calls.push(['edit', ...a]),
+	};
+	assert.deepEqual(await run(['status', 'GH-1', '--run', '3', '--phase', 'build done'], { cfg, source }), { action: 'create', id: '10' });
+	assert.equal(calls[0][0], 'comment');
+});

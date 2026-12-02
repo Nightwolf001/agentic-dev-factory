@@ -168,7 +168,7 @@ For one task: `git worktree add --detach <worktrees>/validate-<KEY> origin/<base
 
 ## Scrub rule (every task comment and PR body)
 
-Write each comment or PR body to a temp file and run `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" scrub --file <file>` before posting it. A failure means raw data slipped in: replace it with ids, queries and aggregate counts and run it again. Never post a text that has not passed. The same applies to the run-record comment.
+Write each comment or PR body to a temp file and run `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" scrub --file <file>` before posting it. A failure means raw data slipped in: replace it with ids, queries and aggregate counts and run it again. Never post a text that has not passed. The same applies to the run-record comment. A STATUS applies the rule itself: `tasks.mjs status` and `comment.mjs status` check each `--summary-file`, `--coverage-file` and `--evidence-file` with the same rules (and `telemetry.scrubPatterns`) and exit 1 naming the section and the masked finding, posting nothing; fix the file and run it again.
 
 ## 6. Blocked path
 
