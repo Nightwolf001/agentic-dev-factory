@@ -4,7 +4,7 @@ Date: 2026-12-02. Status: approach A and the open questions decided by the owner
 
 ## Intent and why
 
-The factory runs on the owner's Claude **subscription** (Max), not an API key. Its only spending control today is `caps.maxBudgetUsd` (default 40), passed to `claude -p --max-budget-usd` per pass. That number is an API-price estimate and says nothing about the limits that actually stop work on a subscription: the **5-hour session window** and the **weekly** limits. All runs share those limits, whether they are the factory's passes in every repository, the owner's interactive Claude Code, chat or Cowork. Today the factory can use up the window and throttle the owner mid-session. It can also sit at `maxConcurrent` while the window is nearly empty, and nobody can see what a task cost.
+The factory runs on the owner's Claude **subscription** (Max), not an API key. Its only spending control today is `caps.maxBudgetUsd` (default 40), passed to `claude -p --max-budget-usd` per pass. That number is an API-price estimate and says nothing about the limits that actually stop work on a subscription: the **5-hour session window** and the **weekly** limits. All runs share those limits, whether they are the factory's passes in every repository, the owner's interactive Claude Code and the other Claude apps. Today the factory can use up the window and throttle the owner mid-session. It can also sit at `maxConcurrent` while the window is nearly empty, and nobody can see what a task cost.
 
 The owner wants:
 
