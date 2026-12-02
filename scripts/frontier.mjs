@@ -116,16 +116,19 @@ async function stackable(t, deps, opts, reviewing) {
 // Answers to the factory's questions, fix requests written on the ticket, and the ready queue are one decision: the pass looks at
 // them together and remembers the fingerprint of all three, so a pass that ended without acting on them (a fix pass that posted no
 // marker, an answer that needed a person's second look) is not started again for the same thing within caps.frontierRepeatHours.
-// A stacked task also carries its blockers' states and heads, so a blocker that moved is a new decision. With none of
+// A stacked task also carries its blockers' states and heads, so a blocker that moved is a new decision; a stack step and a
+// conflicting PR carry the heads they were found at. With none of
 // these the fingerprint is the ready queue's alone, which is what older versions stored, so a fingerprint written before
 // this existed is still read.
-export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [] }) {
-	if (!answers.length && !fixes.length && !stacks.length) return queue;
+export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [] }) {
+	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length) return queue;
 	const rows = [
 		`q|${queue}`,
 		...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`),
 		...fixes.map((f) => `f|${f.key}|${f.id}`),
 		...stacks.map((x) => `s|${x.key}|${x.token}`),
+		...steps.map((x) => `st|${x.key}|${x.action}|${x.token}`),
+		...conflicts.map((c) => `cf|${c.key}|${c.head}`),
 	].sort();
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
@@ -158,32 +161,25 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	const strays = await deps.list({ states: ['inProgress'], staleMinutes: stall });
 	if (strays.length) return { run: true, reason: `${strays.length} orphaned in-progress task(s)` };
 	const fixes = [];
-	// A stack step (retarget, restack, abandoned) is remembered with the blocker's head it was started for, so a pass that
-	// ended without finishing it is not paid for again until the head moves or the repeat window passes.
-	const repeating = (fp) => state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs;
-	const stackStep = (key, action, pr) => {
-		const fp = `st|${key}|${action}|${pr.headRefOid ?? '-'}`;
-		return repeating(fp) ? null : { run: true, reason: `${key} PR ${ACTION_TEXT[action]}`, fingerprint: fp };
-	};
-	// A conflict is remembered the same way, with the PR's own head: a pass that could not settle it (a semantic clash
-	// it turned into a question) is not paid for again until someone pushes or the repeat window passes, and a conflict
-	// already tried does not hide the next PR's change request.
-	const conflictStep = (key, pr) => {
-		const fp = `cf|${key}|${pr.headRefOid ?? '-'}`;
-		return repeating(fp) ? null : { run: true, reason: `${key} PR ${ACTION_TEXT.conflict}`, fingerprint: fp };
-	};
+	// A stack step (retarget, restack, abandoned) is part of the decision, with the blocker's head (or merge commit) and
+	// the dependent's head it was started for: a pass that ended without finishing it is not paid for again until one of
+	// them moves or the repeat window passes. Every step is one row of the one fingerprint the state keeps, so two stuck
+	// steps do not take turns starting a pass each.
+	const steps = [];
+	// A conflict is a row too, with the PR's own head: a pass that could not settle it (a clash of intents it turned into a
+	// question) is not paid for again until someone pushes or the window passes, and it does not hide another PR's request.
+	const conflicts = [];
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
+	const stepToken = (pr) => `${pr.stack?.headRefOid ?? pr.stack?.mergeOid ?? '-'}:${pr.headRefOid ?? '-'}`;
 	for (const t of await deps.list({ states: ['inReview'] })) {
 		const pr = await readPr(t.key);
 		const action = prNeedsAction(pr, opts);
 		if (STACK_STEPS.includes(action)) {
-			const step = stackStep(t.key, action, pr);
-			if (step) return noted(step);
+			steps.push({ key: t.key, action, token: stepToken(pr) });
 			continue;
 		}
 		if (action === 'conflict') {
-			const step = conflictStep(t.key, pr);
-			if (step) return noted(step);
+			conflicts.push({ key: t.key, head: pr.headRefOid ?? '-' });
 			continue;
 		}
 		if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
@@ -196,11 +192,10 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (opts.doneOn || opts.enabled) {
 		for (const t of await deps.list({ states: ['reviewed'] })) {
 			const pr = await readPr(t.key);
+			if (!pr) continue; // an approved PR that cannot be read this time is looked at again next pass
 			const action = prNeedsAction(pr, opts);
-			if (STACK_STEPS.includes(action)) {
-				const step = stackStep(t.key, action, pr);
-				if (step) return noted(step);
-			} else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
+			if (STACK_STEPS.includes(action)) steps.push({ key: t.key, action, token: stepToken(pr) });
+			else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
 		}
 	}
 	// a person answered a question the factory asked
@@ -228,9 +223,13 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			stacks.push({ key: t.key, token: s.token });
 		}
 	}
-	if (!frontier.length && !answers.length && !fixes.length) return noted({ run: false, reason: 'frontier empty' });
-	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks });
+	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length)
+		return noted({ run: false, reason: 'frontier empty' });
+	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts });
 	const parts = [
+		steps.length && `${steps.length} stack step(s) (${steps.map((x) => `${x.key} PR ${ACTION_TEXT[x.action]}`).join(', ')})`,
+		conflicts.length &&
+			`${conflicts.length} conflict(s) with the base (${conflicts.map((c) => `${c.key} PR ${ACTION_TEXT.conflict}`).join(', ')})`,
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
 		fixes.length && `${fixes.length} fix request(s) on the ticket (${fixes.map((f) => f.key).join(', ')})`,
 		frontier.length && `${frontier.length} claimable task(s)`,
@@ -238,7 +237,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
 		return noted({
 			run: false,
-			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
+			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
 		});
 	}
 	return noted({ run: true, reason: parts.join('; '), fingerprint: fp });
@@ -281,6 +280,8 @@ function readStack(pr, run) {
 		branch: note.branch,
 		state: parent.state,
 		baseRefName: parent.baseRefName,
+		headRefOid: parent.headRefOid,
+		mergeOid: parent.mergeCommit?.oid,
 		containsHead: parent.state === 'OPEN' ? contains(parent.headRefOid) : true,
 		containsMerge: parent.state === 'MERGED' ? contains(parent.mergeCommit?.oid) : false,
 	};

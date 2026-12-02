@@ -29,9 +29,13 @@ export function factoryPrs(prs, keys) {
 	return prs.filter((pr) => keys.some((k) => mentionsKey(pr.title, k) || mentionsKey(pr.headRefName, k)));
 }
 
-// A PR whose body carries the stack note (it targets a blocker's branch) is stacked; every other PR is ordinary.
+// A PR whose body carries the stack note and still targets that blocker's branch is stacked; every other PR is ordinary.
+// The note stays in the body after a retarget (the frontier reads it), so the base decides: a retargeted PR is ordinary.
 export function splitStacked(prs) {
-	const stacked = prs.filter((pr) => parseStackNote(pr.body));
+	const stacked = prs.filter((pr) => {
+		const note = parseStackNote(pr.body);
+		return !!note && (pr.baseRefName === undefined || pr.baseRefName === note.branch);
+	});
 	return { stacked, ordinary: prs.filter((pr) => !stacked.includes(pr)) };
 }
 
@@ -59,7 +63,9 @@ export function atCap({ open, stacked }, { max, maxStacked }) {
 
 const ghPrs = () =>
 	JSON.parse(
-		execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,title,headRefName,body'], { encoding: 'utf8' }),
+		execFileSync('gh', ['pr', 'list', '--state', 'open', '--limit', '200', '--json', 'number,title,headRefName,baseRefName,body'], {
+			encoding: 'utf8',
+		}),
 	);
 
 if (isMain(import.meta.url)) {

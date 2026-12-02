@@ -487,11 +487,24 @@ test('a conflict answer is fingerprinted by head: one session per head, a new he
 	const first = await decide({ cfg: load(), deps: queue('h1'), state: null });
 	assert.equal(first.run, true);
 	assert.match(first.reason, /R-1.*conflict/);
-	assert.equal(first.fingerprint, 'cf|R-1|h1');
+	assert.ok(first.fingerprint, 'the decision is remembered');
 	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
 	assert.equal((await decide({ cfg: load(), deps: queue('h1'), state })).run, false, 'same head, inside the window');
 	assert.equal((await decide({ cfg: load(), deps: queue('h2'), state })).run, true, 'a new head');
 	assert.equal((await decide({ cfg: load(), deps: queue('h1'), state, now: Date.now() + 7 * 3600_000 })).run, true, 'after the window');
+});
+
+test('two conflicting PRs do not take turns: both are one decision', async () => {
+	const both = deps(
+		{ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] },
+		{ 'R-1': conflicting('h1'), 'R-2': conflicting('h2') },
+	);
+	const first = await decide({ cfg: load(), deps: both, state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /R-1/);
+	assert.match(first.reason, /R-2/);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: load(), deps: both, state })).run, false, 'nothing moved: no second pass for the other PR');
 });
 
 test('a conflicting PR already tried does not hide a change request on another PR', async () => {
@@ -500,7 +513,12 @@ test('a conflicting PR already tried does not hide a change request on another P
 		headCommittedAt: '2026-01-01T00:00:00Z',
 		reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }],
 	});
-	const state = { fingerprint: 'cf|R-1|h1', at: new Date().toISOString() };
+	const tried = await decide({
+		cfg: load(),
+		deps: deps({ inReview: [task('R-1', { state: 'inReview' })] }, { 'R-1': conflicting('h1') }),
+		state: null,
+	});
+	const state = { fingerprint: tried.fingerprint, at: new Date().toISOString() };
 	const d = await decide({
 		cfg: load(),
 		deps: deps(
@@ -570,4 +588,51 @@ test('if nothing else needs a pass and a PR was unreadable, the pass does not st
 	});
 	assert.equal(reviewed.run, false);
 	assert.match(reviewed.reason, /1 PR unreadable \(V-1\)/);
+});
+
+// ---- the step token follows the blocker, every step is one decision, a reviewed PR may be unreadable ----
+const restacking = (head, blockerHead, key = 'B-2') => ({
+	...openPr(head, { number: 2, headRefName: `task/${key}`, baseRefName: 'task/a' }),
+	author: 'bot',
+	stack: { number: 1, branch: 'task/a', state: 'OPEN', baseRefName: 'develop', headRefOid: blockerHead, containsHead: false, containsMerge: false },
+});
+
+test('a restack step is started again when the blocker moves, even if the dependent has not', async () => {
+	const queue = (blockerHead) => deps({ inReview: [task('B-2', { state: 'inReview' })] }, { 'B-2': restacking('h1', blockerHead) });
+	const first = await decide({ cfg: stackOn(), deps: queue('p1'), state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /new commits/);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: stackOn(), deps: queue('p1'), state })).run, false, 'same blocker head');
+	assert.equal((await decide({ cfg: stackOn(), deps: queue('p2'), state })).run, true, 'the blocker moved');
+});
+
+test('two stuck stack steps do not take turns: both are one decision', async () => {
+	const both = deps(
+		{ inReview: [task('B-2', { state: 'inReview' }), task('C-3', { state: 'inReview' })] },
+		{ 'B-2': restacking('h1', 'p1', 'B-2'), 'C-3': restacking('h2', 'p1', 'C-3') },
+	);
+	const first = await decide({ cfg: stackOn(), deps: both, state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /B-2/);
+	assert.match(first.reason, /C-3/);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: stackOn(), deps: both, state })).run, false, 'nothing moved: no second pass for the other step');
+});
+
+test('a stuck stack step and an unchanged ready queue looked at together are not run again', async () => {
+	const mixed = deps({ ready: [task('A')], inReview: [task('B-2', { state: 'inReview' })] }, { 'B-2': restacking('h1', 'p1') });
+	const first = await decide({ cfg: stackOn(), deps: mixed, state: null });
+	assert.equal(first.run, true);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: stackOn(), deps: mixed, state })).run, false);
+});
+
+test('a reviewed PR that cannot be read does not throw out of the preflight', async () => {
+	const d = deps({ reviewed: [task('C-3', { state: 'reviewed' })], ready: [task('A')] });
+	d.prState = async () => {
+		throw new Error('gh: 502');
+	};
+	const out = await decide({ cfg: stackOn(), deps: d, state: null });
+	assert.equal(out.run, true, 'the ready task is still decided');
 });

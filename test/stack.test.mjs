@@ -12,6 +12,7 @@ import {
 	parseStackNote,
 	pathsIn,
 	planStack,
+	protectedFrom,
 	pushableBranch,
 	pushBranch,
 	stackAction,
@@ -329,7 +330,16 @@ test('prStateFor reads the stack note, the blocker and the containment of its co
 		throw new Error(`unexpected ${args.join(' ')}`);
 	};
 	const s = prStateFor('B-2', run);
-	assert.deepEqual(s.stack, { number: 5, branch: 'task/a', state: 'OPEN', baseRefName: 'develop', containsHead: true, containsMerge: false });
+	assert.deepEqual(s.stack, {
+		number: 5,
+		branch: 'task/a',
+		state: 'OPEN',
+		baseRefName: 'develop',
+		headRefOid: 'aaa',
+		mergeOid: undefined,
+		containsHead: true,
+		containsMerge: false,
+	});
 	assert.deepEqual(s.chain, ['task/b', 'task/a']);
 	assert.equal(s.onOrigin, true);
 	assert.ok(calls.some((c) => /compare\/aaa\.\.\.bbb/.test(c)));
@@ -479,6 +489,24 @@ test('pushableBranch refuses main, develop and a detached HEAD', () => {
 	assert.throws(() => pushBranch({ repo: w }), /detached/);
 });
 
+test('pushableBranch also refuses preprod and the branches the configuration merges into', () => {
+	const { w } = fixture();
+	for (const name of ['preprod', 'staging']) {
+		sh(w, 'checkout', '-q', '-B', name);
+		assert.throws(() => pushableBranch({ repo: w, also: ['staging', null] }), /protected/, name);
+	}
+	sh(w, 'checkout', '-q', '-B', 'task/ok');
+	assert.equal(pushableBranch({ repo: w, also: ['staging'] }), 'task/ok');
+	sh(w, 'checkout', '-q', '-B', 'staging');
+	assert.throws(() => pushBranch({ repo: w, also: ['staging'] }), /protected/);
+});
+
+test('protectedFrom names the configured base and merge-target branches', () => {
+	const cfg = { git: { baseBranch: 'staging' }, pr: { reviewedOnMergeInto: 'qa', doneOnMergeInto: 'prod' } };
+	assert.deepEqual(protectedFrom(cfg).sort(), ['prod', 'qa', 'staging']);
+	assert.deepEqual(protectedFrom({}), []);
+});
+
 test('pushBranch never force-pushes (a diverged origin makes it throw)', () => {
 	const { w, write, commit, origin, dir } = fixture();
 	sh(w, 'checkout', '-q', '-b', 'task/b');
@@ -504,6 +532,30 @@ test('pushBranch never force-pushes (a diverged origin makes it throw)', () => {
 	commit('mine');
 	assert.throws(() => pushBranch({ repo: w }));
 	assert.equal(sh(origin, 'rev-parse', 'task/b'), theirs);
+});
+
+test('stack.mjs sync exits 5 with the error in its JSON when the push fails after the merge', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', 'task/a');
+	write('a2.txt', '2\n');
+	commit('a2');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', 'task/b');
+	sh(w, 'remote', 'set-url', '--push', 'origin', path.join(os.tmpdir(), 'df-no-such-origin.git'));
+	const r = stackCli('sync', '--worktree', w, '--ref', 'origin/task/a');
+	assert.equal(r.status, 5, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.equal(out.status, 'merged');
+	assert.equal(out.pushed, false);
+	assert.ok(out.error, 'the push error is reported');
 });
 
 test('stack.mjs sync refuses a protected branch before merging anything', () => {

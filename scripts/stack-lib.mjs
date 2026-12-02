@@ -136,11 +136,18 @@ export function syncBranch({ repo, ref, fetch = true }) {
 	}
 }
 
-const PROTECTED = new Set(['main', 'master', 'develop', 'trunk']);
+// The guard's protected branches (guard-lib.mjs) and trunk; `also` adds the repository's own (protectedFrom).
+const PROTECTED = new Set(['main', 'master', 'develop', 'preprod', 'trunk']);
 
-// The checked-out branch, when it is one the factory may push: not detached, a usable name, not a trunk or release
-// branch. Throws otherwise, so a caller asks before it merges anything.
-export function pushableBranch({ repo }) {
+// The branches a repository's configuration treats as shared: its base branch and the branches a merge into marks a
+// task reviewed or done. None of them is a ticket branch, so the factory never pushes one.
+export function protectedFrom(cfg) {
+	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto].filter((b) => typeof b === 'string' && b);
+}
+
+// The checked-out branch, when it is one the factory may push: not detached, a usable name, not a trunk, release or
+// configured shared branch. Throws otherwise, so a caller asks before it merges anything.
+export function pushableBranch({ repo, also = [] }) {
 	let branch;
 	try {
 		branch = git(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD');
@@ -148,7 +155,8 @@ export function pushableBranch({ repo }) {
 		throw new Error('HEAD is detached: there is no branch to push');
 	}
 	if (!validName(branch)) throw new Error(`'${branch}' is not a usable branch name`);
-	if (PROTECTED.has(branch) || branch.startsWith('release/')) throw new Error(`branch ${branch} is protected: the factory does not push it`);
+	if (PROTECTED.has(branch) || also.includes(branch) || branch.startsWith('release/'))
+		throw new Error(`branch ${branch} is protected: the factory does not push it`);
 	return branch;
 }
 
@@ -156,8 +164,8 @@ export function pushableBranch({ repo }) {
 // that moved on makes it throw rather than lose anyone's commits. Pushes nothing when origin already has every commit.
 // This runs inside the script because a scheduled pass runs no agent that may `git push`.
 // Returns { pushed, branch }.
-export function pushBranch({ repo }) {
-	const branch = pushableBranch({ repo });
+export function pushBranch({ repo, also = [] }) {
+	const branch = pushableBranch({ repo, also });
 	let ahead = true;
 	try {
 		ahead = git(repo, 'rev-list', '--count', `refs/remotes/origin/${branch}..HEAD`) !== '0';
