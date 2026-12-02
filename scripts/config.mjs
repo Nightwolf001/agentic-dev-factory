@@ -328,7 +328,21 @@ export function setIn(layer, dotted, value, { from = process.cwd(), env = proces
 		for (let i = trail.length - 1; i > 0 && value === undefined && Object.keys(trail[i]).length === 0; i--) delete trail[i - 1][keys[i - 1]];
 	}
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	fs.writeFileSync(file, `${JSON.stringify(data, null, '\t')}\n`);
+	// written beside it and renamed into place, so a reader (qa.mjs verify refuses a file it cannot parse) never sees half of it
+	let mode;
+	try {
+		mode = fs.statSync(file).mode & 0o777;
+	} catch {
+		mode = undefined;
+	}
+	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		fs.writeFileSync(tmp, `${JSON.stringify(data, null, '\t')}\n`, mode === undefined ? undefined : { mode });
+		if (mode !== undefined) fs.chmodSync(tmp, mode);
+		fs.renameSync(tmp, file);
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
 	return file;
 }
 

@@ -548,6 +548,22 @@ test('setIn project writes .devfactory/config.json and never the legacy file', (
 	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers, { context7: true, sentry: true });
 });
 
+test('setIn replaces the settings file whole, so a reader never sees half of it, and keeps its mode', () => {
+	const { opts } = world();
+	const file = setIn('project', 'mcp.servers.context7', true, opts);
+	fs.chmodSync(file, 0o600);
+	const before = fs.statSync(file).ino;
+	setIn('project', 'mcp.servers.sentry', true, opts);
+	assert.notEqual(fs.statSync(file).ino, before, 'a new file was renamed into place, not the old one rewritten');
+	assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers, { context7: true, sentry: true });
+	assert.deepEqual(
+		fs.readdirSync(path.dirname(file)).filter((n) => n.includes('.tmp')),
+		[],
+		'no temporary file is left behind',
+	);
+});
+
 test('setIn user writes the user file in the state folder and creates the folder', () => {
 	const { state } = world();
 	const env = { DF_STATE_DIR: path.join(state, 'sub') };

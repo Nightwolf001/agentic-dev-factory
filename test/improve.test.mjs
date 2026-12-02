@@ -136,7 +136,7 @@ function promotedBranch(rule) {
 
 test('promote check refuses a rule that holds a password, and passes an ordinary one', () => {
 	assert.throws(
-		() => promoteCheck({ root: promotedBranch('- Log in to staging with password: hunter22 before the walk (APP-2)'), base: 'develop' }),
+		() => promoteCheck({ root: promotedBranch('- Log in to staging with password=hunter22 before the walk (APP-2)'), base: 'develop' }),
 		(e) => e instanceof QaError && /password/.test(e.message) && !e.message.includes('hunter22'),
 	);
 	assert.equal(promoteCheck({ root: promotedBranch('- Log in through the password field by its testID (APP-2)'), base: 'develop' }).ok, true);

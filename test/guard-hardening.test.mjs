@@ -700,12 +700,118 @@ test('a factory agent does not set the gh host, token, config folder or reposito
 		'read GH_HOST <<< x; gh pr view',
 		'printf -v GH_TOKEN x; gh pr view',
 		'(GH_HOST=x; gh pr view 1)',
+		'export "GH_TOKEN=x"; gh pr view',
+		"export 'GH_HOST'=x; gh pr view",
+		"env -S 'GH_TOKEN=x gh pr list'",
+		'mapfile GH_REPO < f',
+		'printf -vGH_TOKEN x',
+		'echo $(GH_HOST=x gh pr view 1)',
+		'bash -c "GH_HOST=x gh pr view 1"',
+		'if GH_HOST=x gh pr view 1; then true; fi',
 	])
 		refusedAs(bashHook(f.env, f.repo, b, c), GH_WHY, c);
-	for (const c of ['gh pr view 1', 'gh pr list --json number', 'grep -rn GH_TOKEN docs', 'echo "$GH_HOST"', 'MY_GH_HOST_NAME=x true'])
+	for (const c of [
+		'gh pr view 1',
+		'gh pr list --json number',
+		'grep -rn GH_TOKEN docs',
+		'echo "$GH_HOST"',
+		'MY_GH_HOST_NAME=x true',
+		'git commit -m "Pass COMPOSE_PROJECT_NAME=app and GH_REPO=foo"',
+		'echo "set GH_REPO=foo"',
+		'grep -rn "read GH_TOKEN" docs',
+		'gh pr create --title t --body "GH_HOST=x is not needed"',
+	])
 		allowedHook(bashHook(f.env, f.repo, b, c), c);
 	// the scheduler may still set them
 	allowedHook(bashHook(f.env, f.repo, {}, 'GH_HOST=other gh pr view 1'), 'scheduler');
+});
+
+// ---- review fixes: more ways to the scheduler's tools, other projects and other repositories ----
+
+test('a nested session or a pass is refused when sourced, built at run time or started by find', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		`source ${s('tick.sh')}`,
+		`. ${s('scheduler.sh')} on`,
+		`source "${s('install.sh')}"`,
+		'$(which claude) -p hi',
+		'`which claude` -p hi',
+		'C=claude; $C -p hi',
+		'find . -exec claude -p hi \\;',
+		'find . -name x -execdir /usr/local/bin/claude -p hi +',
+		'npx claude -p hi',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), SCHEDULER_WHY, c);
+	for (const c of [
+		"find . -name '*.js' -exec grep -l claude {} +",
+		'"$HOME/bin/tool" --version',
+		'$(echo ls) src',
+		'grep -rn "which claude" docs',
+		`source ${path.join(f.one, 'env.sh')}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+});
+
+test('compose changes name the run’s own project explicitly, and docker commands on another run’s containers are refused', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const c of [
+		'docker compose -p df-app-2 scale web=2',
+		'docker compose -p df-app-2 watch',
+		'docker compose -p df-app-2 attach web',
+		'docker compose -f a.yml down',
+		'docker compose exec -T web ls',
+		'docker exec df-app-2-web-1 ls',
+		'docker exec -it df-app-10-web-1 sh',
+		'docker container exec df-app-2-web-1 ls',
+		'docker network rm df-app-2_default',
+		'docker cp df-app-2-web-1:/etc/passwd .',
+		'docker compose -p df-app-2 build',
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} down --worktree ${f.two} --key APP-2`,
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} up --worktree ${f.one} --key APP-2`,
+		`cd ${f.two} && bash ${path.join(PLUGIN, 'scripts', 'mobile-env.sh')} down`,
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), OTHER_PROJECT, c);
+	assert.equal(bashHook(f.env, f.repo, b, 'gh --hostname evil.example pr list').status, 2);
+	for (const c of [
+		'docker compose -p df-app-1 scale web=2',
+		'docker compose -f a.yml logs web',
+		'docker compose ps',
+		'COMPOSE_PROJECT_NAME=df-app-1 docker compose down',
+		'docker exec df-app-1-web-1 ls',
+		'docker network rm df-app-1_default',
+		'docker ps --filter name=df-app-2',
+		'docker logs df-app-2-web-1',
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} up --worktree ${f.one} --key APP-1 --ports direct`,
+		`bash ${path.join(PLUGIN, 'scripts', 'mobile-env.sh')} up --worktree ${f.one}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+});
+
+test('gh is not pointed at another repository or host by a flag', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const c of [
+		'gh pr view 1 -R other/repo',
+		'gh pr list --repo other/repo',
+		'gh pr list --repo=other/repo',
+		'gh issue list -Rother/repo',
+		'gh api --hostname evil.example user',
+		'gh api --hostname=evil.example user',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), /another repository or host/, c);
+	for (const c of ['gh pr view 1', 'gh api repos/o/r/pulls', 'gh pr list --json number --search "repo:x"', 'gh pr view 1 --json title'])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	allowedHook(bashHook(f.env, f.repo, {}, 'gh pr list --repo other/repo'), 'the scheduler');
+	// a worktree whose origin is on github.com may name its own repository, in any of gh's forms
+	spawnSync('git', ['init', '-q', f.one]);
+	spawnSync('git', ['-C', f.one, 'remote', 'add', 'origin', 'git@github.com:Acme/App.git']);
+	for (const c of ['gh pr view 1 -R acme/app', 'gh pr list --repo=Acme/App', 'gh pr view 1 -R github.com/acme/app'])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	for (const c of ['gh pr view 1 -R acme/other', 'gh pr view 1 -R evil.example/acme/app'])
+		refusedAs(bashHook(f.env, f.repo, b, c), /another repository or host/, c);
 });
 
 // ---- the improver's enforcement list ----

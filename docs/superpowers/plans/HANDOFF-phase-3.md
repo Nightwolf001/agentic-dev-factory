@@ -41,6 +41,23 @@ Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.3
 -   Task 4: the plan's regex was widened to `GITHUB_ENTERPRISE_TOKEN`, `+=`, `read` and `printf -v`.
 -   Task 6: the password rule leaves out bare `pass` as a key (QA text reads `pass: login screen ...`) and matches only the value, so redaction keeps the key; it covers `passphrase` too. A literal secret keeps its `secret` label where the rule finds the same span. Two `mcp-guard.test.mjs` assertions that stated the old gap (a JSON password not redacted) were changed to the new behaviour, and `docs/reference.md` no longer names that gap.
 
+## Slice 10: review fixes
+
+-   Blocker: a run's own worktree is judged by the real path of the file (its deepest existing folder resolved), so a worktree under `/tmp`, `/var` or a linked parent no longer refuses its own edits; the written path is still checked for the plugin.
+-   `GH_*` and `COMPOSE_PROJECT_NAME` are found only where the shell assigns them (`assignedVariables`: leading words, `env` and `env -S`, `export`/`declare`/`typeset`/`local`/`readonly` however quoted, `read`/`mapfile`/`readarray` targets, `printf -v`, nested commands), so a commit message, an echo or a grep pattern naming them passes.
+-   The password rule: keys ending in `password`, `passwd` or `passphrase` with any prefix (`DB_PASSWORD`, `db_password`); `pwd` dropped; the value must follow `=`, a quoted key, or be the one word ending a `key: value` line; placeholders, variables, `process.env.`, dotted references, calls and type names are not values.
+-   Also refused: `source`/`.` of the scheduler's shell scripts, `find -exec claude`, `npx claude`, a built command word in a command naming `claude`; compose `scale`, `watch`, `attach`, `build`, `pull`, `push`, and every changing compose command without an explicit `-p` (or an own `COMPOSE_PROJECT_NAME=`); docker commands on another run's `df-<key>-...` containers and networks; `e2e-env.sh` and `mobile-env.sh` for another worktree or key; `gh --hostname`; `gh -R`/`--repo` other than the worktree's own github.com origin (read with `git remote get-url origin`, once per worktree). The prompts were checked: every compose change in them names `-p <project>`, and none uses `-R`.
+-   `config.mjs setIn` writes beside the file and renames it into place, keeping its mode, so `qa.mjs verify` never reads half a settings file.
+
+## Slice 10: best-effort, left as they are
+
+-   A nested `claude -p` started by a program the agent writes, by an npm or make script, or by a command word built without naming `claude` (`$(printf cl)aude`) is not seen: the hook reads command strings. The real separation is the builder's missing tracker and GitHub tools and the scheduler's credentials.
+-   `P=df-app-1; docker compose -p "$P" down` is refused (the project cannot be read from a variable the guard does not know); the run writes its project out.
+-   A key that is another key plus a suffix (`APP-1` and `APP-1-X`) cannot be told apart by container name prefix (`df-app-1-x-web-1` starts with `df-app-1-`).
+-   With no key or root (a direct `evaluate` call), the compose, volume, clean-up, environment-script and `-R` checks are not made; the hook always passes both.
+-   An owner's interactive session started inside a run's worktree takes that run's role from its `run.json` (the guard judges the folder, not who sits in it). This predates slice 10; the owner works from the main checkout or removes `run.json` first.
+-   An improver cannot run its own worktree's copy of `frontier.mjs`, `stack.mjs` and the other scheduler scripts directly (they count as the factory's by their folder); it tests them with `node --test`, which runs them in child processes the hook does not see.
+
 ## Slice 10: skipped and why
 
 -   Nothing was skipped. No task as built loosens a rule; the narrowings above keep the scheduler, the owner's sessions and the passing guard tests working.
