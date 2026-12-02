@@ -514,3 +514,82 @@ test('outside a run nothing changes: an interactive session or the scheduler wri
 	}
 	assert.equal(evaluateEdit({ filePath: path.join(f.two, 'src', 'a.js'), root: f.repo, active: true, run: null }).deny, false);
 });
+
+// ---- the scheduler's own tools ----
+
+const REVIEWER = 'dev-factory:factory-reviewer';
+const SCHEDULER_WHY = /is the scheduler's; a factory agent does not start passes, sessions or stack steps/;
+const refusedAs = (r, why, c) => {
+	assert.equal(r.status, 2, `should be refused: ${c}`);
+	assert.match(r.stderr, why, c);
+};
+const allowedHook = (r, c) => assert.equal(r.status, 0, `should be allowed: ${c} (${r.stderr})`);
+
+test('a factory agent starts no nested session and none of the scheduler passes', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		'claude -p "x"',
+		'claude --settings /tmp/s.json -p x',
+		'claude --dangerously-skip-permissions',
+		'command claude -p x',
+		'/usr/local/bin/claude -p x',
+		'npx @anthropic-ai/claude-code -p x',
+		'npx -y @anthropic-ai/claude-code@latest -p x',
+		'bunx @anthropic-ai/claude-code -p x',
+		`bash ${s('tick.sh')}`,
+		`bash "${s('scheduler.sh')}" on`,
+		`${s('tick.sh')}`,
+		`sh ${s('install.sh')}`,
+		`bash ${s('install.sh')} --apply`,
+		`node ${s('frontier.mjs')} commit`,
+		`node "${s('frontier.mjs')}" check`,
+		`node ${s('run-record.mjs')} pass`,
+		`node ${s('open-prs.mjs')}`,
+		`node ${s('stack.mjs')} retarget --pr 3 --worktree ${f.one} --to main`,
+		`node ${s('stack.mjs')} plan --file /tmp/t --blockers A-1:done`,
+		`node ${s('stack.mjs')} sync --worktree ${f.two} --ref origin/feat/APP-2`,
+		`node ${s('stack.mjs')} sync --worktree ${f.one} --ref origin/x --force`,
+		`node ${s('cli.mjs')} tick`,
+		'dev-factory scheduler on',
+		'dev-factory install',
+		'bash $X',
+		'X=tick.sh; sh "$X"',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), /dev-factory guard/, c);
+	for (const c of ['claude -p "x"', `node ${s('frontier.mjs')} commit`, `bash ${s('tick.sh')}`, `node ${s('stack.mjs')} retarget --pr 3`])
+		refusedAs(bashHook(f.env, f.repo, b, c), SCHEDULER_WHY, c);
+});
+
+test('the closest legitimate commands still run: the builder settles its own stack, any role prints the stack note', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		`node ${s('stack.mjs')} sync --worktree ${f.one} --ref origin/feat/APP-0`,
+		`node "${s('stack.mjs')}" note --pr 12 --branch feat/APP-0`,
+		'git -C /tmp log --oneline -1',
+		'ls ~/claude-notes',
+		'grep -r claude src',
+		'node scripts/frontier-view.mjs',
+		'bash "$X/scripts/build.sh"',
+		"bash -c 'npm run lint'",
+		`bash ${s('lint-vocabulary.sh')} ${f.one}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the same sync is not a reviewer's
+	const fr = fixture('reviewer');
+	const r = bound(fr, REVIEWER, 'r1');
+	refusedAs(
+		bashHook(fr.env, fr.repo, r, `node ${s('stack.mjs')} sync --worktree ${fr.one} --ref origin/feat/APP-0`),
+		/dev-factory guard/,
+		'reviewer sync',
+	);
+	// the improver's gate validates the plugin it changed
+	for (const c of ['claude plugin validate .', 'claude plugin validate /w/dev-factory'])
+		assert.equal(evaluate(c, { ...base, role: 'improver' }).deny, false, c);
+	// the scheduler itself, with no factory agent, runs its own tools as before
+	for (const c of [`node ${s('frontier.mjs')} check`, `node ${s('stack.mjs')} retarget --pr 3 --worktree ${f.one} --to main`, 'claude -p x'])
+		allowedHook(bashHook(f.env, f.repo, {}, c), c);
+});

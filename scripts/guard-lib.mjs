@@ -1185,8 +1185,8 @@ const FACTORY_WRITERS = {
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
 	'install.sh': {
 		cli: 'install',
-		reads: (a) => a.every((w) => w !== '--apply' && !/[$`{]/.test(w)),
-		what: "installing changes the person's launchers, servers, plugins and scheduler: a factory run only shows the plan (install without --apply)",
+		reads: () => false,
+		what: "installing changes the person's launchers, servers, plugins and scheduler: a factory run does not run the installer, not even its plan",
 	},
 };
 const BY_CLI = new Map(Object.entries(FACTORY_WRITERS).map(([script, w]) => [w.cli, script]));
@@ -1283,6 +1283,54 @@ function denyFactoryWrite(inv, st) {
 	return FACTORY_WRITERS[script].what;
 }
 
+// The scheduler's own tools: a factory agent does not start a pass, a nested session or a stack step, which would run outside the
+// limits of its own run. The one exception is a builder settling a conflict in its own worktree (stack.mjs sync, exact form), and
+// stack.mjs note, which only prints the line a stacked PR's body carries.
+const SCHEDULER_SCRIPTS = new Set(['tick.sh', 'scheduler.sh', 'install.sh', 'frontier.mjs', 'run-record.mjs', 'open-prs.mjs', 'stack.mjs']);
+const SCHEDULER_CLI = new Set(['tick', 'scheduler', 'install']);
+const CLAUDE_PACKAGE = /@anthropic-ai\/claude-code|(^|\/)claude-code\/cli(\.m?js)?$/i;
+const SHELL_RUNTIMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const schedulerWhy = (name) => `${name} is the scheduler's; a factory agent does not start passes, sessions or stack steps`;
+
+function ownStackStep(rest, ctx, st) {
+	if (rest[0] === 'note') return true;
+	if (ctx.role !== 'builder' || !ctx.root || rest.length !== 5 || rest[0] !== 'sync' || rest[1] !== '--worktree' || rest[3] !== '--ref')
+		return false;
+	const worktree = candidates(rest[2], st.vars)[0] ?? rest[2];
+	if (/[$`*?[{]/.test(worktree) || !path.isAbsolute(worktree) || /[$`*?[{\s]/.test(rest[4]) || rest[4].startsWith('-')) return false;
+	return realPath(path.posix.resolve(worktree)).toLowerCase() === realPath(path.posix.resolve(ctx.root)).toLowerCase();
+}
+
+export function denySchedulerTools({ cmd, args }, st, ctx = {}) {
+	const lower = cmd.toLowerCase();
+	if (lower === 'claude') return args[0] === 'plugin' && args[1] === 'validate' ? null : schedulerWhy('claude');
+	const launches = SCRIPT_RUNNERS.has(cmd) || (['npm', 'pnpm', 'yarn'].includes(cmd) && args.some((a) => PACKAGE_EXEC.has(a)));
+	if (launches && args.some((a) => CLAUDE_PACKAGE.test(a))) return schedulerWhy('claude');
+	if (lower === 'dev-factory' && SCHEDULER_CLI.has(args[0])) return schedulerWhy(`dev-factory ${args[0]}`);
+	// the script itself started as a program
+	if (SCHEDULER_SCRIPTS.has(lower)) return lower === 'stack.mjs' && ownStackStep(args, ctx, st) ? null : schedulerWhy(lower);
+	if (!RUNTIMES.has(cmd) && !SCRIPT_RUNNERS.has(cmd)) return null;
+	const i = args.findIndex((a) => {
+		const n = base(a).toLowerCase();
+		return SCHEDULER_SCRIPTS.has(n) || n === 'dev-factory' || n === 'cli.mjs';
+	});
+	if (i >= 0) {
+		const name = base(args[i]).toLowerCase();
+		if (name === 'dev-factory' || name === 'cli.mjs') {
+			if ((name === 'dev-factory' || factoryScript(args[i], st)) && SCHEDULER_CLI.has(args[i + 1]))
+				return schedulerWhy(`dev-factory ${args[i + 1]}`);
+		} else if (factoryScript(args[i], st)) return name === 'stack.mjs' && ownStackStep(args.slice(i + 1), ctx, st) ? null : schedulerWhy(name);
+	}
+	// a shell's script whose name is built at run time could be any of them (node and its kin are refused that by the automerge rule);
+	// a folder built at run time with the name written out is judged by the name, and a string for -c as the commands it holds
+	if (SHELL_RUNTIMES.has(cmd) && !args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a))) {
+		const word = args.find((a) => !a.startsWith('-'));
+		if (word && /[$`]/.test(base(candidates(word, st.vars)[0] ?? word)))
+			return "the script is built at run time, so it cannot be told from the scheduler's own; write the script's path out";
+	}
+	return null;
+}
+
 const TAKEOVER_REFUSAL =
 	'dev-factory guard: takeover is switched on by the machine owner (DF_TAKEOVER in the environment the scheduler starts with), not by an agent';
 const UNJUDGEABLE = (why) => ({ deny: true, reason: `dev-factory guard: this command cannot be judged (${why}); split it into smaller commands` });
@@ -1346,6 +1394,8 @@ function judge(command, ctx) {
 		if (FACTORY_ROLES.has(ctx.role)) {
 			const config = denyFactoryWrite(inv, st);
 			if (config) return deny(config);
+			const scheduler = denySchedulerTools(inv, st, ctx);
+			if (scheduler) return deny(scheduler);
 		}
 		const machine = denyMachinePaths(seg, inv, ctx, st);
 		if (machine) return deny(machine);
