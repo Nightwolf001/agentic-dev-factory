@@ -363,6 +363,45 @@ test('environment.directEnv defaults to nothing and is a map of variable names t
 		);
 });
 
+test('tasks.missingCriteria is block by default and refuses anything but block, propose or assume', () => {
+	assert.equal(get('tasks.missingCriteria', { config: load(), env: {} }), 'block');
+	assert.equal(get('tasks.missingCriteria', { config: load(), env: { DF_MISSING_CRITERIA: 'assume' } }), 'assume');
+	for (const ok of ['block', 'propose', 'assume']) assert.deepEqual(withSetting('tasks.missingCriteria', ok), []);
+	for (const bad of ['guess', '', true, null, 'Assume'])
+		assert.ok(
+			withSetting('tasks.missingCriteria', bad).some((p) => /tasks\.missingCriteria must be block, propose or assume/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('tasks.confirmLabel is a label name that differs from every other factory label', () => {
+	assert.equal(load().tasks.confirmLabel, 'factory-confirm');
+	assert.deepEqual(withSetting('tasks.confirmLabel', 'needs-confirming'), []);
+	for (const bad of ['has space', '', 7])
+		assert.ok(
+			withSetting('tasks.confirmLabel', bad).some((p) => /tasks\.confirmLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of ['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'autoMerge.label']) {
+		const same = other.split('.').reduce((o, k) => o[k], load());
+		assert.ok(
+			withSetting('tasks.confirmLabel', same.toUpperCase()).some((p) => /tasks\.confirmLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
+test('caps.maxAssumed is 2 by default, a non-negative integer, and DF_MAX_ASSUMED overrides it', () => {
+	assert.equal(get('caps.maxAssumed', { config: load(), env: {} }), 2);
+	assert.equal(get('caps.maxAssumed', { config: load(), env: { DF_MAX_ASSUMED: '5' } }), 5);
+	assert.deepEqual(withSetting('caps.maxAssumed', 0), []);
+	for (const bad of [-1, 1.5, '2'])
+		assert.ok(
+			withSetting('caps.maxAssumed', bad).some((p) => p.includes('caps.maxAssumed')),
+			JSON.stringify(bad),
+		);
+});
+
 test('tasks.questionLabel is a label name that differs from the blocked label', () => {
 	assert.deepEqual(withSetting('tasks.questionLabel', 'needs-answer'), []);
 	for (const bad of ['has space', 'semi;colon', '', 7])

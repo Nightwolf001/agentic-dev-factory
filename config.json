@@ -4,6 +4,8 @@
 		"label": "dev-factory",
 		"blockedLabel": "factory-blocked",
 		"questionLabel": "factory-question",
+		"confirmLabel": "factory-confirm",
+		"missingCriteria": "block",
 		"fixComment": "dev-factory fix",
 		"ignoreCommentAuthors": [],
 		"placeholderKey": "TASK-000",
@@ -134,6 +136,7 @@
 		"maxBudgetUsd": 40,
 		"maxResumes": 2,
 		"maxDecisions": 1,
+		"maxAssumed": 2,
 		"frontierRepeatHours": 6,
 		"maxStackDepth": 3,
 		"maxStackedPrs": 10

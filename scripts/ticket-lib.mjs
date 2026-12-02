@@ -25,10 +25,40 @@ export function parseSections(text) {
 
 const items = (lines = []) => lines.filter((l) => /^([-*+]|\d+[.)]|\[[ x]\]|[-*] \[[ x]\])\s*\S/.test(l) || l.length >= 12);
 
-export function lintTicket(text, { strict = false } = {}) {
+// docs/plans/<KEY>/criteria.md, drafted by a criteria researcher when tasks.missingCriteria is propose or assume: an `ASSUMED:`
+// heading with list items, then a `QUESTIONS:` heading with list items (`- none` when there are none). Both headings are needed;
+// only list items count, so prose under a heading is no criterion.
+const CRITERIA_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(ASSUMED|QUESTIONS)\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ x]\]\s+)?(\S.*?)\s*$/;
+export function parseCriteria(text) {
+	const out = { assumed: null, questions: null };
+	let current = null;
+	for (const line of String(text ?? '').split(/\r?\n/)) {
+		const h = CRITERIA_HEADING.exec(line);
+		if (h) {
+			current = h[1].toLowerCase();
+			out[current] ??= [];
+			continue;
+		}
+		const m = current && LIST_ITEM.exec(line);
+		if (m && !(current === 'questions' && /^none\.?$/i.test(m[1]))) out[current].push(m[1]);
+	}
+	return { assumed: out.assumed ?? [], questions: out.questions ?? [], complete: out.assumed !== null && out.questions !== null };
+}
+
+// Where a ticket's acceptance criteria come from: its own description first, else a complete criteria file with at least one
+// ASSUMED item, else nowhere (null).
+export function criteriaFrom(text, { criteria = null } = {}) {
+	if (items(parseSections(text || '').acceptance).length > 0) return 'description';
+	if (criteria == null) return null;
+	const c = parseCriteria(criteria);
+	return c.complete && c.assumed.length > 0 ? 'file' : null;
+}
+
+export function lintTicket(text, { strict = false, criteria = null } = {}) {
 	const s = parseSections(text || '');
 	const problems = [];
-	if (items(s.acceptance).length === 0)
+	if (criteriaFrom(text, { criteria }) === null)
 		problems.push('needs acceptance criteria: add an Acceptance criteria section with at least one concrete, checkable item');
 	if (strict) {
 		if (items(s.outOfScope).length === 0) problems.push('needs an Out of scope section with at least one item');

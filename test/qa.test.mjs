@@ -1857,3 +1857,62 @@ test('a tree-reading command with one bound worktree uses it, with none uses the
 	assert.match(bad.stderr, /^qa: /m);
 	assert.doesNotMatch(bad.stderr, /\n\s+at /);
 });
+
+function lintFixture() {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-qa-lint-'));
+	const bare = path.join(dir, 'bare.md');
+	const own = path.join(dir, 'own.md');
+	const criteria = path.join(dir, 'criteria.md');
+	fs.writeFileSync(bare, '## Summary\nShow something when the list is empty.\n');
+	fs.writeFileSync(own, '## Summary\nx\n\n## Acceptance criteria\n- The empty state shows a testID\n');
+	fs.writeFileSync(criteria, 'ASSUMED:\n- The list shows an empty state\n\nQUESTIONS:\n- none\n');
+	const run = (env, ...args) =>
+		spawnSync(process.execPath, [QA, 'ticket', 'lint', ...args], { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' });
+	return { dir, bare, own, criteria, run };
+}
+
+test('without --criteria-file ticket lint prints and refuses exactly as before, whatever tasks.missingCriteria says', () => {
+	const { bare, own, run } = lintFixture();
+	for (const env of [{}, { DF_MISSING_CRITERIA: 'assume' }]) {
+		const ok = run(env, '--file', own);
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.equal(ok.stdout, '{\n  "ok": true\n}\n');
+		const no = run(env, '--file', bare);
+		assert.equal(no.status, 1);
+		assert.equal(no.stdout, '');
+		assert.match(no.stderr, /^qa: ticket lint failed: needs acceptance criteria: add an Acceptance criteria section/);
+	}
+});
+
+test('ticket lint --criteria-file is refused while tasks.missingCriteria is block (the default) or the settings are unreadable', () => {
+	const { dir, bare, criteria, run } = lintFixture();
+	const r = run({}, '--file', bare, '--criteria-file', criteria);
+	assert.equal(r.status, 1);
+	assert.equal(r.stdout, '');
+	assert.match(r.stderr, /--criteria-file is used only when tasks\.missingCriteria is propose or assume \(it is block\)/);
+	const broken = path.join(dir, 'broken.json');
+	fs.writeFileSync(broken, '{ not json');
+	const u = run({ DF_CONFIG: broken }, '--file', bare, '--criteria-file', criteria);
+	assert.equal(u.status, 1);
+	assert.match(u.stderr, /cannot read the settings/);
+});
+
+test('ticket lint --criteria-file with tasks.missingCriteria assume or propose says where the criteria came from', () => {
+	const { dir, bare, own, criteria, run } = lintFixture();
+	for (const mode of ['assume', 'propose']) {
+		const env = { DF_MISSING_CRITERIA: mode };
+		const fromFile = run(env, '--file', bare, '--criteria-file', criteria);
+		assert.equal(fromFile.status, 0, fromFile.stderr);
+		assert.deepEqual(JSON.parse(fromFile.stdout), { ok: true, criteriaFrom: 'file' });
+		const fromDescription = run(env, '--file', own, '--criteria-file', criteria);
+		assert.deepEqual(JSON.parse(fromDescription.stdout), { ok: true, criteriaFrom: 'description' });
+	}
+	const empty = path.join(dir, 'empty.md');
+	fs.writeFileSync(empty, 'ASSUMED:\n\nQUESTIONS:\n- what should it show?\n');
+	const r = run({ DF_MISSING_CRITERIA: 'assume' }, '--file', bare, '--criteria-file', empty);
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /needs acceptance criteria/);
+	const missing = run({ DF_MISSING_CRITERIA: 'assume' }, '--file', bare, '--criteria-file', path.join(dir, 'nope.md'));
+	assert.equal(missing.status, 1);
+	assert.doesNotMatch(missing.stderr, /\n\s+at /);
+});

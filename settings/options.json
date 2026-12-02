@@ -44,6 +44,19 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"tasks.missingCriteria": {
+			"group": "Tasks",
+			"title": "A task with no acceptance criteria: block, propose or assume",
+			"type": "string",
+			"scopeHint": "project",
+			"env": "DF_MISSING_CRITERIA"
+		},
+		"tasks.confirmLabel": {
+			"group": "Tasks",
+			"title": "Label for assumed criteria nobody confirmed",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"tasks.fixComment": {
 			"group": "Tasks",
 			"title": "Fix-pass comment",
@@ -317,6 +330,13 @@
 			"title": "Agent decisions per task",
 			"type": "number",
 			"scopeHint": "project"
+		},
+		"caps.maxAssumed": {
+			"group": "Caps and budgets",
+			"title": "Tasks built on assumed criteria at once",
+			"type": "number",
+			"scopeHint": "project",
+			"env": "DF_MAX_ASSUMED"
 		},
 		"caps.frontierRepeatHours": {
 			"group": "Caps and budgets",

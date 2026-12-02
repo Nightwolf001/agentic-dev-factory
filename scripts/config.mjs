@@ -99,6 +99,8 @@ export const ENV_OVERRIDES = {
 	'improvement.factoryRepo': 'DF_FACTORY_REPO',
 	'runtime.scheduler': 'DF_SCHEDULER',
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
+	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
+	'caps.maxAssumed': 'DF_MAX_ASSUMED',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
 	'usage.enabled': 'DF_USAGE_ENABLED',
 	'usage.factoryShare': 'DF_USAGE_SHARE',
@@ -162,6 +164,7 @@ const NUMERIC = [
 	'caps.maxQaFixAttempts',
 	'caps.maxResumes',
 	'caps.maxDecisions',
+	'caps.maxAssumed',
 	'caps.stallMinutes',
 	'caps.frontierRepeatHours',
 	'telemetry.maxRows',
@@ -770,6 +773,19 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.questionLabel must be a label name (letters, digits, . _ : -)');
 	if (questionLabel !== undefined && questionLabel === dig(config, 'tasks.blockedLabel'))
 		problems.push('tasks.questionLabel must differ from tasks.blockedLabel');
+	const missingCriteria = dig(config, 'tasks.missingCriteria');
+	if (missingCriteria !== undefined && !['block', 'propose', 'assume'].includes(missingCriteria))
+		problems.push('tasks.missingCriteria must be block, propose or assume');
+	const confirmLabel = dig(config, 'tasks.confirmLabel');
+	if (confirmLabel !== undefined && (typeof confirmLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(confirmLabel)))
+		problems.push('tasks.confirmLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		confirmLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'autoMerge.label'].some(
+			(k) => confirmLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');
