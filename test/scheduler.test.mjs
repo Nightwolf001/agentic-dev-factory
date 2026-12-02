@@ -1094,3 +1094,38 @@ test('the ledger watcher is told the pass it belongs to', () => {
 	assert.equal(f.tick().status, 0, logOf(f));
 	assert.match(logOf(f), /ledger: watch pid \d+ \(budget 40, owner \d+\)/);
 });
+
+// ---- scheduler.wake: the tick job also starts when the wake file changes ----
+
+test('install renders WatchPaths on the wake file only with scheduler.wake true, and only for the tick job', () => {
+	const f = fixture({ scheduler: { wake: true } });
+	const own = path.join(f.home, 'state', slugOf(f));
+	const r = installSh(f, '--apply');
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stdout, /when the wake file changes/);
+	const tick = plistOf(f, 'tick');
+	assert.match(tick, new RegExp(`<key>WatchPaths</key><array><string>${own}/wake</string></array>`));
+	assert.match(tick, /<key>StartInterval<\/key><integer>300<\/integer>/, 'the interval stays');
+	assert.doesNotMatch(plistOf(f, 'improve'), /WatchPaths|__WATCH__/);
+	assert.doesNotMatch(f.calls(), /launchctl/, 'install without --load loads nothing');
+
+	const g = fixture();
+	assert.equal(installSh(g, '--apply').status, 0);
+	for (const job of ['tick', 'improve']) assert.doesNotMatch(plistOf(g, job), /WatchPaths|__WATCH__/, job);
+	const template = fs.readFileSync(path.join(ROOT, 'launchd/tick.plist.template'), 'utf8');
+	assert.equal(plistOf(g, 'tick').split('\n').length, template.split('\n').length - 1, 'off, the placeholder line is removed and nothing else');
+});
+
+test(
+	'the rendered plist passes plutil -lint, with and without scheduler.wake',
+	{ skip: process.platform !== 'darwin' || !fs.existsSync('/usr/bin/plutil') },
+	() => {
+		for (const config of [{ scheduler: { wake: true } }, {}]) {
+			const f = fixture(config);
+			assert.equal(installSh(f, '--apply').status, 0);
+			const file = path.join(f.agents, `com.dev-factory.${slugOf(f)}.tick.plist`);
+			const lint = spawnSync('/usr/bin/plutil', ['-lint', file], { encoding: 'utf8' });
+			assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+		}
+	},
+);

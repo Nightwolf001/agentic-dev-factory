@@ -94,8 +94,34 @@ export function cronFor(minutes) {
 	};
 }
 
-export function renderWorkflow(template, repo, minutes = 5) {
-	return template.replaceAll('__MARKETPLACE__', repo).replaceAll('__CRON__', cronFor(minutes).cron);
+// With scheduler.wake (wake), GitHub events start the workflow too; the job's `if` is shouldWake (scripts/wake.mjs) written as a
+// GitHub expression: a comment or review that holds the [dev-factory] marker, a check suite that passed and a pull request from
+// a fork (it would run without the secrets) start nothing. Every event runs the pass on the default branch, not the PR's merge
+// commit. Without wake each placeholder line is removed, so the workflow is the one an interval alone gives.
+export const WAKE_EVENTS = `  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, closed]
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created, edited]
+  check_suite:
+    types: [completed]
+  issues:
+    types: [opened, reopened, edited, labeled, unlabeled, closed]`;
+export const WAKE_IF = `    if: >-
+      \${{ ((github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment') || !contains(github.event.comment.body, '[dev-factory]'))
+      && (github.event_name != 'pull_request_review' || !contains(github.event.review.body, '[dev-factory]'))
+      && (github.event_name != 'check_suite' || (github.event.check_suite.conclusion != 'success' && github.event.check_suite.conclusion != 'neutral' && github.event.check_suite.conclusion != 'skipped'))
+      && (github.event.pull_request.head.repo.full_name == null || github.event.pull_request.head.repo.full_name == github.repository) }}`;
+export const WAKE_REF = '          ref: ${{ github.event.repository.default_branch }}';
+
+export function renderWorkflow(template, repo, minutes = 5, { wake = false } = {}) {
+	const filled = template.replaceAll('__MARKETPLACE__', repo).replaceAll('__CRON__', cronFor(minutes).cron);
+	const parts = { __WAKE_EVENTS__: WAKE_EVENTS, __WAKE_IF__: WAKE_IF, __WAKE_REF__: WAKE_REF };
+	return filled
+		.split('\n')
+		.flatMap((line) => (Object.hasOwn(parts, line.trim()) ? (wake ? [parts[line.trim()]] : []) : [line]))
+		.join('\n');
 }
 
 export const SESSION_VARIABLES = `The project settings and QA profiles are not committed (.devfactory/ stays out of git), so give the session
@@ -161,7 +187,12 @@ if (isMain(import.meta.url)) {
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			const wanted = get('scheduler.intervalMinutes', { config: load() }) ?? 5;
 			const { minutes, note } = cronFor(wanted);
-			fs.writeFileSync(file, renderWorkflow(template, repo, wanted));
+			const wake = get('scheduler.wake', { config: load() }) === true;
+			fs.writeFileSync(file, renderWorkflow(template, repo, wanted, { wake }));
+			if (wake)
+				console.log(
+					'scheduler.wake is on: the workflow also runs on pull requests, reviews, comments, failed check suites and issues (a comment the factory wrote starts nothing)',
+				);
 			console.log(
 				`wrote ${file} (a pass every ${minutes} minutes${note ? `: ${note}` : ''}); add the secrets listed at its top, then run it once with workflow_dispatch`,
 			);
