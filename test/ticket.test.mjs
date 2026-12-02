@@ -96,6 +96,21 @@ test('parseCriteria reads the ASSUMED and QUESTIONS items, and a "none" question
 	assert.equal(parseCriteria('ASSUMED:\n- a\n').complete, false);
 });
 
+test('parseCriteria keeps at most MAX_ASSUMED items, each short enough to be a run.json decision', async () => {
+	const { parseCriteria, MAX_ASSUMED_ITEMS, MAX_ASSUMED_TEXT } = await import('../scripts/ticket-lib.mjs');
+	const { MAX_DECISION_TEXT } = await import('../scripts/run-context.mjs');
+	const many = `ASSUMED:\n${Array.from({ length: 40 }, (_, i) => `- item ${i} ${'x'.repeat(900)}`).join('\n')}\nQUESTIONS:\n- none\n`;
+	const c = parseCriteria(many);
+	assert.equal(c.assumed.length, MAX_ASSUMED_ITEMS);
+	assert.ok(c.truncated);
+	for (const a of c.assumed) {
+		assert.ok(a.length <= MAX_ASSUMED_TEXT);
+		assert.ok(`Assumed criterion: ${a}`.length <= MAX_DECISION_TEXT);
+		assert.ok(a.endsWith('…'));
+	}
+	assert.equal(parseCriteria('ASSUMED:\n- a\nQUESTIONS:\n- none\n').truncated, undefined);
+});
+
 test('qa.mjs ticket blocked-by reads dependencies from any tracker description as task keys', async () => {
 	const { spawnSync } = await import('node:child_process');
 	const fs = await import('node:fs');

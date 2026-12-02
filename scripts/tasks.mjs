@@ -21,6 +21,9 @@
 //                    headline (cut at 280, "blocked" when missing), the decision its own line (whole, within the comment bound of
 //                    comment-lib.mjs), the progress file's lines go under Done so far. Nothing changes when a file cannot be read
 //   tasks.mjs unblock KEY                                                                   remove the blocked and question labels
+//   tasks.mjs assumed [--except KEY] [--pass N]   the open tasks built on assumed criteria (tasks.confirmLabel, not done), less
+//                    KEY (a task claimed again is not counted against itself), against caps.maxAssumed with N tasks already assumed
+//                    or proposed in this pass: {count, keys, pass, cap, atCap}
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
 //   tasks.mjs init                                                                          create the labels or the folder
 //
@@ -62,7 +65,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 	const src = source ?? makeSource(cfg, { env, ...(fetchImpl ? { fetchImpl } : {}) });
 	// comments and people are reads: any source whose adapter has them answers them here
 	const reads = ['comments', 'people'];
-	const needsWrite = !['list', ...reads].includes(cmd);
+	const needsWrite = !['list', 'assumed', ...reads].includes(cmd);
 	if (needsWrite && !source && !SCRIPTED.includes(name)) {
 		const err = new Error(`tasks.source is ${name}: its tasks are written through the ${name} MCP server (see skills/task-source/${name}.md)`);
 		err.code = 4;
@@ -92,6 +95,21 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 				.filter((t) => typeof a['not-label'] !== 'string' || !t.labels.includes(a['not-label']))
 				.filter((t) => typeof a['not-state'] !== 'string' || t.state !== a['not-state'])
 				.filter((t) => within === undefined || Date.now() - Date.parse(t.updated) <= within * 60000);
+		}
+		case 'assumed': {
+			const pass = a.pass === undefined ? 0 : Number(a.pass);
+			if (!Number.isInteger(pass) || pass < 0) throw Object.assign(new Error('assumed --pass needs a whole number'), { code: 3 });
+			const missing = source ? null : missingCredentials(cfg, env);
+			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
+			const label = get('tasks.confirmLabel', { config: cfg });
+			const cap = Number(get('caps.maxAssumed', { config: cfg }) ?? 0);
+			const same = (x) => String(x).toLowerCase() === String(label).toLowerCase();
+			const keys = (await src.list({ label, notStates: ['done'] }))
+				.filter((t) => t.state !== 'done' && (t.labels ?? []).some(same))
+				.map((t) => t.key)
+				.filter((k) => typeof a.except !== 'string' || k.toUpperCase() !== a.except.toUpperCase())
+				.sort();
+			return { count: keys.length, keys, pass, cap, atCap: keys.length + pass >= cap };
 		}
 		case 'get':
 			return src.get(a._[0]);
@@ -226,9 +244,12 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'init':
 			return src.init();
 		default:
-			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|people|set-state|comment|status|label|block|unblock|create|init'), {
-				code: 3,
-			});
+			throw Object.assign(
+				new Error('usage: tasks.mjs list|get|comments|people|assumed|set-state|comment|status|label|block|unblock|create|init'),
+				{
+					code: 3,
+				},
+			);
 	}
 }
 

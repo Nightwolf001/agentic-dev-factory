@@ -90,9 +90,18 @@ Every new behaviour is behind a setting that defaults off (`tasks.missingCriteri
 
 -   Nothing was skipped. No task as built loosens enforcement by default: the one relaxation (a criteria file standing in for the description's criteria, and a criteria researcher writing `criteria.md`) exists only once the owner sets `tasks.missingCriteria` to `propose` or `assume`, and is narrow and tested.
 
+## Slice 11: review fixes
+
+-   Guard (tightening): `tasks.mjs` writes (`set-state`, `comment`, `status`, `label`, `link`, `block`, `unblock`, `create`, `init`; `unblock` was not refused before), `report.mjs publish` and the new `partial-pr.mjs open` are factory writers, so node options, `--`, an environment prefix, `bash -c`, `dev-factory tasks` and a script named at run time followed by a write are all refused to factory agents; reads (`list`, `get`, `comments`, `people`) and `report.mjs build` stay allowed. `tasks.mjs assumed` is not in the read list, so agents are refused it too. `criteria.md` is refused to every role but a criteria researcher (Edit and Write tools; a shell redirect into it is not specially caught).
+-   Lane: hints match with a hyphen around them or for their space (`iOS-only`, `Android-specific`, `mobile-app`) in both modes; on a fresh run, paths the text names decide only `device` (all under `mobile.appDir`), never `web`.
+-   Re-claim: the tick deletes a stale `criteria.md` before dispatching the criteria researcher, unless the task carries the confirm label (then the file is reused and no researcher runs). `tasks.mjs assumed --except KEY --pass N` counts the open confirm-labelled tasks for the cap, leaving the claimed task out; `--pass` (tasks sent to a criteria researcher this pass) makes `caps.maxAssumed` bound a pass's researchers in `propose` mode too. `run-context.mjs write` keeps each decision once. `parseCriteria` keeps at most 20 items, each at most 480 characters, and `qa.mjs ticket criteria` prints the decisions to record, so the 500-character limit never throws.
+-   `partial-pr.mjs` takes `--summary-file` and `--reason-file`, and `open` runs `gh pr create --draft` with `execFile` (title and body from files), retries without a missing label and exits 1 with the reason otherwise.
+-   Nits: section 0's confirm-label listing is gated on `tasks.missingCriteria` like the preflight; the docs and the tick say the `[WIP]` and partial-label refusals hold whatever `blocked.publishPartial` says; the builder gets the assumed criteria as a fenced `json` data block.
+-   Not verified: `partial-pr.mjs open` calls `gh` from inside `node`, which a sandboxed scheduled pass may not let reach GitHub (as `automerge.mjs` needed a sandbox exclusion); if it fails there, the owner adds `node *partial-pr.mjs*` to `sandbox.excludedCommands`.
+
 ## Slice 11: not verified
 
--   No scheduled pass ran: the propose and assume flows, the confirm-label replies, the WIP draft PR (`gh pr create` with a `$(cat <title file>)` title and a label that may not exist) and the lane step were checked only by the wording tests in `test/commands.test.mjs`.
+-   No scheduled pass ran: the propose and assume flows, the confirm-label replies, the WIP draft PR (`partial-pr.mjs open` against a real repository) and the lane step were checked only by the wording tests in `test/commands.test.mjs`.
 -   That a builder's ship phase finds and retitles an existing WIP PR rather than failing on a second `gh pr create`.
 -   That an answered confirm-labelled task is not picked up twice: it relies on the factory writing a comment after the reply (`answer received`), as questions do.
 -   `guard.test.mjs` still has its one known failure (`a factory agent runs run-context.mjs in no form at all`).

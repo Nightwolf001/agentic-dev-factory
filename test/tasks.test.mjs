@@ -424,3 +424,22 @@ test('people on a source that cannot name them says so, not that an MCP server r
 	assert.match(r.stderr, /people is not supported by the local source/);
 	assert.doesNotMatch(r.stderr, /MCP server/);
 });
+
+test('tasks.mjs assumed counts the open tasks carrying the confirm label against caps.maxAssumed, leaving one task and this pass aside', () => {
+	const { cli, file } = repo({ tasks: { confirmLabel: 'factory-confirm' }, caps: { maxAssumed: 2 } });
+	cli('init');
+	for (const t of ['A', 'B', 'C']) cli('create', '--title', t, '--file', file(`${t}.md`, '## Summary\nx\n'));
+	cli('label', 'TASK-1', '--add', 'factory-confirm');
+	cli('label', 'TASK-2', '--add', 'factory-confirm');
+	cli('label', 'TASK-3', '--add', 'factory-confirm');
+	cli('set-state', 'TASK-3', 'done');
+	const all = JSON.parse(cli('assumed').stdout);
+	assert.deepEqual(all, { count: 2, keys: ['TASK-1', 'TASK-2'], pass: 0, cap: 2, atCap: true });
+	// the task being claimed again is not counted against itself
+	const again = JSON.parse(cli('assumed', '--except', 'TASK-2').stdout);
+	assert.equal(again.count, 1);
+	assert.equal(again.atCap, false);
+	// tasks assumed or proposed earlier in this pass count too
+	assert.equal(JSON.parse(cli('assumed', '--except', 'TASK-2', '--pass', '1').stdout).atCap, true);
+	assert.equal(cli('assumed', '--pass', 'x').status, 3);
+});

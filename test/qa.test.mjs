@@ -1942,3 +1942,22 @@ test('ticket lint --criteria-file with tasks.missingCriteria assume or propose s
 	assert.equal(missing.status, 1);
 	assert.doesNotMatch(missing.stderr, /\n\s+at /);
 });
+
+test('qa.mjs ticket criteria prints the parsed criteria file and the run.json decisions the assume path records', () => {
+	const { dir, criteria } = lintFixture();
+	const r = spawnSync(process.execPath, [QA, 'ticket', 'criteria', '--file', criteria, '--confirm-label', 'factory-confirm'], {
+		cwd: dir,
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.deepEqual(out.assumed, ['The list shows an empty state']);
+	assert.deepEqual(out.questions, []);
+	assert.deepEqual(out.decisions, [
+		{
+			option: 'Assumed criterion: The list shows an empty state',
+			why: 'the task had no acceptance criteria (tasks.missingCriteria assume)',
+			followup: 'a person confirms or corrects it and removes the factory-confirm label',
+		},
+	]);
+});

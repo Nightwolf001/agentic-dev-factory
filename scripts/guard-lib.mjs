@@ -1289,6 +1289,10 @@ const FACTORY_WRITERS = {
 		reads: (a) => TASK_READS.has(a[0]),
 		what: 'the task tracker is written only by the scheduler, not by a factory agent: a factory run only reads it (tasks.mjs list, get, comments, people)',
 	},
+	'partial-pr.mjs': {
+		reads: (a) => a[0] !== 'open',
+		what: "a blocked task's work-in-progress PR is opened only by the scheduler (partial-pr.mjs open runs gh pr create itself)",
+	},
 	'report.mjs': {
 		reads: (a) => a[0] !== 'publish',
 		what: 'the QA report is published only by the scheduler, not by a factory agent (report.mjs publish; building it is fine)',
@@ -1877,6 +1881,10 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		const own = `docs/plans/${run.key}/research.md`;
 		return rel === own ? { deny: false } : { deny: true, reason: `dev-factory guard: a researcher writes only ${own}` };
 	}
+	// a task's drafted criteria are the researcher's words a person confirms: nobody else rewrites them (as reviewers, debuggers and
+	// promoters write nothing here either)
+	if (run && /^docs\/plans\/[^/]+\/criteria\.md$/i.test(rel))
+		return { deny: true, reason: `dev-factory guard: criteria.md is written only by a researcher drafting criteria (got ${rel})` };
 	if (run?.role === 'improver') {
 		// An improver may change the factory, except the files that enforce its own limits.
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')

@@ -3,11 +3,15 @@
 // worktree's progress. The `[WIP]` title and the `blocked.partialLabel` label make auto-merge and `qa.mjs verify --title` refuse it
 // until a ship retitles it.
 //
-//   partial-pr.mjs title --key K --summary S
+//   partial-pr.mjs title --key K (--summary S | --summary-file F)
 //        [WIP] <summary> [<K>]   (the [KEY] suffix keeps prStateFor finding the PR by its key)
-//   partial-pr.mjs body --worktree W --key K --reason R (--decision D | --decision-file F) [--base B]
+//   partial-pr.mjs body --worktree W --key K (--reason R | --reason-file F) (--decision D | --decision-file F) [--base B]
 //        the headline (the reason), Decision needed: <the decision, one line, never cut>, Done so far: (progress-lib lines since
-//        origin/<base>, the base read from run.json when not given), and a line saying the PR is not ready. Exit 3 on bad usage.
+//        origin/<base>, the base read from run.json when not given), and a line saying the PR is not ready.
+//   partial-pr.mjs open --base B --head BRANCH --title-file T --body-file F [--label L]
+//        gh pr create --draft, one call, run here (no shell); prints {"url","labelled"}. A missing label opens it without one.
+//   Exit 1 on a failure (with the message), 3 on bad usage.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { paragraph, quietMentions } from './comment-lib.mjs';
@@ -46,22 +50,51 @@ export function partialBody({ reason, decision, progress = [] }) {
 function usage(message) {
 	console.error(
 		message ??
-			'usage: partial-pr.mjs title --key K --summary S | body --worktree W --key K --reason R (--decision D | --decision-file F) [--base B]',
+			'usage: partial-pr.mjs title --key K (--summary S | --summary-file F) | body --worktree W --key K (--reason R | --reason-file F) (--decision D | --decision-file F) [--base B] | open --base B --head BRANCH --title-file T --body-file F [--label L]',
 	);
 	process.exit(3);
+}
+
+// Opens the draft with one gh call, the title and body read from files so the task's words never pass through a shell. A label that
+// does not exist in the repository makes gh refuse the whole call: then it opens without the label (the [WIP] title alone makes
+// auto-merge and verify refuse it) and says so. Any other failure throws. -> { url, labelled }
+const runGh = (argv) => execFileSync('gh', argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+export function openPartial({ base, head, titleFile, bodyFile, label = null }, { gh = runGh } = {}) {
+	const title = fs.readFileSync(titleFile, 'utf8').trim();
+	if (!/^\[WIP\] /.test(title)) throw new Error(`the title must start with [WIP] (got ${JSON.stringify(title.slice(0, 80))})`);
+	const argv = ['pr', 'create', '--draft', '--base', base, '--head', head, '--title', title, '--body-file', bodyFile];
+	const url = (out) =>
+		String(out ?? '')
+			.trim()
+			.split('\n')
+			.pop();
+	const why = (e) => `${e?.stderr ?? ''} ${e?.message ?? ''}`.trim();
+	if (!label) return { url: url(gh(argv)), labelled: false };
+	try {
+		return { url: url(gh([...argv, '--label', label])), labelled: true };
+	} catch (e) {
+		if (!/label/i.test(why(e))) throw new Error(`gh pr create failed: ${why(e)}`);
+	}
+	try {
+		return { url: url(gh(argv)), labelled: false };
+	} catch (e) {
+		throw new Error(`gh pr create failed: ${why(e)}`);
+	}
 }
 
 if (isMain(import.meta.url)) {
 	const [cmd, ...argv] = process.argv.slice(2);
 	const val = (n) => (argv.includes(`--${n}`) ? argv[argv.indexOf(`--${n}`) + 1] : undefined);
+	const fromFile = (n) => (val(`${n}-file`) !== undefined ? fs.readFileSync(val(`${n}-file`), 'utf8') : val(n));
+	const one = (n) => (val(n) === undefined) !== (val(`${n}-file`) === undefined);
+	if (cmd === 'title' && !(val('key') && one('summary'))) usage();
+	if (cmd === 'body' && !(val('worktree') && val('key') && one('decision'))) usage();
+	if (cmd === 'open' && !(val('base') && val('head') && val('title-file') && val('body-file'))) usage();
+	if (!['title', 'body', 'open'].includes(cmd)) usage();
 	try {
-		if (cmd === 'title') {
-			if (!val('key') || val('summary') === undefined) usage();
-			process.stdout.write(`${partialTitle({ key: val('key'), summary: val('summary') })}\n`);
-		} else if (cmd === 'body') {
+		if (cmd === 'title') process.stdout.write(`${partialTitle({ key: val('key'), summary: fromFile('summary') })}\n`);
+		else if (cmd === 'body') {
 			const worktree = val('worktree');
-			if (!worktree || !val('key') || (val('decision') === undefined) === (val('decision-file') === undefined)) usage();
-			const decision = val('decision-file') !== undefined ? fs.readFileSync(val('decision-file'), 'utf8') : val('decision');
 			let base = val('base');
 			if (!base) {
 				try {
@@ -71,9 +104,19 @@ if (isMain(import.meta.url)) {
 				}
 			}
 			const progress = progressLines({ worktree: path.resolve(worktree), base: base ? `origin/${base}` : undefined });
-			process.stdout.write(partialBody({ reason: val('reason'), decision, progress }));
-		} else usage();
+			process.stdout.write(partialBody({ reason: fromFile('reason'), decision: fromFile('decision'), progress }));
+		} else {
+			const r = openPartial({
+				base: val('base'),
+				head: val('head'),
+				titleFile: val('title-file'),
+				bodyFile: val('body-file'),
+				label: val('label') ?? null,
+			});
+			console.log(JSON.stringify(r));
+		}
 	} catch (e) {
-		usage(`partial-pr: ${e.message}`);
+		console.error(`partial-pr: ${e.message}`);
+		process.exit(1);
 	}
 }

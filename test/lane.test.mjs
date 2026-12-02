@@ -145,3 +145,20 @@ test('the CLI reads the touched files from the branch on a resume, else the path
 	assert.equal(r.lane, 'web', 'a resume: the branch touched only web files');
 	assert.match(r.reason, /no touched file is under apps\/mobile \(web\/a\.ts\)/);
 });
+
+test('hints match with hyphens around them in the default mode: iOS-only, Android-specific, mobile-app', () => {
+	for (const text of ['iOS-only crash on launch', 'Android-specific bug in the list', 'The mobile-app login fails'])
+		assert.equal(classifyLane({ text, cfg: hints }).lane, 'device', text);
+	assert.equal(classifyLane({ text: 'iOS-only crash', cfg: classify }).lane, 'device');
+	assert.equal(classifyLane({ text: 'biOS firmware', cfg: hints }).lane, 'web');
+});
+
+test('a path the text names decides only device; otherwise the hints decide', () => {
+	assert.equal(classifyLane({ text: 'The iOS app login, see docs/login.md', textFiles: ['docs/login.md'], cfg: classify }).lane, 'device');
+	assert.equal(classifyLane({ text: 'plain change, see docs/login.md', textFiles: ['docs/login.md'], cfg: classify }).lane, 'web');
+	const d = classifyLane({ text: 'Change it', textFiles: ['apps/mobile/src/a.tsx'], cfg: classify });
+	assert.equal(d.lane, 'device');
+	assert.match(d.reason, /the paths the text names are all under apps\/mobile/);
+	// the branch's own files still decide web
+	assert.equal(classifyLane({ text: 'The iOS app', files: ['web/a.ts'], cfg: classify }).lane, 'web');
+});

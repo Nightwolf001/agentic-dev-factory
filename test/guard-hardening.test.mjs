@@ -920,3 +920,24 @@ test('tasks.mjs writes and report.mjs publish are refused to a factory agent in 
 	// the scheduler is not a factory role
 	assert.equal(evaluate(`node --no-warnings "${T}" unblock A-1`, { ...base, role: undefined }).deny, false);
 });
+
+test('a builder may not edit criteria.md, which only a criteria researcher writes; its other plan files are unchanged', () => {
+	const root = '/work/app';
+	const e = (run, rel) => evaluateEdit({ filePath: path.join(root, rel), root, active: true, run, home: HOME, stateDir: STATE });
+	const builder = { key: 'APP-1', role: 'builder' };
+	for (const rel of ['docs/plans/APP-1/criteria.md', 'docs/plans/APP-2/criteria.md']) {
+		const r = e(builder, rel);
+		assert.equal(r.deny, true, rel);
+		assert.match(r.reason, /criteria\.md is written only by a researcher drafting criteria/);
+	}
+	assert.equal(e(builder, 'docs/plans/APP-1/notes.md').deny, false);
+	assert.equal(e(builder, 'src/criteria.md').deny, false);
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'criteria' }, 'docs/plans/APP-1/criteria.md').deny, false);
+	// partial-pr.mjs open runs gh pr create where no hook sees it: the scheduler's; title and body only print
+	const P = `${PLUGIN}/scripts/partial-pr.mjs`;
+	denied(`node "${P}" open --base main --head b --title-file t --body-file b`);
+	denied(`node --no-warnings "${P}" open --base main --head b --title-file t --body-file b`);
+	allowed(`node "${P}" title --key APP-1 --summary-file s`);
+	// a session with no run (the owner's) is unaffected
+	assert.equal(evaluateEdit({ filePath: path.join(root, 'docs/plans/APP-1/criteria.md'), root, home: HOME, stateDir: STATE }).deny, false);
+});

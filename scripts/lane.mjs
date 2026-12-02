@@ -8,8 +8,9 @@
 // mobile.hints entry in the labels or the text means device. `classify` takes the first signal that decides:
 //   1. the task's QA cases (.devfactory/qa/cases/<KEY>/, dev-factory/qa/cases/<KEY>/): a Maestro flow (appId, launchApp) is
 //      device; a Playwright case (.spec.ts, goto, openLink, url:) is web; api and worker cases say nothing
-//   2. the touched files (the branch's diff from origin/<base> on a resume, else the paths the text names): all under
-//      mobile.appDir is device, none is web, a mix says nothing
+//   2. the touched files (the branch's diff from origin/<base> on a resume): all under mobile.appDir is device, none is web, a mix
+//      says nothing. On a fresh run the paths the text names (textFiles) can only say device (all under mobile.appDir): a text
+//      that names docs/login.md says nothing about the lane
 //   3. the text and labels: a hint counts unless not, no, without or except comes within the five words before it; "web only"
 //      in the text is web
 //   4. otherwise web
@@ -21,7 +22,8 @@ import { isMain } from './is-main.mjs';
 import { pathsIn } from './stack-lib.mjs';
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const hintRe = (h) => new RegExp(`(?<![\\w-])${escape(h)}(?![\\w-])`, 'gi');
+// a hint as whole words: a hyphen may join it to the next word (iOS-only, Android-specific) or stand for its space (mobile-app)
+const hintRe = (h) => new RegExp(`(?<!\\w)${escape(h).trim().replace(/\s+/g, '[\\s-]+')}(?!\\w)`, 'gi');
 const NEGATION = /^(not|no|without|except)$/i;
 
 function hintIn(where, hint) {
@@ -54,18 +56,18 @@ function caseSignal(cases) {
 	return null;
 }
 
-function fileSignal(files, appDir) {
+function fileSignal(files, appDir, { what = 'the touched files are', none = 'no touched file is', deviceOnly = false } = {}) {
 	const list = (Array.isArray(files) ? files : []).map((f) => String(f).replace(/^\.\//, '')).filter(Boolean);
 	if (!list.length) return null;
 	const dir = String(appDir).replace(/^\.\//, '').replace(/\/+$/, '');
 	const under = list.filter((f) => f === dir || f.startsWith(`${dir}/`));
 	const shown = (xs) => xs.slice(0, 3).join(', ') + (xs.length > 3 ? ', …' : '');
-	if (under.length === list.length) return { lane: 'device', reason: `the touched files are all under ${dir} (${shown(list)})` };
-	if (under.length === 0) return { lane: 'web', reason: `no touched file is under ${dir} (${shown(list)})` };
+	if (under.length === list.length) return { lane: 'device', reason: `${what} all under ${dir} (${shown(list)})` };
+	if (under.length === 0 && !deviceOnly) return { lane: 'web', reason: `${none} under ${dir} (${shown(list)})` };
 	return null;
 }
 
-export function classifyLane({ text = '', labels = [], cases = [], files = [], cfg } = {}) {
+export function classifyLane({ text = '', labels = [], cases = [], files = [], textFiles = [], cfg } = {}) {
 	const appDir = cfg ? get('mobile.appDir', { config: cfg }) : null;
 	if (!appDir) return { lane: 'web', reason: 'no mobile.appDir' };
 	const hints = (cfg ? get('mobile.hints', { config: cfg }) : null) ?? [];
@@ -80,7 +82,7 @@ export function classifyLane({ text = '', labels = [], cases = [], files = [], c
 	}
 	const fromCases = caseSignal(cases);
 	if (fromCases) return fromCases;
-	const fromFiles = fileSignal(files, appDir);
+	const fromFiles = fileSignal(files, appDir) ?? fileSignal(textFiles, appDir, { what: 'the paths the text names are', deviceOnly: true });
 	if (fromFiles) return fromFiles;
 	if (/(?<![\w-])web[- ]only(?![\w-])/i.test(String(text ?? ''))) return { lane: 'web', reason: 'text says web only' };
 	for (const h of hints) {
@@ -150,7 +152,8 @@ if (isMain(import.meta.url)) {
 			text,
 			labels,
 			cases: readCases(worktree, run?.key),
-			files: touched.length ? touched : pathsIn(text),
+			files: touched,
+			textFiles: touched.length ? [] : pathsIn(text),
 			cfg: load(),
 		});
 		if (argv.includes('--record') && run) {

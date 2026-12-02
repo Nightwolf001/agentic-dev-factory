@@ -21,6 +21,8 @@
 //   qa.mjs ticket lint --file F [--strict true]   exit 1 and list what the issue description lacks
 //          [--criteria-file C]                   accept docs/plans/<KEY>/criteria.md (ASSUMED: and QUESTIONS:) in place of the
 //                                                description's criteria; refused unless tasks.missingCriteria is propose or assume
+//   qa.mjs ticket criteria --file C [--confirm-label L]   {assumed, questions, complete, decisions}: a criteria file parsed (items
+//                                                cut to fit), with the run.json decisions the assume path records
 //   qa.mjs ticket base --file F                   {"base": "<branch>"} from a "Base branch:" line, or null
 //   qa.mjs ticket blocked-by --file F             {"blockedBy": ["KEY", ...]} from a "Blocked by" line or section
 //   qa.mjs ticket remote --file F                 {"remote": {"env", "account"}} from a "Remote-QA:" line, or null
@@ -45,7 +47,7 @@ import { ProbeError, probe as sendProbe } from '../scripts/probe-lib.mjs';
 import { redactText } from '../scripts/scrub-lib.mjs';
 import { learningRequired, lintLearnings, parseLearnings } from '../scripts/learnings-lib.mjs';
 import { checkPromotion } from '../scripts/promote-lib.mjs';
-import { criteriaFrom, lintTicket, parseRemoteQa } from '../scripts/ticket-lib.mjs';
+import { criteriaFrom, lintTicket, parseCriteria, parseRemoteQa } from '../scripts/ticket-lib.mjs';
 import { normaliseRef, parseBlockedBy } from '../scripts/sources/common.mjs';
 import { parseBase, validName } from '../scripts/worktree.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
@@ -1270,6 +1272,20 @@ async function main() {
 					result = { base: parseBase(fs.readFileSync(a.file, 'utf8')) };
 					break;
 				}
+				if (a._[0] === 'criteria' && a.file) {
+					// read-only: docs/plans/<KEY>/criteria.md parsed, and the run.json decisions the assume path records for it
+					const c = parseCriteria(fs.readFileSync(a.file, 'utf8'));
+					const label = a['confirm-label'] ?? 'tasks.confirmLabel';
+					result = {
+						...c,
+						decisions: c.assumed.map((item) => ({
+							option: `Assumed criterion: ${item}`,
+							why: 'the task had no acceptance criteria (tasks.missingCriteria assume)',
+							followup: `a person confirms or corrects it and removes the ${label} label`,
+						})),
+					};
+					break;
+				}
 				if (a._[0] === 'remote' && a.file) {
 					result = { remote: parseRemoteQa(fs.readFileSync(a.file, 'utf8')) };
 					break;
@@ -1284,7 +1300,7 @@ async function main() {
 				}
 				if (a._[0] !== 'lint' || !a.file)
 					throw new QaError(
-						'usage: qa.mjs ticket lint --file F [--strict true] [--criteria-file C] | ticket base --file F | ticket remote --file F | ticket blocked-by --file F',
+						'usage: qa.mjs ticket lint --file F [--strict true] [--criteria-file C] | ticket criteria --file C | ticket base --file F | ticket remote --file F | ticket blocked-by --file F',
 					);
 				const text = fs.readFileSync(a.file, 'utf8');
 				// A criteria file stands in for the description's criteria only when the owner chose tasks.missingCriteria propose or
