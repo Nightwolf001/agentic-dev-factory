@@ -10,10 +10,19 @@
 //                                                                    prints an Atlassian Document with real mention nodes
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
 //   comment.mjs fix --file COMMENTS.json [--pr-open true]            the fix request on the ticket, or null
+//   comment.mjs status --file COMMENTS.json --key K --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
+//                      [--format text|html] [--repo-url URL] [--task-url URL]
+//                                                                    the run's status comment (scripts/status-lib.mjs) for a tracker
+//                                                                    written through an MCP server: {action: create|edit, id, body},
+//                                                                    the body linked (PRs and heads to --repo-url, keys to --task-url
+//                                                                    with {key}) and in the chosen format. Comments need editId to be
+//                                                                    edited
+//   comment.mjs phases --file COMMENTS.json                          every phase on the task, oldest first: [{text, runId, commentId}]
 import fs from 'node:fs';
 import { get, load } from './config.mjs';
-import { compose, composeAdf, composeHtml, findFixRequest, findReplies } from './comment-lib.mjs';
+import { compose, composeAdf, composeHtml, findFixRequest, findReplies, linkify, renderHtml } from './comment-lib.mjs';
 import { isMain } from './is-main.mjs';
+import { SECTIONS, phaseHistory, updateStatus } from './status-lib.mjs';
 
 // compose reads its options by name: a token that starts with -- at a name position is an option name, and the token after a known
 // name is its value, taken as it is whatever it looks like, so a reason that quotes a flag ("--format=html") is plain text. An unknown
@@ -122,7 +131,20 @@ if (isMain(import.meta.url)) {
 					2,
 				),
 			);
-		} else throw new Error('usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix (see the header of this file)');
+		} else if (cmd === 'status') {
+			const [file, key, runId, phase] = ['file', 'key', 'run', 'phase'].map(val);
+			if (![file, key, runId, phase].every((v) => typeof v === 'string' && v && !v.startsWith('--')))
+				throw new Error('status needs --file, --key, --run and --phase');
+			const format = val('format') ?? 'text';
+			if (format !== 'text' && format !== 'html') throw new Error('--format must be text or html');
+			const sections = {};
+			for (const s of SECTIONS) if (typeof val(`${s}-file`) === 'string') sections[s] = fs.readFileSync(val(`${s}-file`), 'utf8');
+			const next = updateStatus(JSON.parse(fs.readFileSync(file, 'utf8')), { key, runId, phase, sections });
+			const linked = linkify(next.body, { repoUrl: val('repo-url'), taskUrl: val('task-url'), key });
+			console.log(JSON.stringify({ action: next.action, id: next.id, body: format === 'html' ? renderHtml(linked) : linked }));
+		} else if (cmd === 'phases') {
+			console.log(JSON.stringify(phaseHistory(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
+		} else throw new Error('usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases (see the header of this file)');
 	} catch (e) {
 		console.error(`comment: ${e.message}`);
 		process.exit(1);

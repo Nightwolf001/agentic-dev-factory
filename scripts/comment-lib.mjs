@@ -210,6 +210,157 @@ export function composeHtml({ kind, text, ask = '', progress = [], detail = '', 
 	return render(f.ask, f.items);
 }
 
+// ---- longer comments: the run's status comment (scripts/status-lib.mjs) ----
+
+const FENCE = /^\s*```/;
+const IS_MARKER_LINE = /^\s*\[dev-factory\]/i;
+// inline code and markdown links are left as they are by everything below
+const CODE_OR_LINK = /(`[^`\n]+`|\[[^\]\n]*\]\([^)\s]*\))/;
+
+// Each line outside fenced blocks (and not skipped), split into plain parts and inline code or link parts: fn(part) and
+// other(part) give the new part
+function eachPlainPart(text, fn, { other = (part) => part, skipLine = () => false } = {}) {
+	let fenced = false;
+	return String(text ?? '')
+		.split('\n')
+		.map((line) => {
+			if (FENCE.test(line)) {
+				fenced = !fenced;
+				return line;
+			}
+			if (fenced || skipLine(line)) return line;
+			return line
+				.split(CODE_OR_LINK)
+				.map((part, i) => (i % 2 ? other(part) : fn(part)))
+				.join('');
+		})
+		.join('\n');
+}
+
+// A bare @name shown as code, outside fenced blocks, inline code and links, so a longer comment pings nobody either
+export const quietMentions = (text) => eachPlainPart(text, quietText);
+
+// Only an https address without spaces, brackets or quotes is ever used as a link base
+const SAFE_URL = /^https:\/\/[^\s()[\]<>"'`#]+$/;
+
+// PR numbers, commit heads and task keys as links. "#12" and "PR #12" link the pull request, head=<7-40 hex> and an inline code
+// span that is only 7-40 hex link the commit (repoUrl), and task keys link the task (taskUrl, with {key} where the key goes; with
+// `key` given, only keys with its prefix, so UTF-8 is not a task). The marker line, fenced blocks, inline code and existing links
+// are left as they are, so linking twice changes nothing and resume still reads the marker line.
+export function linkify(text, { repoUrl = null, taskUrl = null, key = null } = {}) {
+	const repo = typeof repoUrl === 'string' && SAFE_URL.test(repoUrl) ? repoUrl.replace(/\/+$/, '') : null;
+	const task = typeof taskUrl === 'string' && taskUrl.includes('{key}') && SAFE_URL.test(taskUrl.replace(/\{key\}/g, 'X-1')) ? taskUrl : null;
+	if (!repo && !task) return String(text ?? '');
+	const prefix = /^([A-Za-z][A-Za-z0-9]*)-\d+$/.exec(String(key ?? ''))?.[1];
+	const keyRe = prefix ? `${prefix.replace(/[^A-Za-z0-9]/g, '')}-\\d+` : '[A-Z][A-Z0-9]+-\\d+';
+	const alts = [];
+	if (repo) alts.push(String.raw`(?<![\w&/#[])#(?<pr>\d+)\b`, String.raw`(?<=\bhead=)(?<head>[0-9a-f]{7,40})\b`);
+	if (task) alts.push(`(?<![\\w/#[-])(?<key>${keyRe})(?![\\w-])`);
+	const re = new RegExp(alts.join('|'), 'g');
+	const plain = (part) =>
+		part.replace(re, (m, ...args) => {
+			const g = args.at(-1);
+			if (g.pr) return `[#${g.pr}](${repo}/pull/${g.pr})`;
+			if (g.head) return `[${g.head}](${repo}/commit/${g.head})`;
+			if (g.key) return `[${g.key}](${task.replace(/\{key\}/g, g.key)})`;
+			return m;
+		});
+	const code = (part) => {
+		const hex = /^`([0-9a-f]{7,40})`$/.exec(part);
+		return hex && repo ? `[${part}](${repo}/commit/${hex[1]})` : part;
+	};
+	return eachPlainPart(text, plain, { other: code, skipLine: (line) => IS_MARKER_LINE.test(line) });
+}
+
+// Inline markdown to HTML: code spans, [text](https://...) links and **bold**; everything else escaped
+function inlineHtml(t) {
+	const re = /`([^`\n]+)`|\[((?:`[^`\n]+`|[^\]\n])+)\]\((https:\/\/[^)\s]+)\)|\*\*([^*\n]+)\*\*/g;
+	let out = '';
+	let at = 0;
+	for (const m of String(t).matchAll(re)) {
+		out += escapeHtml(t.slice(at, m.index));
+		if (m[1] !== undefined) out += `<code>${escapeHtml(m[1])}</code>`;
+		else if (m[2] !== undefined) out += `<a href="${escapeHtml(m[3])}">${inlineHtml(m[2])}</a>`;
+		else out += `<strong>${escapeHtml(m[4])}</strong>`;
+		at = m.index + m[0].length;
+	}
+	return out + escapeHtml(t.slice(at));
+}
+
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const cells = (line) =>
+	line
+		.trim()
+		.replace(/^\|/, '')
+		.replace(/\|$/, '')
+		.split('|')
+		.map((c) => c.trim());
+
+// A longer comment's markdown as HTML, for an MCP server whose comment tool takes HTML: headings, paragraphs (a line break inside one
+// is <br>), "-" lists, pipe tables, fenced blocks, inline code, https links and bold. Anything else is escaped, so a tag in a section
+// is text. The marker line is a plain <p> of its own and stays last, so it reads back exactly as written.
+export function renderHtml(markdown) {
+	const lines = String(markdown ?? '')
+		.replace(/\r\n/g, '\n')
+		.split('\n');
+	while (lines.length && !lines.at(-1).trim()) lines.pop();
+	const marker = lines.length && IS_MARKER_LINE.test(lines.at(-1)) ? lines.pop().trim() : null;
+	const out = [];
+	const unescapeHeading = (l) => l.replace(/^\\(?=\s*#)/, '');
+	for (let i = 0; i < lines.length; ) {
+		const line = lines[i];
+		if (!line.trim()) {
+			i++;
+			continue;
+		}
+		if (FENCE.test(line)) {
+			const body = [];
+			i++;
+			while (i < lines.length && !FENCE.test(lines[i])) body.push(lines[i++]);
+			i++; // the closing fence
+			out.push(`<pre><code>${escapeHtml(body.join('\n'))}</code></pre>`);
+			continue;
+		}
+		const h = /^(#{1,6})\s+(.+)$/.exec(line);
+		if (h) {
+			out.push(`<h${h[1].length}>${inlineHtml(h[2].trim())}</h${h[1].length}>`);
+			i++;
+			continue;
+		}
+		if (/^\s*\|/.test(line) && TABLE_SEPARATOR.test(lines[i + 1] ?? '')) {
+			const head = cells(line);
+			i += 2;
+			const rows = [];
+			while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(cells(lines[i++]));
+			out.push(
+				`<table><thead><tr>${head.map((c) => `<th>${inlineHtml(c)}</th>`).join('')}</tr></thead><tbody>${rows
+					.map((r) => `<tr>${r.map((c) => `<td>${inlineHtml(c)}</td>`).join('')}</tr>`)
+					.join('')}</tbody></table>`,
+			);
+			continue;
+		}
+		if (/^\s*[-*]\s+/.test(line)) {
+			const items = [];
+			while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*]\s+/, ''));
+			out.push(`<ul>${items.map((t) => `<li>${inlineHtml(t)}</li>`).join('')}</ul>`);
+			continue;
+		}
+		const para = [];
+		while (
+			i < lines.length &&
+			lines[i].trim() &&
+			!FENCE.test(lines[i]) &&
+			!/^(#{1,6})\s+/.test(lines[i]) &&
+			!/^\s*[-*]\s+/.test(lines[i]) &&
+			!(/^\s*\|/.test(lines[i]) && TABLE_SEPARATOR.test(lines[i + 1] ?? ''))
+		)
+			para.push(inlineHtml(unescapeHeading(lines[i++])));
+		out.push(`<p>${para.join('<br>')}</p>`);
+	}
+	if (marker) out.push(`<p>${escapeHtml(marker)}</p>`);
+	return out.join('');
+}
+
 // ---- reading comments back ----
 
 // The factory's marker on a comment: the last line that starts with it. -> { name, rest, key } or null.

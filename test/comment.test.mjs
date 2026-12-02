@@ -15,11 +15,14 @@ import {
 	findFixRequest,
 	findReplies,
 	isFixLine,
+	linkify,
 	markerLine,
 	markerOf,
 	paragraph,
+	renderHtml,
 	tagLine,
 } from '../scripts/comment-lib.mjs';
+import { parseStatus, statusBody } from '../scripts/status-lib.mjs';
 
 test('a comment is a tag line, one short paragraph and a marker line that is always last', () => {
 	const c = compose({
@@ -553,4 +556,133 @@ test('compose and compose-adf read the ask from --ask-file, verbatim', () => {
 	const bothAdf = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask', 'x', '--ask-file', file);
 	assert.equal(bothAdf.status, 1);
 	assert.equal(run('compose', '--kind', 'question', '--text', 'stuck', '--ask-file', path.join(dir, 'nope.txt')).status, 1);
+});
+
+// ---- the status comment: links, HTML, and the status and phases commands ----
+
+const REPO = 'https://github.com/o/r';
+const TASK = 'https://example.atlassian.net/browse/{key}';
+
+test('linkify links PRs, heads and keys', () => {
+	const t = 'PR #12 is open; see #13, head=abc1234 and `deadbeefcafe`, for APP-7 (not UTF-8).';
+	const once = linkify(t, { repoUrl: REPO, taskUrl: TASK, key: 'APP-1' });
+	assert.equal(
+		once,
+		'PR [#12](https://github.com/o/r/pull/12) is open; see [#13](https://github.com/o/r/pull/13), head=[abc1234](https://github.com/o/r/commit/abc1234) and [`deadbeefcafe`](https://github.com/o/r/commit/deadbeefcafe), for [APP-7](https://example.atlassian.net/browse/APP-7) (not UTF-8).',
+	);
+	assert.equal(linkify(once, { repoUrl: REPO, taskUrl: TASK, key: 'APP-1' }), once, 'a text already linked is left as it is');
+	assert.equal(linkify('```\nhead=abc1234 #12\n```', { repoUrl: REPO }), '```\nhead=abc1234 #12\n```', 'a fenced block is left alone');
+	assert.equal(
+		linkify('x #12\n[dev-factory] phase: ship done run=1 head=abc1234', { repoUrl: REPO }),
+		'x [#12](https://github.com/o/r/pull/12)\n[dev-factory] phase: ship done run=1 head=abc1234',
+		'the marker line stays as resume reads it',
+	);
+});
+
+test('linkify leaves a non-https base alone', () => {
+	const t = 'PR #12 head=abc1234 APP-7';
+	assert.equal(linkify(t, { repoUrl: 'http://github.com/o/r', taskUrl: 'javascript:alert(1)/{key}' }), t);
+	assert.equal(linkify(t, {}), t);
+	assert.equal(linkify(t, { repoUrl: 'https://github.com/o/r) [x](https://evil' }), t, 'a base with a space or a bracket is not used');
+});
+
+test('renderHtml renders a table and a fenced block and escapes script tags', () => {
+	const md = [
+		'### Coverage',
+		'| file | lines |',
+		'| --- | ---: |',
+		'| `a.ts` | 81% |',
+		'',
+		'```',
+		'<script>alert(1)</script>',
+		'```',
+		'',
+		'- one <b>',
+		'- [two](https://x.test/a?b=1&c=2)',
+		'',
+		'plain <script>x</script> and [bad](javascript:alert(1))',
+	].join('\n');
+	const html = renderHtml(md);
+	assert.match(html, /<h3>Coverage<\/h3>/);
+	assert.match(
+		html,
+		/<table><thead><tr><th>file<\/th><th>lines<\/th><\/tr><\/thead><tbody><tr><td><code>a\.ts<\/code><\/td><td>81%<\/td><\/tr><\/tbody><\/table>/,
+	);
+	assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/code><\/pre>/);
+	assert.match(html, /<ul><li>one &lt;b&gt;<\/li><li><a href="https:\/\/x\.test\/a\?b=1&amp;c=2">two<\/a><\/li><\/ul>/);
+	assert.doesNotMatch(html, /<script>/);
+	assert.doesNotMatch(html, /href="javascript/);
+});
+
+test('renderHtml keeps the marker line last and plain', () => {
+	const body = linkify(
+		statusBody({ key: 'APP-1', runId: '17', phases: [{ text: 'ship done head=abc1234' }], sections: { summary: '**bold** PR #3' } }),
+		{ repoUrl: REPO, taskUrl: TASK, key: 'APP-1' },
+	);
+	const html = renderHtml(body);
+	assert.ok(html.endsWith('<p>[dev-factory] phase: ship done run=17 head=abc1234</p>'), html);
+	assert.match(html, /^<p><strong>dev-factory run 17<\/strong> <a href="https:\/\/example\.atlassian\.net\/browse\/APP-1">APP-1<\/a><\/p>/);
+	assert.equal(parseStatus(body).key, 'APP-1', 'a linked key still reads back as the key');
+	assert.deepEqual(parseStatus(body).phases, [{ text: 'ship done head=abc1234' }], 'a linked head reads back plain');
+});
+
+test('a bare @name in a section or a phase is shown as code, so the status comment pings nobody', () => {
+	const body = statusBody({
+		key: 'APP-1',
+		runId: '1',
+		phases: [{ text: 'build done by @bot' }],
+		sections: { summary: 'Bump @types/node\n```\n@x\n```' },
+	});
+	assert.match(body, /Bump `@types\/node`/);
+	assert.match(body, /```\n@x\n```/, 'inside a fenced block a mention pings nobody and is left alone');
+	assert.match(body, /- phase: build done by `@bot`/);
+});
+
+test('comment.mjs status prints create, then edit for the same run', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cs-'));
+	const f = path.join(dir, 'c.json');
+	fs.writeFileSync(f, '[]');
+	const one = run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'claim started');
+	assert.equal(one.status, 0, one.stderr);
+	const a = JSON.parse(one.stdout);
+	assert.equal(a.action, 'create');
+	assert.equal(a.id, null);
+	fs.writeFileSync(f, JSON.stringify([{ id: '10', editId: '10', author: 'f', created: 't', body: a.body }]));
+	const s = path.join(dir, 's.md');
+	fs.writeFileSync(s, 'Built in PR #4.');
+	const two = JSON.parse(
+		run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'build done head=abc1234', '--summary-file', s, '--repo-url', REPO)
+			.stdout,
+	);
+	assert.equal(two.action, 'edit');
+	assert.equal(two.id, '10');
+	assert.match(two.body, /Built in PR \[#4\]\(https:\/\/github\.com\/o\/r\/pull\/4\)\./);
+	assert.match(two.body, /\[dev-factory\] phase: build done run=17 head=abc1234$/);
+	const html = JSON.parse(run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'qa done', '--format', 'html').stdout);
+	assert.ok(html.body.startsWith('<p><strong>dev-factory run 17</strong> APP-1</p>'), html.body);
+	assert.equal(run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'x', '--format', 'adf').status, 1);
+	assert.equal(run('status', '--file', f, '--key', 'APP-1', '--phase', 'x').status, 1, 'a status needs --run');
+});
+
+test('comment.mjs phases lists resume started lines from a status comment', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-cp-')), 'c.json');
+	const body = statusBody({ key: 'APP-1', runId: '20', phases: [{ text: 'claim started' }, { text: 'resume started (budget) head=abc1234' }] });
+	fs.writeFileSync(
+		f,
+		JSON.stringify([
+			{ id: 'a', author: 'f', created: 't1', body: '[dev-factory] phase: resume started run=19 head=bbbbbbb' },
+			{ id: 'b', author: 'f', created: 't2', body },
+		]),
+	);
+	const h = JSON.parse(spawnSync(process.execPath, [bin, 'phases', '--file', f], { encoding: 'utf8' }).stdout);
+	assert.deepEqual(
+		h.filter((p) => p.text.startsWith('resume started')).map((p) => [p.text, p.runId, p.commentId]),
+		[
+			['resume started run=19 head=bbbbbbb', '19', 'a'],
+			['resume started (budget) head=abc1234', '20', 'b'],
+		],
+	);
 });

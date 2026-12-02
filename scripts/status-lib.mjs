@@ -17,7 +17,7 @@
 // The comment is edited only while it is the newest comment on the task. Once a person has written after it (an answer, a fix
 // request), the next phase is a new comment that carries the run's phases forward, so the factory is seen to speak after the person
 // and findReplies and findFixRequest read the order of events as they always did.
-import { defang, markerLine, markerOf } from './comment-lib.mjs';
+import { defang, markerLine, markerOf, quietMentions } from './comment-lib.mjs';
 
 export const MAX_SECTION = 6000;
 export const MAX_PHASES = 50;
@@ -32,7 +32,8 @@ const LOOKS_LIKE_HEADING = /^(\s*#{1,6}\s*(?:phases|summary|coverage|evidence)\s
 const LINK = /\[([^\]\n]+)\]\(https:\/\/[^)\s]+\)/g;
 
 const oneLine = (t) => defang(t).replace(/\s+/g, ' ').trim();
-const phaseText = (t) => oneLine(t).replace(LINK, '$1').slice(0, MAX_PHASE_TEXT);
+// a phase line reads back without the links linkify put in it, and a bare @name in it pings nobody
+const phaseText = (t) => quietMentions(oneLine(t).replace(LINK, '$1')).slice(0, MAX_PHASE_TEXT);
 
 // run=<id> goes after the phase name, its state and any notes in parentheses, before the first name=value (head=...), as the
 // standalone phase comments have always been written; a text that already names a run keeps it
@@ -46,7 +47,7 @@ export function withRun(text, runId) {
 }
 
 function sectionText(text) {
-	const lines = defang(String(text ?? '').replace(/\r\n/g, '\n'))
+	const lines = quietMentions(defang(String(text ?? '').replace(/\r\n/g, '\n')))
 		.split('\n')
 		.map((l) => (LOOKS_LIKE_HEADING.test(l) ? `\\${l}` : l));
 	let t = lines.join('\n').trim();
@@ -100,7 +101,7 @@ export function parseStatus(body) {
 		.replace(/\r\n/g, '\n')
 		.trim()
 		.split('\n');
-	const first = FIRST.exec(lines[0] ?? '');
+	const first = FIRST.exec((lines[0] ?? '').replace(LINK, '$1'));
 	if (!first || lines.length < 2) return null;
 	const marker = markerOf(lines.at(-1));
 	if (!marker || marker.name !== 'phase' || !/^\s*\[dev-factory\]/i.test(lines.at(-1))) return null;
