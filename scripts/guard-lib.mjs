@@ -5,7 +5,9 @@
 // the builder has no task-tracker or GitHub tools, the scheduler holds the credentials, and the scheduler merges only through
 // automerge.mjs, which a factory agent is refused (gh pr merge stays denied for everyone).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
 	LIMITS,
 	Unjudgeable,
@@ -1438,7 +1440,43 @@ const inOwnProjectCases = (rel, key) => !!key && !rel.split('/').includes('..') 
 
 // Edit, Write and MultiEdit. Vocabulary applies to everyone editing dev-factory/; path protection only inside a factory run.
 // ctx (home, stateDir, env) overrides where the machine's own folders are, for tests.
-export function evaluateEdit({ filePath, text = '', root, active = false, run = null, ...ctx }) {
+// The folder this guard runs from: the plugin that runs the pass, whatever CLAUDE_PLUGIN_ROOT says.
+const GUARD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP_DIRS = [os.tmpdir(), '/tmp', '/private/tmp'];
+const lowerUnder = (p, dir) => !!dir && p.toLowerCase().startsWith(`${dir.toLowerCase().replace(/\/+$/, '')}/`);
+
+// A path in the system temp folder that is scratch: not inside a checkout or a run's worktree that happens to live there too.
+function tempScratch(p, tmpDirs) {
+	const tmp = tmpDirs.flatMap((t) => [t, realPath(path.resolve(t))]).find((t) => lowerUnder(p, t));
+	if (!tmp) return false;
+	const top = tmp.replace(/\/+$/, '').toLowerCase();
+	for (let dir = path.posix.dirname(p); dir.toLowerCase() !== top && lowerUnder(dir, top); dir = path.posix.dirname(dir))
+		if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, '.dev-factory', 'run.json'))) return false;
+	return true;
+}
+
+// Where a run may write at all: its own worktree, or scratch in the system temp folder, judged on the path as written and as it
+// resolves, so a link inside the worktree that leads into another worktree or the main checkout is refused. The live plugin is
+// refused for every role, also when it sits beside the worktree (loaded with --plugin-dir from a checkout). -> a verdict or null.
+function outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs }) {
+	const realRoot = root ? realPath(root) : null;
+	const own = (p) => lowerUnder(p, root) || lowerUnder(p, realRoot);
+	for (const plugin of [pluginRoot, GUARD_ROOT]) {
+		if (!plugin) continue;
+		const pluginReal = realPath(path.resolve(plugin));
+		// a worktree that lives inside the plugin's folder is still the run's own
+		const worktreeInside = lowerUnder(realRoot ?? '', pluginReal) || lowerUnder(root ?? '', plugin);
+		for (const p of [abs, real])
+			if ((lowerUnder(p, plugin) || lowerUnder(p, pluginReal)) && !(worktreeInside && own(abs) && own(real)))
+				return { deny: true, reason: `dev-factory guard: ${rel} is in the plugin that runs this pass; a ${run.role} does not edit it` };
+	}
+	for (const p of [abs, real])
+		if (!own(p) && !tempScratch(p, tmpDirs))
+			return { deny: true, reason: `dev-factory guard: ${rel} is outside this run's worktree (${root}); a run edits only its own worktree` };
+	return null;
+}
+
+export function evaluateEdit({ filePath, text = '', root, active = false, run = null, pluginRoot = PLUGIN_ROOT, tmpDirs = TMP_DIRS, ...ctx }) {
 	if (typeof filePath !== 'string' || !filePath) return { deny: false };
 	const rel = normalize(filePath, root);
 	if ((/^dev-factory\//.test(rel) || (run?.role === 'improver' && run.factoryPrefix === '')) && FORBIDDEN.test(text)) {
@@ -1465,6 +1503,10 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	// run state or a factory file of some other worktree, named by its absolute path
 	if (!abs.startsWith(`${root}/`) && runStatePlace(real))
 		return { deny: true, reason: `dev-factory guard: ${rel} is run state or a factory file of another worktree` };
+	if (run?.role) {
+		const outside = outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs });
+		if (outside) return outside;
+	}
 	const lowerRel = rel.toLowerCase();
 	const name = path.posix.basename(lowerRel);
 	if (

@@ -1,8 +1,11 @@
+import './isolate-state.mjs';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { evaluate, evaluateEdit, segments, stripHeredocs } from '../scripts/guard-lib.mjs';
 import { ancestorOfProtected, braceExpand, expandVars, protectedPlace, runStatePlace, runStateRoot } from '../scripts/guard-paths.mjs';
 
@@ -397,4 +400,117 @@ test('a method or body field behind the boolean -i on gh api is a write', () => 
 
 test('quoted and escaped gh subcommands are judged as the shell reads them', () => {
 	for (const c of ["gh 'pr' merge 1", 'gh "pr" merge 1', 'gh p\\r merge 1', "gh pr 'merge' 1"]) denied(c);
+});
+
+// ---- Hook payloads, fed to the real hook scripts as Claude Code runs them: a session in `repo`, two ticket worktrees beside it ----
+
+const SCRIPTS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+const PLUGIN = path.resolve(SCRIPTS, '..');
+const RUN_CONTEXT = path.join(SCRIPTS, 'run-context.mjs');
+const BUILDER = 'dev-factory:factory-builder';
+
+function fixture(role = 'builder') {
+	const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-')));
+	const repo = path.join(dir, 'repo');
+	// a main checkout is a git checkout
+	fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+	const env = { ...process.env, DF_STATE_DIR: path.join(dir, 'state'), DF_ACTIVE: '1' };
+	const worktree = (key) => {
+		const w = path.join(dir, '.worktrees', key);
+		fs.mkdirSync(path.join(w, '.dev-factory'), { recursive: true });
+		fs.mkdirSync(path.join(w, 'src'), { recursive: true });
+		fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key, role, branch: `feat/${key}` }));
+		return w;
+	};
+	return { dir, repo, env, one: worktree('APP-1'), two: worktree('APP-2') };
+}
+
+const hook = (script, env, evt) => spawnSync(process.execPath, [path.join(SCRIPTS, script)], { input: JSON.stringify(evt), env, encoding: 'utf8' });
+const who = (agent_type, agent_id) => ({ agent_type, agent_id });
+const bashHook = (env, cwd, w, command) => hook('guard-bash.mjs', env, { cwd, tool_input: { command }, ...w });
+const writeHook = (env, cwd, w, file) =>
+	hook('edit-guard.mjs', env, { cwd, tool_name: 'Write', tool_input: { file_path: file, content: 'x' }, ...w });
+// a factory agent bound to APP-1, as its first command binds it
+function bound(f, type = BUILDER, id = 'b1') {
+	const w = who(type, id);
+	const r = bashHook(f.env, f.repo, w, `node "${RUN_CONTEXT}" bind --worktree ${f.one}`);
+	assert.equal(r.status, 0, r.stderr);
+	return w;
+}
+
+test('a bound builder writes only inside its own worktree: not another ticket, not the main checkout, not through a link', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'src', 'a.js')]) {
+		const r = writeHook(f.env, f.repo, b, file);
+		assert.equal(r.status, 2, file);
+		assert.match(r.stderr, /outside this run's worktree/, file);
+	}
+	// a link inside its own worktree that leads into another worktree is that other worktree
+	fs.symlinkSync(path.join(f.two, 'src'), path.join(f.one, 'other'));
+	const viaLink = writeHook(f.env, f.repo, b, path.join(f.one, 'other', 'a.js'));
+	assert.equal(viaLink.status, 2, viaLink.stderr);
+	assert.match(viaLink.stderr, /outside this run's worktree/);
+	// so is a link in the temp folder that leads there, and a checkout or a run that happens to sit in the temp folder
+	const tmpLink = path.join(f.dir, 'l');
+	fs.symlinkSync(path.join(f.two, 'src'), tmpLink);
+	assert.equal(writeHook(f.env, f.repo, b, path.join(tmpLink, 'a.js')).status, 2);
+	assert.equal(writeHook(f.env, f.repo, b, path.join(f.repo, 'a.js')).status, 2);
+});
+
+test('a bound builder still writes its own files and the system temp folder', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const file of [
+		path.join(f.one, 'src', 'a.js'),
+		path.join(f.one, '.dev-factory', 'build.done'),
+		path.join(os.tmpdir(), 'df-scratch', 'notes.md'),
+		path.join(f.dir, 'scratch', 'notes.md'),
+		'/tmp/df-scratch.txt',
+		'/private/tmp/df-scratch.txt',
+	]) {
+		const r = writeHook(f.env, f.repo, b, file);
+		assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+	}
+});
+
+test('the plugin that runs the pass is refused by its own location, for every role, with its own reason', () => {
+	const f = fixture();
+	const b = bound(f);
+	// the copy this hook runs from (wherever this checkout is, an older rule may refuse it first, so only the refusal is checked)
+	assert.equal(writeHook(f.env, f.repo, b, path.join(PLUGIN, 'hooks', 'hooks.json')).status, 2);
+	// a plugin loaded with --plugin-dir from a plain folder, as Claude Code names it to the hook
+	const live = path.join(f.dir, 'plugin');
+	fs.mkdirSync(path.join(live, 'hooks'), { recursive: true });
+	const r = writeHook({ ...f.env, CLAUDE_PLUGIN_ROOT: live }, f.repo, b, path.join(live, 'hooks', 'hooks.json'));
+	assert.equal(r.status, 2, r.stderr);
+	assert.match(r.stderr, /the plugin that runs this pass/);
+	assert.doesNotMatch(r.stderr, /outside this run's worktree/);
+	// an improver whose worktree is elsewhere does not edit the live copy either, and neither does a reviewer or a researcher
+	for (const run of [
+		{ role: 'improver', key: 'APP-1', factoryPrefix: '' },
+		{ role: 'reviewer', key: 'APP-1' },
+		{ role: 'researcher', key: 'APP-1' },
+	]) {
+		const e = evaluateEdit({ filePath: path.join(live, 'scripts', 'tasks.mjs'), root: f.one, active: true, run, pluginRoot: live });
+		assert.equal(e.deny, true, run.role);
+		assert.match(e.reason, /the plugin that runs this pass/, run.role);
+	}
+	// a worktree inside the plugin's own folder (a worktree root inside the repository) is still the run's own
+	const root = path.join(live, '.worktrees', 'APP-1');
+	for (const filePath of ['src/a.js', path.join(root, 'src', 'a.js')]) {
+		const inner = evaluateEdit({ filePath, root, active: true, run: { role: 'builder', key: 'APP-1' }, pluginRoot: live });
+		assert.equal(inner.deny, false, inner.reason);
+	}
+	// with no run, the owner edits the plugin as before
+	assert.equal(evaluateEdit({ filePath: path.join(live, 'hooks', 'hooks.json'), root: f.repo, active: true, pluginRoot: live }).deny, false);
+});
+
+test('outside a run nothing changes: an interactive session or the scheduler writes where it likes', () => {
+	const f = fixture();
+	for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'src', 'a.js'), path.join(f.dir, 'elsewhere', 'a.js')]) {
+		const r = writeHook(f.env, f.repo, {}, file);
+		assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+	}
+	assert.equal(evaluateEdit({ filePath: path.join(f.two, 'src', 'a.js'), root: f.repo, active: true, run: null }).deny, false);
 });
