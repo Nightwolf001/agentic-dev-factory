@@ -177,7 +177,8 @@
 		"preCommit": null
 	},
 	"scheduler": {
-		"intervalMinutes": 5
+		"intervalMinutes": 5,
+		"wake": false
 	},
 	"usage": {
 		"enabled": true,

@@ -360,6 +360,7 @@ dev-factory config models                     # the model and effort of every op
 | `tasks.missingCriteria`     | `DF_MISSING_CRITERIA`           |
 | `caps.maxAssumed`           | `DF_MAX_ASSUMED`                |
 | `scheduler.intervalMinutes` | `DF_SCHEDULER_INTERVAL_MINUTES` |
+| `scheduler.wake`            | `DF_SCHEDULER_WAKE`             |
 | `usage.enabled`             | `DF_USAGE_ENABLED`              |
 | `usage.factoryShare`        | `DF_USAGE_SHARE`                |
 | `usage.mode`                | `DF_USAGE_MODE`                 |
@@ -468,10 +469,11 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Scheduler
 
-| Key                         | Default | What it does                                                                                                                                                                                                                                                                                                                    |
-| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scheduler.intervalMinutes` | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used. |
-| `alerts.notify`             | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                         |
+| Key                         | Default | What it does                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scheduler.intervalMinutes` | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used.                                                         |
+| `scheduler.wake`            | `false` | `true`: GitHub events (a person's comment or review, a label, an edit, a failed check suite) wake the scheduled pass before its interval is up. A wake only runs the pass early: the lock, the preflight, the caps and the usage gate all still apply, and a comment the factory wrote (it carries a `[dev-factory]` marker line) wakes nothing. See [Event wake-ups](#event-wake-ups). |
+| `alerts.notify`             | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                                                                                 |
 
 #### Git
 
@@ -916,6 +918,19 @@ In a Claude session the same thing is `/dev-factory:scheduler on|off|status`. `o
 A pass builds up to `caps.maxConcurrent` tasks at the same time (1 by default), filling every free slot with any startable task, related or not, and waiting for all of them with one `scripts/handoff.mjs wait`; it keeps at most `caps.maxOpenPrs` factory PRs open and stops a session at `caps.maxBudgetUsd` times `caps.maxConcurrent`. Two tasks may touch the same files: each has its own worktree, branch and stack, and overlap is settled at merge (a PR whose base moved under it becomes a fix item). For tasks with stacks to build side by side without waiting on the ports lock, the engine must give each stack its own address (`environment.ports`, `direct`).
 
 **One browser walk at a time.** Tasks that run at once in one session share its one Playwright server, one browser and one current tab, so one walk's navigation or `browser_close` would land on another's page. A web walk therefore takes the walk lock (`scripts/walk-lock.mjs acquire --key <KEY>`) before its first `browser_*` call and releases it (`release --key <KEY>`) after `browser_close` (`skills/qa`). At `caps.maxConcurrent` 1 there is no second walk, and the skill takes no lock at all. The lock is the directory `walk.lock` in the machine folder, made with `mkdir`; its `owner` file holds `<pid> <key> <start>`, the pid being `DF_OWNER_PID` (the pass) or else the nearest process above the command whose program (the first word of its command line) is `claude` or a path ending `/claude`, and the start that process's start time (`ps -o lstart=`). A second walk waits for it (90 seconds by default, `--timeout <seconds>`, then exit 75 with the holder; the skill calls it again until 15 minutes have passed, then blocks), so one call stays inside a Bash tool call. A lock is taken over, one process at a time, when its owner pid is no longer running, when that pid now has another start time (the system gave it to another process), or when the lock is more than two hours old; one held by its running owner never is. The owner (the same key and pid) releases it, and so does a release with the same key once the recorded owner is dead. `dev-factory cleanup` removes an abandoned lock, and with `--worktree` also one held by that run's key (from its `.dev-factory/run.json`) whatever the pid, since the pass that owns it may outlive a builder that died mid-walk. Device walks do not take it: each has its own device. The script writes to the machine folder, which the factory sandbox does not open to a command by default; if a scheduled pass shows `walk-lock.mjs` failing to write the lock, the owner adds `node *walk-lock.mjs*` to `sandbox.excludedCommands` in `settings.factory.json`, as for `open-prs.mjs`. Until then a walk above `caps.maxConcurrent` 1 blocks.
+
+### Event wake-ups
+
+Off by default (`scheduler.wake`). Without it a pass starts only on the interval. Both schedulers only poll, and the preflight (`frontier.mjs check`) is cheap and idempotent, so an event only has to wake it: the pass that starts takes the lock, runs the preflight and the usage gate exactly as a scheduled one does, and starts a paid session only when the preflight finds something new. A wake therefore never goes past `caps.maxOpenPrs`, `caps.maxConcurrent`, `caps.maxStackedPrs` or the usage limits.
+
+`dev-factory wake touch` writes the time to the wake file in the repository's state folder (`<state>/wake`). `dev-factory wake filter --event NAME --event-file F` reads a GitHub event payload and exits 0 when it should wake the pass, 20 when not (`scripts/wake.mjs`, `shouldWake`):
+
+-   `issue_comment`, `pull_request_review_comment` and `pull_request_review`: a comment or review with a `[dev-factory]` marker line is the factory's own and does not wake; anything else does (a marker a person quotes was defanged when the factory wrote it, so it still wakes).
+-   `check_suite`: only a completed suite whose conclusion is not `success`, `neutral` or `skipped`.
+-   `pull_request`, `issues`, `schedule`, `workflow_dispatch`: always. The factory acts through its owner's login, so a label or edit it made looks like a person's; that wake ends at the preflight, which has already seen it.
+-   Anything else: no wake.
+
+Nothing deletes the wake file (a delete would wake the job again).
 
 ### Run binding
 

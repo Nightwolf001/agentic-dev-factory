@@ -215,3 +215,14 @@ test('report.publish and report.command are project strings in Review and QA', (
 	assert.equal(env.scopeHint, 'project');
 	assert.deepEqual(dig(config, 'report.commandEnv'), []);
 });
+
+test('scheduler.wake is a project boolean in Runtime, off by default, with the env DF_SCHEDULER_WAKE', () => {
+	const o = catalog.options['scheduler.wake'];
+	assert.ok(o, 'scheduler.wake in settings/options.json');
+	assert.equal(o.group, 'Runtime');
+	assert.equal(o.type, 'boolean');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(o.env, 'DF_SCHEDULER_WAKE');
+	assert.equal(dig(config, 'scheduler.wake'), false);
+});

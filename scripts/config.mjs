@@ -102,6 +102,7 @@ export const ENV_OVERRIDES = {
 	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
 	'caps.maxAssumed': 'DF_MAX_ASSUMED',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
+	'scheduler.wake': 'DF_SCHEDULER_WAKE',
 	'usage.enabled': 'DF_USAGE_ENABLED',
 	'usage.factoryShare': 'DF_USAGE_SHARE',
 	'usage.mode': 'DF_USAGE_MODE',
@@ -786,6 +787,8 @@ export function validate(config, { env = process.env } = {}) {
 		)
 	)
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
+	const wake = dig(config, 'scheduler.wake');
+	if (wake !== undefined && typeof wake !== 'boolean') problems.push('scheduler.wake must be true or false');
 	const publishPartial = dig(config, 'blocked.publishPartial');
 	if (publishPartial !== undefined && typeof publishPartial !== 'boolean') problems.push('blocked.publishPartial must be true or false');
 	const partialLabel = dig(config, 'blocked.partialLabel');

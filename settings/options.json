@@ -964,6 +964,13 @@
 			"scopeHint": "project",
 			"env": "DF_SCHEDULER_INTERVAL_MINUTES"
 		},
+		"scheduler.wake": {
+			"group": "Runtime",
+			"title": "Wake the scheduled pass on GitHub events",
+			"type": "boolean",
+			"scopeHint": "project",
+			"env": "DF_SCHEDULER_WAKE"
+		},
 		"alerts.notify": {
 			"group": "Runtime",
 			"title": "Notify when a pass cannot start",
