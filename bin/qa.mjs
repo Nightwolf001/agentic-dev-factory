@@ -1055,6 +1055,17 @@ function cfg() {
 		return {};
 	}
 }
+// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra and security
+// steps without a word, so verify refuses instead of passing on the defaults.
+function cfgOrRefuse() {
+	try {
+		return loadConfig();
+	} catch (e) {
+		throw new QaError(
+			`verify cannot read the settings (${e?.message ?? e}), so the data, infra and security steps cannot be known; fix the file and run it again`,
+		);
+	}
+}
 const scrubPatterns = () => cfg().telemetry?.scrubPatterns ?? [];
 // every value of an option that may repeat (--header A --header B)
 const multi = (argv, name) => argv.flatMap((x, i) => (x === `--${name}` && argv[i + 1] !== undefined ? [argv[i + 1]] : []));
@@ -1203,17 +1214,19 @@ async function main() {
 			case 'mark-na':
 				result = markNa({ root, key: a.key, profile: a.profile, reason: a.reason });
 				break;
-			case 'verify':
+			case 'verify': {
+				const settings = cfgOrRefuse();
 				result = verify({
 					root,
 					head: a.head,
 					run: num(a.run),
 					key: a.key,
 					requireReview: a['require-review'] === 'true',
-					specialistAxes: cfg().review?.specialistAxes,
-					noAttribution: cfg().git?.agentAttribution !== true,
+					specialistAxes: settings.review?.specialistAxes,
+					noAttribution: settings.git?.agentAttribution !== true,
 				});
 				break;
+			}
 			case 'learnings':
 				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs learnings check --key KEY');
 				result = learningsCheck({ root, key: a.key, bodyFile: a['body-file'] });

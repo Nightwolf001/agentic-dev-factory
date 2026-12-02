@@ -73,6 +73,38 @@ test('a full walk passes and verify accepts the recorded head', () => {
 	assert.equal(verify({ root, head: g(root, 'rev-parse', 'HEAD'), run: m.run }).ok, true);
 });
 
+// A walked run, and verify run as the scheduler runs it, from the repository, whose settings decide the review steps.
+function verifyCli(settings) {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'pass', assertion: 'login screen shows the arm button', screenshot: png(root, 'a', 1) });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible after tap', screenshot: png(root, 'b', 2) });
+	done({ root, run: m.run });
+	g(root, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory/.gitignore'), '*\n');
+	fs.writeFileSync(path.join(root, '.devfactory/config.json'), settings);
+	return spawnSync(process.execPath, [QA, 'verify', '--worktree', root, '--head', g(root, 'rev-parse', 'HEAD'), '--run', String(m.run)], {
+		cwd: root,
+		encoding: 'utf8',
+		env: { ...process.env, DF_STATE_DIR: `${root}-state` },
+	});
+}
+
+test('verify refuses with the reason when the project settings file is not JSON', () => {
+	const r = verifyCli('{');
+	assert.notEqual(r.status, 0, r.stdout);
+	assert.match(r.stderr, /verify cannot read the settings/);
+	assert.match(r.stderr, /config\.json/);
+	assert.match(r.stderr, /data, infra and security steps cannot be known/);
+});
+
+test('verify still passes with a valid settings file', () => {
+	const r = verifyCli(JSON.stringify({ review: {} }));
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(JSON.parse(r.stdout).ok, true);
+});
+
 test('record refuses weak evidence', () => {
 	const root = makeRepo();
 	const m = start({ root, key: 'APP-1', profile: 'web' });
