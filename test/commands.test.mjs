@@ -602,3 +602,19 @@ test('the QA skill retries the walk lock on 75 within a stated budget, and takes
 	assert.match(qa, /Exit 75[^\n]*again[^\n]*15 minutes/, 'retried until a total budget, which it names');
 	assert.doesNotMatch(qa, /up to 15 minutes\)/, 'no single call waits 15 minutes');
 });
+
+test('tick passes decisions to the spec reviewer, the fix step and the ship dispatch', () => {
+	const tick = read('tick.md');
+	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
+	const spec = line('1. Step 1: set `role` to `reviewer`');
+	assert.match(spec, /`decisions` in run\.json/, 'the spec reviewer gets the decisions');
+	assert.match(spec, /acceptance criteria/);
+	assert.match(line('4. Fix step:'), /`decisions` in run\.json/, 'the fix step passes them');
+	assert.match(line('7. Ship:'), /`decisions` in run\.json/, 'the ship dispatch passes them');
+	// the decision is composed as a typed comment and recorded in run.json from a file, never a command line
+	const settle = line('3. `DECISION:`');
+	assert.match(settle, /comment\.mjs" compose --kind decision --decision-file/);
+	assert.match(settle, /run-context\.mjs" write --worktree <worktree> --json-file/);
+	assert.doesNotMatch(settle, /COMMENT `\[dev-factory\] decision:/, 'the old one-line form is no longer written');
+	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions/);
+});

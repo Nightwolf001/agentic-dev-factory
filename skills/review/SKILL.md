@@ -14,6 +14,8 @@ Before the diff, read the files `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs"
 | 1    | `spec`      | Does the commit do what the ticket asks, and nothing it did not ask? | Critical or High findings |
 | 2    | `standards` | Is it built the way this repository requires, and safe to run?       | Critical or High findings |
 
+On the `spec` step, a decision an agent made without a person (`decisions` in the run's run.json, which the prompt passes) is a criterion the change must meet like any acceptance criterion; a decision outside the ticket's stated scope is a High finding, since nobody who owns the ticket chose it.
+
 Specialist steps run after step 2 only when the diff touches matching paths (`review.specialistAxes` in `config.json`; `qa.mjs review status` lists the triggered ones in `triggered`). They use the same finding format and block on Critical or High, and `verify --require-review` needs every triggered step clean:
 
 | Axis       | Triggered by                                                   | Checklist                                                                                                                                                                                                                               |
