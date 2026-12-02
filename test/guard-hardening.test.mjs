@@ -593,3 +593,65 @@ test('the closest legitimate commands still run: the builder settles its own sta
 	for (const c of [`node ${s('frontier.mjs')} check`, `node ${s('stack.mjs')} retarget --pr 3 --worktree ${f.one} --to main`, 'claude -p x'])
 		allowedHook(bashHook(f.env, f.repo, {}, c), c);
 });
+
+// ---- the run's own compose project, volumes and clean-up ----
+
+const OTHER_PROJECT = /another run's|not this run's/;
+
+test("compose, volumes and clean-up of another run's project are refused to a factory agent", () => {
+	const f = fixture();
+	const b = bound(f);
+	const cleanup = path.join(PLUGIN, 'scripts', 'cleanup.mjs');
+	for (const c of [
+		'docker compose -p df-app-2 down -v',
+		'docker compose -f a.yml -p df-app-2 exec -T web ls',
+		'docker compose -pdf-app-2 stop',
+		'docker compose --project-name df-app-2 rm -f',
+		'docker compose --project-name=df-app-2 down',
+		'COMPOSE_PROJECT_NAME=df-app-2 docker compose down',
+		'export COMPOSE_PROJECT_NAME=df-app-2; docker compose down',
+		'docker-compose -p df-app-2 kill',
+		'docker --context x compose -p df-app-2 restart',
+		'docker compose -p "$P" down',
+		'docker volume rm df-app-2_db',
+		'docker volume rm df-app-1_db df-app-2_db',
+		'docker volume remove df-app-1-other_db',
+		'docker volume rm $(docker volume ls -q)',
+		`node ${cleanup} --worktree ${f.two}`,
+		`node ${cleanup} --worktree=${f.two}`,
+		`node ${cleanup}`,
+		`node ${cleanup} --restore`,
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), OTHER_PROJECT, c);
+	// a reviewer cannot reach another project's container either
+	const fr = fixture('reviewer');
+	const r = bound(fr, REVIEWER, 'r1');
+	const c = 'docker compose -f a.yml -p df-app-2 exec -T web npm test';
+	refusedAs(bashHook(fr.env, fr.repo, r, c), OTHER_PROJECT, c);
+	// judged by the key and root the hook passes, in any case and after a cd
+	const ctx = { ...base, key: 'APP-1', root: f.one };
+	for (const c of ['docker compose -p DF-APP-2 down', `cd ${f.two} && node ${cleanup} --worktree .`]) assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['docker compose -p DF-APP-1 down', `cd ${f.one} && node ${cleanup} --worktree .`]) assert.equal(evaluate(c, ctx).deny, false, c);
+});
+
+test("a factory agent still runs its own project's compose, volumes and clean-up", () => {
+	const f = fixture();
+	const b = bound(f);
+	const cleanup = path.join(PLUGIN, 'scripts', 'cleanup.mjs');
+	for (const c of [
+		'docker compose -f a.yml -f .dev-factory/compose.override.yml -p df-app-1 logs web',
+		'docker compose -f a.yml -p df-app-1 exec -T web npm test',
+		'docker compose -p df-app-1 down -v',
+		'docker compose --project-name=df-app-1 up -d',
+		'COMPOSE_PROJECT_NAME=df-app-1 docker compose down',
+		'docker compose -p df-app-2 logs web',
+		'docker compose -p df-app-2 ps',
+		'docker volume rm df-app-1_db',
+		'docker volume ls',
+		`node ${cleanup} --worktree ${f.one}`,
+		`node ${cleanup} --worktree ${f.one} --dry-run`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the scheduler tears down any run
+	for (const c of ['docker compose -p df-app-2 down -v', `node ${cleanup} --worktree ${f.two}`]) allowedHook(bashHook(f.env, f.repo, {}, c), c);
+});

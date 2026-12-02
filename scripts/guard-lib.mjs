@@ -1331,6 +1331,80 @@ export function denySchedulerTools({ cmd, args }, st, ctx = {}) {
 	return null;
 }
 
+// A run's own compose project: `df-` and its key, as scripts/e2e-env.sh names it (project_for).
+export const ownProject = (key) =>
+	`df-${String(key)
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]/g, '-')}`;
+const COMPOSE_CHANGES = new Set(['down', 'rm', 'stop', 'kill', 'restart', 'pause', 'unpause', 'up', 'start', 'create', 'exec', 'run', 'cp']);
+const COMPOSE_VALUE_OPTS = new Set([
+	'-f',
+	'--file',
+	'-p',
+	'--project-name',
+	'--project-directory',
+	'--env-file',
+	'--profile',
+	'--ansi',
+	'--parallel',
+	'--progress',
+]);
+const COMPOSE_PROJECT_ENV = /(^|[\s;&|(])(?:export\s+)?COMPOSE_PROJECT_NAME=("[^"]*"|'[^']*'|[^\s;&|)]*)/g;
+const otherProjectWhy = (what) =>
+	`${what} is another run's or not this run's own; a run starts, stops, enters and removes only its own project (docker compose -p <df-key>, its volumes, cleanup.mjs --worktree <its own worktree>)`;
+
+// The compose project a factory agent names, the volumes it removes and the worktree it cleans up must be its own run's. The
+// scheduler tears down any run; reading another project (ps, logs) is not refused. The hook always knows the run's key and root;
+// a caller that gives neither has nothing to compare with, and that part is not judged. -> a reason or null.
+function denyOtherProject({ cmd, args }, st, ctx) {
+	const own = ctx.key ? ownProject(ctx.key) : null;
+	const word = (w) => candidates(w, st.vars)[0] ?? w;
+	let compose = null;
+	if (cmd === 'docker-compose' && own) compose = args;
+	else if (cmd === 'docker' && own) {
+		const sub = dockerSub(args);
+		const at = args.indexOf(sub);
+		if (sub === 'compose') compose = args.slice(at + 1);
+		else if (sub === 'volume' && ['rm', 'remove'].includes(args[at + 1])) {
+			const names = args.slice(at + 2).filter((a) => !a.startsWith('-'));
+			const bad = names.find((n) => /[$`*?[{]/.test(word(n)) || !word(n).toLowerCase().startsWith(`${own}_`));
+			if (bad || !names.length) return otherProjectWhy(`docker volume rm ${bad ?? ''}`.trim());
+		}
+	}
+	if (compose) {
+		const projects = [];
+		let sub = null;
+		for (let i = 0; i < compose.length && !sub; i++) {
+			const a = compose[i];
+			if (a === '-p' || a === '--project-name') projects.push(compose[++i] ?? '');
+			else if (a.startsWith('--project-name=')) projects.push(a.slice('--project-name='.length));
+			else if (/^-p./.test(a)) projects.push(a.slice(2));
+			else if (COMPOSE_VALUE_OPTS.has(a)) i++;
+			else if (!a.startsWith('-')) sub = a;
+		}
+		if (COMPOSE_CHANGES.has(sub)) {
+			const bad = projects.find((p) => /[$`*?[{]/.test(word(p)) || word(p).toLowerCase() !== own);
+			if (bad !== undefined) return otherProjectWhy(`compose project ${bad}`);
+		}
+	}
+	const direct = cmd.toLowerCase() === 'cleanup.mjs';
+	const i = direct ? -1 : RUNTIMES.has(cmd) || SCRIPT_RUNNERS.has(cmd) ? args.findIndex((a) => base(a).toLowerCase() === 'cleanup.mjs') : -1;
+	if (ctx.root && (direct || (i >= 0 && factoryScript(args[i], st)))) {
+		// --worktree <its own worktree> (or --worktree=<it>), with --dry-run at most
+		const rest = args.slice(i + 1).filter((a) => a !== '--dry-run');
+		let target = null;
+		if (rest.length === 1 && rest[0].startsWith('--worktree=')) target = rest[0].slice('--worktree='.length);
+		else if (rest.length === 2 && rest[0] === '--worktree') target = rest[1];
+		const w = target === null ? null : word(target);
+		const same =
+			w !== null &&
+			!/[$`*?[{]/.test(w) &&
+			realPath(path.posix.resolve(st.cwd, w)).toLowerCase() === realPath(path.posix.resolve(ctx.root)).toLowerCase();
+		if (!same) return otherProjectWhy(`cleanup.mjs ${rest.join(' ')}`.trim());
+	}
+	return null;
+}
+
 const TAKEOVER_REFUSAL =
 	'dev-factory guard: takeover is switched on by the machine owner (DF_TAKEOVER in the environment the scheduler starts with), not by an agent';
 const UNJUDGEABLE = (why) => ({ deny: true, reason: `dev-factory guard: this command cannot be judged (${why}); split it into smaller commands` });
@@ -1367,6 +1441,13 @@ function judge(command, ctx) {
 		};
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
+	// the compose project set for every later command (leading words are stripped from each segment, so the whole command is read)
+	if (FACTORY_ROLES.has(ctx.role) && ctx.key)
+		for (const [, , value] of command.matchAll(COMPOSE_PROJECT_ENV)) {
+			const name = value.replace(/^(["'])(.*)\1$/, '$2');
+			if (name.toLowerCase() !== ownProject(ctx.key) || /[$`]/.test(name))
+				return { deny: true, reason: `dev-factory guard: ${otherProjectWhy(`COMPOSE_PROJECT_NAME=${name}`)}` };
+		}
 	// the command's own segments come first (found.own of them), then those nested in substitutions and `sh -c` strings
 	const found = {};
 	const segs = segments(command, 0, found);
@@ -1396,6 +1477,8 @@ function judge(command, ctx) {
 			if (config) return deny(config);
 			const scheduler = denySchedulerTools(inv, st, ctx);
 			if (scheduler) return deny(scheduler);
+			const project = denyOtherProject(inv, st, ctx);
+			if (project) return deny(project);
 		}
 		const machine = denyMachinePaths(seg, inv, ctx, st);
 		if (machine) return deny(machine);
