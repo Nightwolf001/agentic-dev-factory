@@ -449,3 +449,72 @@ test('an approved stacked PR (state reviewed) whose blocker merged answers retar
 	});
 	assert.equal(idle.run, false, 'a reviewed PR with nothing to do stays quiet');
 });
+
+// ---- a conflicting PR is a fix item, fingerprinted by head ----
+const conflicting = (head = 'h1', extra = {}) => openPr(head, { author: 'bot', mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', ...extra });
+const keep = { keepUpToDate: true };
+
+test('an open PR whose mergeable is CONFLICTING answers conflict', () => {
+	assert.equal(prNeedsAction(conflicting(), keep), 'conflict');
+});
+
+test('mergeable UNKNOWN, MERGEABLE or missing is not a conflict', () => {
+	for (const mergeable of ['UNKNOWN', 'MERGEABLE', undefined, null]) assert.equal(prNeedsAction(conflicting('h1', { mergeable }), keep), null, String(mergeable));
+});
+
+test('with pr.keepUpToDate off a conflicting PR answers nothing, and the setting defaults to on', async () => {
+	assert.equal(prNeedsAction(conflicting(), { keepUpToDate: false }), null);
+	assert.equal(prNeedsAction(conflicting(), {}), null, 'a caller that passes nothing asks for nothing');
+	assert.equal(load().pr.keepUpToDate, true);
+	const off = { ...load(), pr: { ...load().pr, keepUpToDate: false } };
+	const mk = (cfg) => decide({ cfg, deps: deps({ inReview: [task('R-1', { state: 'inReview' })] }, { 'R-1': conflicting() }), state: null });
+	assert.equal((await mk(load())).run, true);
+	assert.equal((await mk(off)).run, false);
+});
+
+test('a stack step outranks a conflict, and a merged PR is never a conflict', () => {
+	const stacked = conflicting('h1', {
+		stack: { number: 1, branch: 'task/a', state: 'MERGED', baseRefName: 'develop', containsHead: true, containsMerge: false },
+	});
+	assert.equal(prNeedsAction(stacked, keep), 'retarget');
+	assert.equal(prNeedsAction({ ...conflicting(), state: 'MERGED' }, keep), 'advance');
+	assert.equal(prNeedsAction({ ...conflicting(), state: 'CLOSED' }, keep), null);
+});
+
+test('a conflict answer is fingerprinted by head: one session per head, a new head or the window starts another', async () => {
+	const queue = (head) => deps({ inReview: [task('R-1', { state: 'inReview' })] }, { 'R-1': conflicting(head) });
+	const first = await decide({ cfg: load(), deps: queue('h1'), state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /R-1.*conflict/);
+	assert.equal(first.fingerprint, 'cf|R-1|h1');
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: load(), deps: queue('h1'), state })).run, false, 'same head, inside the window');
+	assert.equal((await decide({ cfg: load(), deps: queue('h2'), state })).run, true, 'a new head');
+	assert.equal((await decide({ cfg: load(), deps: queue('h1'), state, now: Date.now() + 7 * 3600_000 })).run, true, 'after the window');
+});
+
+test('a conflicting PR already tried does not hide a change request on another PR', async () => {
+	const asked = openPr('h9', { author: 'bot', reviews: [{ state: 'CHANGES_REQUESTED', submittedAt: '2999-01-01T00:00:00Z', author: 'fr' }] });
+	const state = { fingerprint: 'cf|R-1|h1', at: new Date().toISOString() };
+	const d = await decide({
+		cfg: load(),
+		deps: deps({ inReview: [task('R-1', { state: 'inReview' }), task('R-2', { state: 'inReview' })] }, { 'R-1': conflicting('h1'), 'R-2': asked }),
+		state,
+	});
+	assert.equal(d.run, true);
+	assert.match(d.reason, /R-2/);
+});
+
+test('prStateFor reads mergeable and mergeStateStatus', () => {
+	const calls = [];
+	const run = (args) => {
+		calls.push(args);
+		if (args[1] === 'list') return JSON.stringify([{ number: 7, title: 'x [K-1]', state: 'OPEN' }]);
+		return JSON.stringify({ number: 7, state: 'OPEN', headRefOid: 'abc', mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', body: '' });
+	};
+	const pr = prStateFor('K-1', run, {});
+	assert.equal(pr.mergeable, 'CONFLICTING');
+	assert.equal(pr.mergeStateStatus, 'DIRTY');
+	const view = calls.find((a) => a[1] === 'view');
+	assert.match(view[view.indexOf('--json') + 1], /mergeable,mergeStateStatus|mergeStateStatus.*mergeable|mergeable.*mergeStateStatus/);
+});
