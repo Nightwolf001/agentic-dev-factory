@@ -56,7 +56,8 @@ function harness({
 			// the blocker of a stacked PR: { number: 'OPEN' | 'MERGED' | 'CLOSED' | Error }
 			const state = blocker[argv[2]];
 			if (state instanceof Error || state === undefined) throw state ?? new Error(`unexpected gh call: ${argv.join(' ')}`);
-			return JSON.stringify({ state });
+			// or { state, base } when the test cares where the blocker merged
+			return JSON.stringify(typeof state === 'object' ? { state: state.state, baseRefName: state.base } : { state });
 		}
 		if (key === 'pr view') return JSON.stringify(pr);
 		if (key === 'repo view') return JSON.stringify({ owner: { login: 'acme' }, name: 'shop' });
@@ -132,6 +133,7 @@ test('the PR is read with the fields the decision needs', async () => {
 		'deletions',
 		'body',
 		'statusCheckRollup',
+		'baseRefName',
 	])
 		assert.ok(v[4].split(',').includes(f), f);
 });
@@ -409,7 +411,7 @@ test('a stacked PR asks for its blocker state and waits until the blocker is mer
 			assert.deepEqual(result.reasons, [reason], String(state));
 			assert.deepEqual(h.writes(), []);
 			assert.ok(
-				h.ghCalls.some((a) => a.join(' ') === 'pr view 5 --json state'),
+				h.ghCalls.some((a) => a.join(' ') === 'pr view 5 --json state,baseRefName'),
 				'the blocker is read by its number',
 			);
 		}
@@ -418,6 +420,17 @@ test('a stacked PR asks for its blocker state and waits until the blocker is mer
 	const r = await run(merged.args(), merged.deps);
 	assert.equal(r.result.action, 'merged');
 	assert.ok(r.result.notes.includes('stacked on PR #5'));
+});
+
+test('a stacked PR whose blocker merged waits until it is retargeted, then merges', async () => {
+	const body = 'This PR is stacked on PR #5 (branch `task/APP-0-y`): review only the commits after it.';
+	const stale = harness({ pr: view({ body, baseRefName: 'task/APP-0-y' }), blocker: { 5: { state: 'MERGED', base: 'develop' } } });
+	const waiting = await run(stale.args(), stale.deps);
+	assert.equal(waiting.code, EXIT.WAIT);
+	assert.match(waiting.result.reasons[0], /retarget/);
+	assert.deepEqual(stale.writes(), []);
+	const moved = harness({ pr: view({ body, baseRefName: 'develop' }), blocker: { 5: { state: 'MERGED', base: 'develop' } } });
+	assert.equal((await run(moved.args(), moved.deps)).result.action, 'merged');
 });
 
 test('a PR that is not stacked makes no blocker call', async () => {

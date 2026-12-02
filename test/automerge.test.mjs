@@ -222,6 +222,27 @@ test('a PR with decisions made without a person still merges, with a note', () =
 	);
 });
 
+test('a stacked PR whose blocker merged but which still targets the blocker branch waits for the retarget', () => {
+	const body = 'This PR is stacked on PR #5 (branch `task/A-1-x`): review only the commits after it.';
+	for (const isDraft of [false, true]) {
+		const r = decide(withPr({ body, isDraft, baseRefName: 'task/A-1-x' }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } }));
+		assert.equal(r.action, 'wait', String(isDraft));
+		assert.equal(r.reasons.length, 1);
+		assert.match(r.reasons[0], /retarget/);
+	}
+});
+
+test('a retargeted stacked PR (base equals where the blocker merged) merges, and an unknown base does not block it', () => {
+	const body = 'This PR is stacked on PR #5 (branch `task/A-1-x`): review only the commits after it.';
+	assert.equal(decide(withPr({ body, baseRefName: 'develop' }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } })).action, 'merge');
+	assert.equal(
+		decide(withPr({ body, baseRefName: 'task/A-1-x' }, { blocker: { pr: 5, state: 'MERGED' } })).action,
+		'merge',
+		'no base fact: as before',
+	);
+	assert.equal(decide(withPr({ body }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } })).action, 'merge', 'no PR base fact: as before');
+});
+
 test('a PR with neither has no notes', () => {
 	assert.deepEqual(decide(withPr({ body: 'Just a summary.' })).notes, []);
 	assert.deepEqual(decide(withPr({ body: null })).notes, []);

@@ -919,7 +919,7 @@ A PR that is neither is left for a person, silently.
 -   QA verify and both review steps are clean at the PR's current head commit, and no specialist review step (data, infra, security) was triggered for it.
 -   No review asked for changes, and the task is not parked (`tasks.blockedLabel` or `tasks.questionLabel`).
 -   With `review.bugbot` on, Bugbot has run at the PR's head (a Bugbot check is there), has no unresolved thread and no check still running. When it has not run yet, or its state cannot be read, the PR waits.
--   A stacked PR waits until its blocker PR is merged, so it never lands on the blocker's branch; the tick then retargets it onto the real base as usual. A blocker closed without merging blocks the task (see [Stacked PRs](#stacked-prs)).
+-   A stacked PR waits until its blocker PR is merged, so it never lands on the blocker's branch; the tick then retargets it onto the real base as usual. Even after the blocker merged it keeps waiting while its base is still the blocker's branch (it compares its base with the branch the blocker merged into), so it is never merged before the retarget. A blocker closed without merging blocks the task (see [Stacked PRs](#stacked-prs)).
 -   GitHub reports the merge state `CLEAN`. That is what makes branch protection, required checks and required approvals count: a PR that still needs an approval is `BLOCKED` and waits until a person approves it, because the factory never approves. A repository that requires an approval therefore never merges a PR a person has not approved.
 -   The branch has no conflicts (merge state `DIRTY` is refused with "the branch has conflicts"), and a person has not turned the PR back into a draft for the head that was marked ready.
 -   The PR is not empty.
