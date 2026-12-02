@@ -40,6 +40,14 @@ bash "$DIR/scripts/doctor.sh" --ci >> "$LOG" 2>&1 || {
   [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run stopped: the doctor failed (log: $LOG)" >&2
   exit 1
 }
+# the model and effort the scan runs with (the improver's keys), checked: an invalid value stops the scan before any session
+if ! scan="$(node "$DIR/scripts/config.mjs" agent improve-scan 2>&1)"; then
+  echo "$(date -u +%FT%TZ) refused to start: $scan" >> "$LOG"
+  [ "$DF_DRY_RUN" = 1 ] && echo "improve: dry run stopped: $scan (log: $LOG)" >&2
+  exit 1
+fi
+MODEL="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).model)' "$scan")"
+EFFORT="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).effort)' "$scan")"
 # a dry run changes nothing, so it does not fetch
 [ "$DF_DRY_RUN" = 1 ] || git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
@@ -60,8 +68,8 @@ run_claude() {
     ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
     --settings "$STATE/settings.json" \
     --permission-prompts none \
-    --model "$(node "$DIR/scripts/config.mjs" get models.improver)" \
-    --effort "$(node "$DIR/scripts/config.mjs" get models.efforts.improver)" \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
     --max-budget-usd "$(node "$DIR/scripts/config.mjs" get caps.maxBudgetUsd)" \
     --output-format json \
     --no-session-persistence

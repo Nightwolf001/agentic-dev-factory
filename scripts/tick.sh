@@ -41,6 +41,14 @@ if [ "$doctor_rc" -ne 0 ]; then
   alert record --reason "doctor: $(printf '%s\n' "$doctor_out" | grep -m1 '^FAIL' | cut -c7-)" >> "$LOG" 2>&1 || true
   exit 1
 fi
+# the model and effort the session runs with, checked: an invalid value stops the pass here, before any session is paid for
+if ! orch="$(node "$DIR/scripts/config.mjs" agent orchestrator 2>&1)"; then
+  echo "$(date -u +%FT%TZ) refused to start: $orch" >> "$LOG"
+  alert record --reason "models: ${orch#config: }" >> "$LOG" 2>&1 || true
+  exit 1
+fi
+MODEL="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).model)' "$orch")"
+EFFORT="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).effort)' "$orch")"
 git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
 # cheap preflight: a session starts only when the check says there is work, so a tracker or gh failure costs nothing
@@ -72,8 +80,8 @@ claude -p "/dev-factory:tick" \
   ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
   --settings "$STATE/settings.json" \
   --permission-prompts none \
-  --model "$(node "$DIR/scripts/config.mjs" get models.orchestrator)" \
-  --effort "$(node "$DIR/scripts/config.mjs" get models.effort)" \
+  --model "$MODEL" \
+  --effort "$EFFORT" \
   --max-budget-usd "$(node "$DIR/scripts/config.mjs" get caps.maxBudgetUsd)" \
   --output-format json \
   --no-session-persistence > "$STATE/last-pass.json" 2>> "$LOG"
