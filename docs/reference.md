@@ -888,13 +888,15 @@ Off by default (`tasks.unblockOnPr`). Without it a task waits in `ready` until e
 
 **When the blocker moves.** A pass checks every stacked PR's blocker first:
 
-| The blocker's PR | The pass                                                                                                                           |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| has new commits  | merges them into the dependent branch (`scripts/stack.mjs sync`), then QA and review run again before building on                  |
-| merged           | points the PR at the branch the blocker merged into (`gh pr edit --base`) and merges that branch in (`scripts/stack.mjs retarget`) |
-| closed unmerged  | blocks the dependent with the reason `blocker PR #N closed unmerged`                                                               |
+| The blocker's PR | The pass                                                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| has new commits  | merges them into the dependent branch and pushes it (`scripts/stack.mjs sync`), then QA and review run again before building on            |
+| merged           | points the PR at the branch the blocker merged into (`gh pr edit --base`), merges that branch in and pushes (`scripts/stack.mjs retarget`) |
+| closed unmerged  | blocks the dependent with the reason `blocker PR #N closed unmerged`                                                                       |
 
 The update is a merge, not a rebase. After a squash merge the blocker's original commits are gone from the target, but the squashed commit holds the same changes, so merging the target into the dependent applies cleanly and the PR diff shrinks to the dependent's own commits. `git rebase --onto` would give the same result but needs a force-push, which the factory never does. A conflict is never resolved by the factory: the merge is aborted and the task is blocked with the file names.
+
+The script pushes the branch itself, with a plain push and never a force-push, because a scheduled pass runs no agent that may `git push`. It first refuses a branch that must not be pushed from here (`main`, `master`, `develop`, `trunk`, `release/*`, a detached HEAD or an unsafe name) before anything is merged or retargeted, and it pushes after a merge, or when a current branch is still ahead of `origin` after an earlier failed push. Its output carries `pushed`. `scripts/stack.mjs` is not in the sandbox's excluded commands: if a scheduled pass shows `gh` failing inside it (no access to the `gh` config), the owner can add `node *stack.mjs*` beside `open-prs.mjs` and `automerge.mjs` in `settings.factory.json`; that has not been reproduced.
 
 **Reviewed and done stay tied to a real merge.** A stacked PR that is merged into its blocker's branch is not `reviewed` and not `done`, whatever `pr.reviewedOnMergeInto` is: nothing has reached the base yet. Once the PR is retargeted, or a merge of it reaches `pr.doneOnMergeInto`, the usual rules apply. When both are unset, a person moves a task whose PR was merged into a blocker's branch.
 
