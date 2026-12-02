@@ -37,6 +37,7 @@ export function actionOptions(cfg) {
 		ignoreAuthors: g('tasks.ignoreCommentAuthors') ?? [],
 		bugbot: g('review.bugbot') === true,
 		bugbotAuthor: g('review.bugbotAuthor'),
+		keepUpToDate: g('pr.keepUpToDate') !== false,
 		...stackSettings(cfg),
 	};
 }
@@ -51,10 +52,12 @@ export const isFixComment = isFixLine;
 // into pr.reviewedOnMergeInto, or, when that is unset, merged or approved), 'fix' (a change request from someone
 // other than the PR author after the latest commit, a comment with the fix phrase after it, or open Bugbot threads)
 // or null. A PR stacked on a blocker's PR also answers 'retarget' (the blocker merged), 'restack' (the blocker has new
-// commits) or 'abandoned' (the blocker was closed unmerged), all before a fix. A stacked PR merged into its blocker's
+// commits) or 'abandoned' (the blocker was closed unmerged), all before a fix. With keepUpToDate, an open PR that GitHub
+// reports as CONFLICTING, and that is not stacked (its base moves through the stack steps), answers 'conflict' after those and before a fix: the base moved under it. UNKNOWN, which GitHub
+// answers for a while after a push, and a missing field are not conflicts. A stacked PR merged into its blocker's
 // branch is neither reviewed nor done: only a later merge that reached pr.doneOnMergeInto counts. Any other comment is never a fix request: the text goes into a builder prompt, and a bot, CI, a question
 // or an LGTM would all start a paid pass.
-export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment = null, bugbot = false } = {}) {
+export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment = null, bugbot = false, keepUpToDate = false } = {}) {
 	if (!pr) return null;
 	const stackStep = stackAction(pr);
 	if (stackStep) return stackStep;
@@ -64,6 +67,7 @@ export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment
 		if (!reviewedOn || pr.baseRefName === reviewedOn) return 'advance';
 		return null;
 	}
+	if (keepUpToDate && pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING' && !pr.stack) return 'conflict';
 	if (!reviewedOn && pr.reviewDecision === 'APPROVED') return 'advance';
 	const after = (at) => Date.parse(at) > Date.parse(pr.headCommittedAt);
 	// each reviewer's latest decision stands: a change request the same person later approved, or that was dismissed, is over
@@ -80,6 +84,7 @@ export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment
 
 const ACTION_TEXT = {
 	fix: 'has review feedback',
+	conflict: 'conflicts with its base branch',
 	retarget: 'is stacked on a PR that merged: retarget it',
 	restack: 'is stacked on a PR that has new commits',
 	abandoned: 'is stacked on a PR that was closed unmerged',
@@ -111,17 +116,19 @@ async function stackable(t, deps, opts, reviewing) {
 // Answers to the factory's questions, fix requests written on the ticket, and the ready queue are one decision: the pass looks at
 // them together and remembers the fingerprint of all three, so a pass that ended without acting on them (a fix pass that posted no
 // marker, an answer that needed a person's second look) is not started again for the same thing within caps.frontierRepeatHours.
-// A stacked task also carries its blockers' states and heads, so a blocker that moved is a new decision. With none of
+// A stacked task also carries its blockers' states and heads, so a blocker that moved is a new decision; a stack step and a
+// conflicting PR carry the heads they were found at. With none of
 // these the fingerprint is the ready queue's alone, which is what older versions stored, so a fingerprint written before
 // this existed is still read.
-export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [] }) {
-	if (!answers.length && !fixes.length && !stacks.length && !steps.length) return queue;
+export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [] }) {
+	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length) return queue;
 	const rows = [
 		`q|${queue}`,
 		...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`),
 		...fixes.map((f) => `f|${f.key}|${f.id}`),
 		...stacks.map((x) => `s|${x.key}|${x.token}`),
 		...steps.map((x) => `st|${x.key}|${x.action}|${x.token}`),
+		...conflicts.map((c) => `cf|${c.key}|${c.head}`),
 	].sort();
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
@@ -139,6 +146,18 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			return []; // comments that cannot be read are no evidence of anything: the pass does not start on a guess
 		}
 	};
+	// one PR that cannot be read (a gh hiccup, a PR deleted under the task) is skipped and named in the reason; it does not
+	// throw out of the preflight, which would start nothing for every other task. A failure of the check itself still does.
+	const unreadable = [];
+	const readPr = async (key) => {
+		try {
+			return await deps.prState(key, opts);
+		} catch {
+			unreadable.push(key);
+			return null;
+		}
+	};
+	const noted = (d) => (unreadable.length ? { ...d, reason: `${d.reason}; ${unreadable.length} PR unreadable (${unreadable.join(', ')})` } : d);
 	const strays = await deps.list({ states: ['inProgress'], staleMinutes: stall });
 	if (strays.length) return { run: true, reason: `${strays.length} orphaned in-progress task(s)` };
 	const fixes = [];
@@ -147,16 +166,23 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// them moves or the repeat window passes. Every step is one row of the one fingerprint the state keeps, so two stuck
 	// steps do not take turns starting a pass each.
 	const steps = [];
+	// A conflict is a row too, with the PR's own head: a pass that could not settle it (a clash of intents it turned into a
+	// question) is not paid for again until someone pushes or the window passes, and it does not hide another PR's request.
+	const conflicts = [];
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
 	const stepToken = (pr) => `${pr.stack?.headRefOid ?? pr.stack?.mergeOid ?? '-'}:${pr.headRefOid ?? '-'}`;
 	for (const t of await deps.list({ states: ['inReview'] })) {
-		const pr = await deps.prState(t.key, opts);
+		const pr = await readPr(t.key);
 		const action = prNeedsAction(pr, opts);
 		if (STACK_STEPS.includes(action)) {
 			steps.push({ key: t.key, action, token: stepToken(pr) });
 			continue;
 		}
-		if (action) return { run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` };
+		if (action === 'conflict') {
+			conflicts.push({ key: t.key, head: pr.headRefOid ?? '-' });
+			continue;
+		}
+		if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
@@ -165,15 +191,11 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// its blocker moved: an approved dependent is retargeted all the same
 	if (opts.doneOn || opts.enabled) {
 		for (const t of await deps.list({ states: ['reviewed'] })) {
-			let pr;
-			try {
-				pr = await deps.prState(t.key, opts);
-			} catch {
-				continue; // an approved PR that cannot be read this time is looked at again next pass
-			}
+			const pr = await readPr(t.key);
+			if (!pr) continue; // an approved PR that cannot be read this time is looked at again next pass
 			const action = prNeedsAction(pr, opts);
 			if (STACK_STEPS.includes(action)) steps.push({ key: t.key, action, token: stepToken(pr) });
-			else if (opts.doneOn && action === 'done') return { run: true, reason: `${t.key} reached ${opts.doneOn}` };
+			else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
 		}
 	}
 	// a person answered a question the factory asked
@@ -201,21 +223,24 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			stacks.push({ key: t.key, token: s.token });
 		}
 	}
-	if (!frontier.length && !answers.length && !fixes.length && !steps.length) return { run: false, reason: 'frontier empty' };
-	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps });
+	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length)
+		return noted({ run: false, reason: 'frontier empty' });
+	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts });
 	const parts = [
 		steps.length && `${steps.length} stack step(s) (${steps.map((x) => `${x.key} PR ${ACTION_TEXT[x.action]}`).join(', ')})`,
+		conflicts.length &&
+			`${conflicts.length} conflict(s) with the base (${conflicts.map((c) => `${c.key} PR ${ACTION_TEXT.conflict}`).join(', ')})`,
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
 		fixes.length && `${fixes.length} fix request(s) on the ticket (${fixes.map((f) => f.key).join(', ')})`,
 		frontier.length && `${frontier.length} claimable task(s)`,
 	].filter(Boolean);
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
-		return {
+		return noted({
 			run: false,
-			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
-		};
+			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
+		});
 	}
-	return { run: true, reason: parts.join('; '), fingerprint: fp };
+	return noted({ run: true, reason: parts.join('; '), fingerprint: fp });
 }
 
 export const stateDir = (env = process.env) => env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory');
@@ -295,7 +320,7 @@ export function prStateFor(
 			'view',
 			number,
 			'--json',
-			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,body',
+			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeable,mergeStateStatus,body',
 		]),
 	);
 	const last = pr.commits?.[pr.commits.length - 1];
@@ -329,6 +354,8 @@ export function prStateFor(
 		number: pr.number ?? Number(number),
 		headRefName: pr.headRefName,
 		headRefOid: pr.headRefOid,
+		mergeable: pr.mergeable,
+		mergeStateStatus: pr.mergeStateStatus,
 		onOrigin: pr.state === 'OPEN' && pr.isCrossRepository !== true,
 		stack,
 		chain,
