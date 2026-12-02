@@ -444,7 +444,13 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 	assert.match(tick, /deferred=<n> \(usage\)/);
 	assert.match(tick, /deferred=<n> \(budget\)/);
 	assert.match(tick, /DF_USAGE_SLOTS/);
-	assert.match(tick, /Do not subtract your own in-flight tasks/);
+	// the gate counts a task only once its agent is bound, and the claim loop claims before any dispatch, so the tick takes off the tasks
+	// it is driving with no agent running yet (claimed or resumed and not dispatched, or between two agents); never the running ones
+	assert.doesNotMatch(tick, /Do not subtract your own in-flight tasks/);
+	assert.doesNotMatch(tick, /subtract nothing/);
+	assert.match(tick, /subtract[^\n]*tasks this pass is driving that have no agent running/);
+	assert.match(tick, /not yet dispatched[^\n]*hand-off/);
+	assert.match(tick, /Do not subtract a task whose agent is running/);
 	assert.doesNotMatch(tick, /usage-ledger\.mjs[^\n]*record/, 'no ledger record step: the stream is the source');
 	assert.doesNotMatch(
 		tick,
@@ -465,6 +471,7 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 		/re-read `\$DF_STATE_DIR\/pass-spend\.json`[^\n]*before each claim/,
 		'the claim step re-reads the pass spend before each claim',
 	);
+	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
 	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
 });
 
@@ -477,4 +484,15 @@ test('status.md runs the usage report first', () => {
 	assert.match(status, /Usage: unavailable \(<msg>\)/, 'a failing report is one line, not a stop');
 	assert.match(status, /do not stop[^\n]*rest of the report|rest of (the )?status/i);
 	assert.match(status, /Scheduled passes only/);
+	// spec section 6: headroom per window, and the snapshot's age and source
+	assert.match(status, /headroom[^\n]*cap minus[^\n]*used/i);
+	assert.match(status, /age[^\n]*`snapshot\.fetchedAt`/);
+	assert.match(status, /source[^\n]*`snapshot\.source`/);
+	assert.match(status, /ignoredScoped/);
+});
+
+test('improve.md says a dry run prints the final answer on the terminal', () => {
+	const improve = read('improve.md');
+	assert.doesNotMatch(improve, /prints this output on the terminal as well as in the log/);
+	assert.match(improve, /prints the scan's final answer on the terminal/);
 });
