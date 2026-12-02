@@ -16,13 +16,13 @@ Build **Phase 1 only** (slices 1 to 5, tasks 1 to 18). Phases 2 and 3 are plans,
 
 ## Branch layout
 
-| Slice | Branch                                 | Version | State                                   |
-| ----- | -------------------------------------- | ------- | --------------------------------------- |
-| 1     | `feat/stacking-in-scheduled-pass`      | 0.29.0  | Done, local, unreviewed (tasks 1 to 5)  |
-| 2     | `feat/keep-prs-mergeable` (cut from 1) | 0.30.0  | Done, local, unreviewed (tasks 6 to 8)  |
-| 3     | `feat/env-readiness` (cut from 2)      | 0.31.0  | Done, local, unreviewed (tasks 9 to 11) |
-| 4     | `feat/blocked-comments` (cut from 3)   | 0.32.0  | Not started (tasks 12 to 14)            |
-| 5     | `feat/safe-parallelism` (cut from 4)   | 0.33.0  | Not started (tasks 15 to 18)            |
+| Slice | Branch                                 | Version | State                                    |
+| ----- | -------------------------------------- | ------- | ---------------------------------------- |
+| 1     | `feat/stacking-in-scheduled-pass`      | 0.29.0  | Done, local, unreviewed (tasks 1 to 5)   |
+| 2     | `feat/keep-prs-mergeable` (cut from 1) | 0.30.0  | Done, local, unreviewed (tasks 6 to 8)   |
+| 3     | `feat/env-readiness` (cut from 2)      | 0.31.0  | Done, local, unreviewed (tasks 9 to 11)  |
+| 4     | `feat/blocked-comments` (cut from 3)   | 0.32.0  | Done, local, unreviewed (tasks 12 to 14) |
+| 5     | `feat/safe-parallelism` (cut from 4)   | 0.33.0  | Not started (tasks 15 to 18)             |
 
 Versions were renumbered: `main` shipped 0.27.0 and 0.28.0 itself (usage-aware scheduling) while slice 1 was built, so slice 1 became 0.29.0 when `origin/main` was merged into it, slice 2 is 0.30.0, and slices 3 to 5 take 0.31.0 to 0.33.0. The plan's version numbers are one step behind for each slice; follow this table.
 
@@ -39,6 +39,12 @@ Slice 1 commits: `c50b8c7` (stack.mjs pushes), `aac2226` (tick and reference wor
 -   Task 9: the stack cap is `caps.maxConcurrent`, never below 2. `DF_MAX_STACKS` still overrides it and is used as given (not clamped), so an owner can still set 1.
 -   Task 10: `wait_verified` waits for the ping and then the process check (0 healthy, 100 never, other still starting) until `environment.readyTimeout`; each check run is bounded by `environment.checkTimeout` (default 120) only where `timeout` or `gtimeout` exists, which a stock macOS lacks. A failed `up` writes `.dev-factory/env-failure.json` `{step, exitCode, reason, tail}`; the tick compares step and reason. `guard-lib.mjs`'s two path regexes needed `env-failure` as well as `guard-paths.mjs`. `DF_CHECK_INTERVAL` (default 5 s) exists so tests need not sleep.
 -   Task 11: `mobile-env.sh down` kills Metro's whole tree (`pgrep -P`, recursive) and then a listener on the recorded port only when its cwd is inside the worktree; native build failure exits 78, passed through `e2e-env.sh up`, which blocks at once in `tick.md` and stops in `quick.md`; `{environment}`; emulator `-gpu host` unless `DF_EMULATOR_GPU`. `e2e-env.sh up`'s EXIT trap runs `mobile-env.sh down` only once the lane was started.
+
+## Slice 4: what was built
+
+-   Task 12: `compose({ kind, text, ask, progress })`: the headline is still `paragraph()` (cut at 280); the ask is defanged and kept to one line but never cut, on its own line `Decision needed: <ask>` after the headline; progress lines go under `Done so far:`. `composeHtml` and `composeAdf` take the same two options, and `comment.mjs compose`/`compose-adf` take `--ask` and `--progress-file`, so blocks posted through an MCP server (Jira, Notion) keep the whole decision too; this is beyond the plan's file list. `scripts/progress-lib.mjs` (new, in the `AGENTS.md` test list) has `progressLines({ worktree, base })` and a CLI the tick's blocked path runs. The review line reads the newest record of each axis, not only the one at HEAD.
+-   Task 13: the readiness block is `--kind question` and asks the person to edit the description and reply. The guard (`denyGit`) lets a bound builder push its own ticket branch in any phase (plain, no force), and the scheduler cannot push at all, so the builder pushes before it writes `blocked.json` (`skills/implement` 5b, `agents/factory-builder.md`). A block the stop gate writes is still not pushed by anyone; that case is unchanged.
+-   Task 14: `mayRecordBlock` is true for every role (`handoff.mjs` `handedOff` reads `blocked.json` first for every phase). The tick's review wait now names `blocked.json`, and an agent that returns with no hand-off gets one `handoff.mjs check`, one re-dispatch, then a factory block (`returned twice without a hand-off`).
 
 ## Rulings already made (keep them)
 

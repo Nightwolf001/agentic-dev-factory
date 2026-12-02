@@ -5,9 +5,11 @@ import { FACTORY_AGENT } from './run-context.mjs';
 // repository (checksBuild), not just for existing.
 export const checksBuild = (run) => (!run.role || run.role === 'builder') && run.until === 'build';
 
-// Whether the gate may write blocked.json for a run it lets go unfinished. A reviewer's stop condition is its review record and
-// the scheduler waits on that file alone, so a block written for a reviewer would be read by nothing.
-export const mayRecordBlock = (run) => run.role !== 'reviewer';
+// Whether the gate may write blocked.json for a run it lets go unfinished: for every role. The scheduler's wait (handoff.mjs
+// handedOff) reads blocked.json first for every phase, a review included, so a reviewer that gave up is heard at once instead of
+// being waited on until the stall window runs out. A reviewer still cannot stop early by writing one: its stop condition is its
+// review record alone (decide, below).
+export const mayRecordBlock = () => true;
 
 // Where the gate moves a build.done it refuses. The scheduler's wait loop looks for build.done, so a refused one left in place
 // could be read as a hand-off while the builder is still told to work.

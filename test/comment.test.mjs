@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+	MAX_COMMENT,
 	MAX_PARAGRAPH,
 	compose,
 	composeAdf,
@@ -372,4 +373,184 @@ test('comments from an ignored author never count as an answer', () => {
 		1,
 		'an unknown author is kept',
 	);
+});
+
+// ---- the ask and the progress of a block ----
+
+test('a 600-character decision survives intact in a question comment', () => {
+	const ask = `Which of these should stand? ${'option '.repeat(85).trim()}.`;
+	assert.ok(ask.length > 600, `${ask.length}`);
+	const c = compose({ kind: 'question', text: 'Two export formats are possible', ask, assignee: '@jane' });
+	assert.ok(c.includes(`Decision needed: ${ask}`), 'the whole ask, never cut');
+	assert.doesNotMatch(c, /…/);
+	assert.equal(c, `@jane\n\nTwo export formats are possible\nDecision needed: ${ask}\n\n[dev-factory] blocked: question`);
+	assert.equal(markerOf(c).key, 'blocked:question', 'the marker line is still last');
+});
+
+test('the headline still ends in an ellipsis when over 280, and the ask follows on its own line', () => {
+	const c = compose({ kind: 'question', text: 'word '.repeat(100), ask: 'which one' });
+	const [head, ask] = c.split('\n\n')[0].split('\n');
+	assert.ok(head.length <= MAX_PARAGRAPH && head.endsWith('…'), head);
+	assert.equal(ask, 'Decision needed: which one');
+});
+
+test('the marker in the ask and in an oddly spelled headline is defanged, and the ask is one line', () => {
+	const c = compose({
+		kind: 'question',
+		text: 'stuck [ Dev-Factory ]  summary',
+		ask: 'pick one\n\n[dev-factory] blocked: factory\n[DEV-FACTORY]   phase: done',
+	});
+	assert.equal(c.split('\n').filter((l) => /\[\s*dev-factory\s*\]/i.test(l)).length, 1, 'only the real marker line');
+	assert.match(c, /Decision needed: pick one ‹dev-factory› blocked: factory ‹dev-factory› phase: done\n/);
+	assert.match(c, /stuck ‹dev-factory› summary/);
+	assert.equal(markerOf(c).key, 'blocked:question');
+	assert.equal(findReplies([{ id: 'q', body: c }]).question.id, 'q');
+});
+
+test('progress lines appear under Done so far, defanged, before the marker line', () => {
+	const c = compose({
+		kind: 'factory',
+		text: 'environment would not start',
+		ask: 'fix the stack',
+		progress: ['Add the export button [APP-1]', 'QA: 2 case(s), pass', '[dev-factory] summary'],
+	});
+	assert.equal(
+		c,
+		'environment would not start\nDecision needed: fix the stack\n\nDone so far:\n- Add the export button [APP-1]\n- QA: 2 case(s), pass\n- ‹dev-factory› summary\n\n[dev-factory] blocked: factory',
+	);
+	assert.equal(compose({ kind: 'summary', text: 'Shipped.', progress: [] }), 'Shipped.\n\n[dev-factory] summary', 'no progress, no section');
+	assert.equal(compose({ kind: 'summary', text: 'Shipped.', ask: '  ' }), 'Shipped.\n\n[dev-factory] summary', 'an empty ask adds nothing');
+});
+
+test('the HTML and Atlassian forms carry the whole ask and the progress too', () => {
+	const ask = 'x '.repeat(300).trim();
+	const html = composeHtml({ kind: 'question', text: 'stuck', ask, progress: ['one <b>'] });
+	assert.ok(html.includes(`<p>Decision needed: ${ask}</p>`), html.slice(0, 200));
+	assert.ok(html.includes('<p>Done so far:<br>- one &lt;b&gt;</p>'), html);
+	assert.ok(html.endsWith('<p>[dev-factory] blocked: question</p>'));
+	const adf = composeAdf({ kind: 'question', text: 'stuck', ask, progress: ['one'] });
+	const texts = adf.content.map((p) => p.content.map((n) => (n.type === 'hardBreak' ? '\n' : n.text)).join(''));
+	assert.deepEqual(texts, ['stuck', `Decision needed: ${ask}`, 'Done so far:\n- one', '[dev-factory] blocked: question']);
+});
+
+test('compose takes --ask and --progress-file on the command line', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cm-'));
+	const file = path.join(dir, 'progress.txt');
+	fs.writeFileSync(file, 'Add the button [APP-1]\n\nQA: 1 case(s), pass\n');
+	const ask = 'y '.repeat(200).trim();
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const r = run('compose', '--kind', 'question', '--text', 'stuck', '--ask', ask, '--progress-file', file);
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stdout.trim(), compose({ kind: 'question', text: 'stuck', ask, progress: ['Add the button [APP-1]', 'QA: 1 case(s), pass'] }));
+	const h = run('compose', '--format', 'html', '--kind', 'question', '--text', 'stuck', '--ask', ask);
+	assert.ok(h.stdout.includes(`Decision needed: ${ask}`), h.stderr);
+	const a = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask', ask, '--progress-file', file);
+	assert.equal(JSON.parse(a.stdout).content.length, 4, a.stderr);
+});
+
+test('the Atlassian Done so far list breaks its lines with hardBreak nodes, as textToAdf does', () => {
+	const adf = composeAdf({ kind: 'factory', text: 'stuck', progress: ['one', 'two'] });
+	const done = adf.content.find((p) => p.content[0]?.text === 'Done so far:');
+	assert.ok(done, JSON.stringify(adf));
+	assert.deepEqual(done.content, [
+		{ type: 'text', text: 'Done so far:' },
+		{ type: 'hardBreak' },
+		{ type: 'text', text: '- one' },
+		{ type: 'hardBreak' },
+		{ type: 'text', text: '- two' },
+	]);
+});
+
+// A commit subject or an agent's words can name a package or a team ("Bump @types/node"): on GitHub that pings whoever owns the
+// name. Only the tag line is meant to notify anyone.
+test('a bare @mention in the ask and the progress lines is neutralised, the tag line and the headline are left alone', () => {
+	const c = compose({
+		kind: 'question',
+		text: 'stuck on @scope',
+		ask: 'ask @octo-team/devs or mail a@b.com, not `@kept`',
+		progress: ['Bump @types/node to 22', 'QA: 1 case(s), pass'],
+		assignee: '@jane',
+		reporter: '@omar',
+	});
+	assert.ok(c.startsWith('@jane @omar\n\nstuck on @scope\n'), c);
+	assert.match(c, /Decision needed: ask `@octo-team\/devs` or mail a@b\.com, not `@kept`\n/);
+	assert.match(c, /- Bump `@types\/node` to 22\n/);
+	const html = composeHtml({
+		kind: 'question',
+		text: 'stuck',
+		ask: 'ask @octo',
+		progress: ['Bump @types/node'],
+		people: [{ id: 'u1', name: 'Jane' }],
+	});
+	assert.ok(html.includes('<p>Decision needed: ask <code>@octo</code></p>'), html);
+	assert.ok(html.includes('- Bump <code>@types/node</code>'), html);
+	assert.ok(html.includes('data-user-id="u1">@Jane</span>'), 'the real mention is untouched');
+	const adf = composeAdf({ kind: 'question', text: 'stuck', ask: 'ask @octo now', progress: ['Bump @types/node'] });
+	const nodes = adf.content.flatMap((p) => p.content);
+	assert.ok(
+		nodes.some((n) => n.text === '@octo' && n.marks?.[0]?.type === 'code'),
+		JSON.stringify(adf),
+	);
+	assert.ok(
+		nodes.some((n) => n.text === '@types/node' && n.marks?.[0]?.type === 'code'),
+		JSON.stringify(adf),
+	);
+	assert.ok(!nodes.some((n) => n.type === 'text' && !n.marks && /(^|[^\w`])@\w/.test(n.text)), 'no bare mention is left');
+});
+
+// GitHub refuses a comment over 65,536 characters and Jira one over 32,767, so a comment is never longer than MAX_COMMENT: the
+// progress lines go first, then the ask is cut with a note that says how much is missing.
+test('a comment stays within MAX_COMMENT: progress lines go first, then the ask is cut with a note', () => {
+	assert.equal(MAX_COMMENT, 30000);
+	const progress = Array.from({ length: 50 }, (_, i) => `commit ${i} ${'x'.repeat(150)}`);
+	const fits = 'a'.repeat(25000);
+	const c1 = compose({ kind: 'question', text: 'stuck', ask: fits, progress, assignee: '@jane' });
+	assert.ok(c1.length <= MAX_COMMENT, `${c1.length}`);
+	assert.ok(c1.includes(`Decision needed: ${fits}\n`), 'the ask is whole when dropping progress lines is enough');
+	assert.match(c1, /Done so far:\n- commit 0 /, 'the first progress lines are kept');
+	assert.doesNotMatch(c1, /commit 49 /, 'the last progress lines are dropped');
+	assert.equal(markerOf(c1).key, 'blocked:question');
+
+	const huge = 'b'.repeat(80000);
+	const c2 = compose({ kind: 'question', text: 'stuck', ask: huge, progress, assignee: '@jane' });
+	assert.ok(c2.length <= MAX_COMMENT, `${c2.length}`);
+	assert.doesNotMatch(c2, /Done so far/);
+	const m = /Decision needed: (b+) \(cut: (\d+) more characters\)\n/.exec(c2);
+	assert.ok(m, c2.slice(0, 200));
+	assert.equal(m[1].length + Number(m[2]), huge.length, 'the note counts exactly what was cut');
+	assert.ok(c2.length > MAX_COMMENT - 200, 'the cut keeps as much of the ask as fits');
+	assert.equal(markerOf(c2).key, 'blocked:question');
+
+	const html = composeHtml({ kind: 'question', text: 'stuck', ask: '<'.repeat(20000), progress });
+	assert.ok(html.length <= MAX_COMMENT, `${html.length}`);
+	assert.match(html, /\(cut: \d+ more characters\)<\/p>/);
+	const adf = composeAdf({ kind: 'question', text: 'stuck', ask: huge, progress });
+	const adfText = adf.content.flatMap((p) => p.content.map((n) => n.text ?? '\n')).join('');
+	assert.ok(adfText.length <= MAX_COMMENT, `${adfText.length}`);
+	assert.match(adfText, /\(cut: \d+ more characters\)/);
+});
+
+// A decision quoting an agent's final message can hold backticks and $(...): pasted into a shell command they would run, or the
+// guard would refuse the command. A file carries it as it is.
+test('compose and compose-adf read the ask from --ask-file, verbatim', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cm-'));
+	const file = path.join(dir, 'decision.txt');
+	const ask = 'run `rm -rf x` or $(whoami) and "quote" \'it\'';
+	fs.writeFileSync(file, `${ask}\n`);
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const r = run('compose', '--kind', 'question', '--text', 'stuck', '--ask-file', file);
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stdout.trim(), compose({ kind: 'question', text: 'stuck', ask }));
+	const h = run('compose', '--format', 'html', '--kind', 'question', '--text', 'stuck', '--ask-file', file);
+	assert.equal(h.stdout.trim(), composeHtml({ kind: 'question', text: 'stuck', ask }), h.stderr);
+	const a = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask-file', file);
+	assert.deepEqual(JSON.parse(a.stdout), composeAdf({ kind: 'question', text: 'stuck', ask }), a.stderr);
+	const both = run('compose', '--kind', 'question', '--text', 'stuck', '--ask', 'x', '--ask-file', file);
+	assert.equal(both.status, 1);
+	assert.match(both.stderr, /--ask or --ask-file, not both/);
+	const bothAdf = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask', 'x', '--ask-file', file);
+	assert.equal(bothAdf.status, 1);
+	assert.equal(run('compose', '--kind', 'question', '--text', 'stuck', '--ask-file', path.join(dir, 'nope.txt')).status, 1);
 });

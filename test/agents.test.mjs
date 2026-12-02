@@ -21,3 +21,19 @@ test('every factory agent is told that its shell starts outside the worktree and
 		if (f !== 'factory-reviewer.md') assert.match(text, /`<worktree>\/(\.dev-factory|docs)\//, `${f}: names the absolute hand-off path`);
 	}
 });
+
+// A pass that finds unpushed commits in a blocked task's worktree refuses to touch it (worktree.mjs add, exit 3), so a builder that
+// blocks pushes its branch first; the guard lets a builder push its own ticket branch in any phase.
+test('the builder pushes the ticket branch before it writes blocked.json', () => {
+	const builder = fs.readFileSync(new URL('factory-builder.md', dir), 'utf8');
+	const implement = fs.readFileSync(new URL('../skills/implement/SKILL.md', import.meta.url), 'utf8');
+	for (const [name, text] of [
+		['factory-builder.md', builder],
+		['skills/implement/SKILL.md', implement],
+	]) {
+		const rule = text.split('\n').find((l) => /before (you )?(write|writing) `?\.dev-factory\/blocked\.json/i.test(l));
+		assert.ok(rule, `${name}: says what to do before writing blocked.json`);
+		assert.match(rule, /git -C <worktree> push origin <branch>/, `${name}: a plain push of the ticket branch`);
+		assert.doesNotMatch(rule, /--force|\s-f\b/, `${name}: never forced`);
+	}
+});

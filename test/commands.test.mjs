@@ -207,6 +207,61 @@ test('a block the stop gate wrote and a spent QA fix budget are factory blocks, 
 	}
 });
 
+// A task with no acceptance criteria waits for a person, not for the factory: it is a question, so it carries the question label
+// (not counted by the breaker) and a reply wakes it once the description is edited.
+test('a task without acceptance criteria is blocked as a question that asks for the description to be edited and a reply', () => {
+	const tick = read('tick.md');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	const line = claim.split('\n').find((l) => l.includes('needs acceptance criteria'));
+	assert.ok(line, 'the readiness check blocks with needs acceptance criteria');
+	assert.match(line, /--kind question/);
+	assert.match(line, /tasks\.questionLabel/);
+	assert.match(line, /edit the (task )?description/i);
+	assert.match(line, /reply/i);
+});
+
+// The ask is the part a person answers, so the blocked path hands it over whole and with what the run got done.
+test('the blocked path passes the decision as --ask and the progress lines as --progress-file', () => {
+	const tick = read('tick.md');
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.doesNotMatch(section6, /Decision needed: <decision>/, 'the decision is not glued onto the headline, where it would be cut');
+	assert.match(section6, /--text "<reason>" --ask-file <decision file>/);
+	assert.match(section6, /progress-lib\.mjs" --worktree <worktree> --base origin\/<base>/);
+	assert.match(section6, /--progress-file <progress file>/);
+});
+
+// An agent's final message can hold backticks and $(...): pasted into a shell command they run, or the guard refuses the command.
+// The decision goes through a file, and a quoted final message is only its tail, so the comment stays within the trackers' limits.
+test('the decision reaches comment.mjs and tasks.mjs through a file, never as a shell argument', () => {
+	const tick = read('tick.md');
+	assert.doesNotMatch(tick, /--ask "<decision>"/);
+	assert.doesNotMatch(tick, /--decision D\b/);
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(section6, /write the decision to a temp file/i);
+	assert.match(section6, /tasks\.mjs block <KEY> --reason R --decision-file <decision file>/);
+	assert.match(section6, /compose --format html [^`]*--ask-file <decision file>/);
+	assert.match(section6, /last 1,500 characters/);
+	const para = tick.split('\n').find((l) => /returns with no hand-off/.test(l));
+	assert.match(para, /last 1,500 characters of its final message/);
+});
+
+// An agent can end its turn without a hand-off file and without the gate holding it (a hook timeout, a crash): the pass checks
+// once, sends it back once, and then hands the task to a person instead of waiting out the stall window.
+test('an agent that returns with no hand-off is checked once, re-dispatched once, then blocked as a factory problem', () => {
+	const tick = read('tick.md');
+	const build = tick.slice(tick.indexOf('## 4. Build'), tick.indexOf('## 5. Post-run'));
+	const para = build.split('\n').find((l) => /returns with no hand-off/.test(l));
+	assert.ok(para, 'section 4 says what to do when an agent returns with no hand-off');
+	assert.match(para, /handoff\.mjs" check --for <worktree>=<phase>/);
+	assert.match(para, /once/);
+	assert.match(para, /re-dispatch/);
+	assert.match(para, /section 6/);
+	assert.match(para, /--kind factory/);
+	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(section6, /returned twice without a hand-off/, 'section 6 names it among the factory blocks');
+	assert.match(build, /review\/<HEAD>-spec\.json` or `blocked\.json`/, 'the review wait sees a block the gate wrote for a reviewer');
+});
+
 // The stop gate judges an agent by the role run.json names, and lets go an agent of any other role: a dispatch that leaves the
 // previous role in place would leave the agent with no finish line at all. So each dispatch writes the role of the agent it sends.
 test('the ship-phase dispatch of an interactive build or quick change writes role builder with until ship', () => {

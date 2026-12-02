@@ -121,7 +121,9 @@ test('every qa.mjs command a nudge names carries --worktree with the run root', 
 	}
 });
 
-test('only the roles whose stop condition accepts blocked.json may be given one by the gate', () => {
+// The scheduler's wait (handoff.mjs) reads blocked.json first for every phase, a review included, so a block the gate writes for
+// any role is heard at once.
+test('the gate may give every role a block when it gives up, a reviewer included', () => {
 	for (const run of [
 		build,
 		{ role: 'debugger' },
@@ -129,9 +131,9 @@ test('only the roles whose stop condition accepts blocked.json may be given one 
 		{ role: 'improver' },
 		{ role: 'promoter' },
 		{ role: 'builder', until: 'ship' },
+		{ role: 'reviewer', axis: 'spec' },
 	])
 		assert.equal(mayRecordBlock(run), true, JSON.stringify(run));
-	assert.equal(mayRecordBlock({ role: 'reviewer', axis: 'spec' }), false);
 });
 
 // The scheduler's wait loop sees files, not the gate's answer: a refused build.done left on disk would send the ticket to review
@@ -225,10 +227,27 @@ test('giving up never replaces a block someone else wrote', () => {
 	assert.equal(JSON.parse(fs.readFileSync(marker(root, 'blocked.json'), 'utf8')).reason, 'needs a decision');
 });
 
-test('a reviewer that is let go after the nudges leaves no block behind, because nothing waits on one for a reviewer', () => {
+// Without the block the scheduler waited on a review record that never came until the stall window ran out.
+test('a reviewer refused MAX times leaves blocked.json naming the unmet review record', async () => {
 	const root = worktree({ role: 'reviewer', axis: 'spec', key: 'APP-1' });
+	const head = g(root, 'rev-parse', 'HEAD');
+	const env = { DF_STOP_GATE_MAX: '1' };
+	assert.equal(gate(root, env).status, 2, 'the first refusal is a nudge');
+	assert.equal(exists(root, 'blocked.json'), false);
+	assert.equal(gate(root, env).status, 0, 'the second one gives up');
+	const blocked = JSON.parse(fs.readFileSync(marker(root, 'blocked.json'), 'utf8'));
+	assert.match(blocked.reason, /the stop gate let the run go/);
+	assert.ok(blocked.reason.includes(`no spec review recorded at ${head.slice(0, 9)}`), blocked.reason);
+	assert.ok(blocked.decision);
+	const { handedOff } = await import('../scripts/handoff.mjs');
+	assert.equal(handedOff({ worktree: root, phase: 'review:spec' }), 'blocked', 'the scheduler hears of it at once');
+});
+
+test('a reviewer block never replaces one already there', () => {
+	const root = worktree({ role: 'reviewer', axis: 'standards', key: 'APP-1' });
+	fs.writeFileSync(marker(root, 'blocked.json'), JSON.stringify({ reason: 'earlier', decision: 'd' }));
 	assert.equal(gate(root, { DF_STOP_GATE_MAX: '0' }).status, 0);
-	assert.equal(fs.existsSync(marker(root, 'blocked.json')), false);
+	assert.equal(JSON.parse(fs.readFileSync(marker(root, 'blocked.json'), 'utf8')).reason, 'earlier');
 });
 
 // The nudge cap is per phase: /dev-factory:build and :quick do not clear the counter between dispatches, so nudges a reviewer used
