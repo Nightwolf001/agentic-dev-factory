@@ -42,13 +42,24 @@ if [ "$doctor_rc" -ne 0 ]; then
   exit 1
 fi
 # the model and effort the session runs with, checked: an invalid value stops the pass here, before any session is paid for
-if ! orch="$(node "$DIR/scripts/config.mjs" agent orchestrator 2>&1)"; then
-  echo "$(date -u +%FT%TZ) refused to start: $orch" >> "$LOG"
-  alert record --reason "models: ${orch#config: }" >> "$LOG" 2>&1 || true
+# stdout is the JSON pair; stderr goes to the log, and its last line is the reason when the value is refused
+agent_err="$STATE/agent-orchestrator.err"
+if ! orch="$(node "$DIR/scripts/config.mjs" agent orchestrator 2> "$agent_err")"; then
+  cat "$agent_err" >> "$LOG" 2>/dev/null
+  why="$(tail -n 1 "$agent_err" 2>/dev/null)"; why="${why#config: }"; rm -f "$agent_err"
+  echo "$(date -u +%FT%TZ) refused to start: $why" >> "$LOG"
+  alert record --reason "models: $why" >> "$LOG" 2>&1 || true
   exit 1
 fi
-MODEL="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).model)' "$orch")"
-EFFORT="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).effort)' "$orch")"
+cat "$agent_err" >> "$LOG" 2>/dev/null; rm -f "$agent_err"
+MODEL="$(node -e 'const p = JSON.parse(process.argv[1]); process.stdout.write(String(p.model ?? ""))' "$orch" 2>> "$LOG")"
+EFFORT="$(node -e 'const p = JSON.parse(process.argv[1]); process.stdout.write(String(p.effort ?? ""))' "$orch" 2>> "$LOG")"
+if [ -z "$MODEL" ] || [ -z "$EFFORT" ]; then
+  why="no model or effort for orchestrator (config.mjs agent orchestrator printed: $orch)"
+  echo "$(date -u +%FT%TZ) refused to start: $why" >> "$LOG"
+  alert record --reason "models: $why" >> "$LOG" 2>&1 || true
+  exit 1
+fi
 git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
 # cheap preflight: a session starts only when the check says there is work, so a tracker or gh failure costs nothing

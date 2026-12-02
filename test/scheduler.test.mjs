@@ -755,3 +755,48 @@ test('a bad model stops the pass at the doctor, and the alert names the key', ()
 		/^doctor: config\.json invalid: DF_MODEL=fabel/,
 	);
 });
+
+// config.mjs in a plugin copy answers `agent` from DF_TEST_AGENT: "noise" prints a warning on stderr before valid JSON,
+// "empty" prints a pair with no values and exits 0.
+function pluginWithAgentStandIn() {
+	const copy = pluginWithoutDoctor();
+	const file = path.join(copy, 'scripts/config.mjs');
+	const standIn = `if (process.argv[2] === 'agent' && process.env.DF_TEST_AGENT) {
+	if (process.env.DF_TEST_AGENT === 'noise') console.error('(node) warning: something unrelated');
+	console.log(process.env.DF_TEST_AGENT === 'noise' ? JSON.stringify({ model: 'opus', effort: 'low' }) : '{}');
+	process.exit(0);
+}
+`;
+	// first in the file, so it answers before the real command line runs (import declarations are hoisted above it)
+	fs.writeFileSync(file, standIn + fs.readFileSync(file, 'utf8'));
+	return copy;
+}
+
+for (const script of ['tick', 'improve']) {
+	test(`${script}.sh reads the model and effort from stdout only, and refuses an empty one`, () => {
+		const plugin = pluginWithAgentStandIn();
+		const run = (mode) => {
+			const f = passFixture(RESULT);
+			const log = path.join(f.home, `${script}.log`);
+			const listing = path.join(f.home, 'listing.txt');
+			fs.writeFileSync(listing, '');
+			const env = { ...f.env, DF_LOG: log, DF_TEST_AGENT: mode, DF_MCP_LISTING: listing };
+			const r = spawnSync('bash', [path.join(plugin, 'scripts', `${script}.sh`)], { encoding: 'utf8', env, cwd: f.repo, timeout: 90000 });
+			const argsFile = path.join(f.home, 'claude-args');
+			return {
+				r,
+				log: fs.readFileSync(log, 'utf8'),
+				args: fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8').trim().split('\n') : [],
+			};
+		};
+		const noisy = run('noise');
+		const at = (flag) => noisy.args[noisy.args.indexOf(flag) + 1];
+		assert.equal(at('--model'), 'opus', noisy.log);
+		assert.equal(at('--effort'), 'low', noisy.log);
+		assert.match(noisy.log, /warning: something unrelated/, 'stderr goes to the log');
+		const empty = run('empty');
+		assert.notEqual(empty.r.status, 0);
+		assert.deepEqual(empty.args, [], 'claude was never started');
+		assert.match(empty.log, /refused to start: no model or effort/);
+	});
+}
