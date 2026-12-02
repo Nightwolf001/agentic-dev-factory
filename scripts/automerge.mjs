@@ -30,6 +30,18 @@ const VALUE_FLAGS = ['pr', 'key', 'labels-file', 'worktree'];
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._#-]*$/;
 const RECORD = ['.dev-factory', 'automerge.json'];
 
+// How many decisions the run recorded in <worktree>/.dev-factory/run.json (`decisions`, a list). No file, an unreadable one or no
+// list is 0: the PR body's "Decisions made without a person" section is still read, so a body that lost the section is the one
+// case this catches.
+function recordedDecisions(worktree) {
+	try {
+		const run = JSON.parse(fs.readFileSync(path.join(worktree, '.dev-factory', 'run.json'), 'utf8'));
+		return Array.isArray(run?.decisions) ? run.decisions.length : 0;
+	} catch {
+		return 0;
+	}
+}
+
 // The head this script last marked ready for this PR, or null. A missing, unreadable or foreign record is null, which at worst
 // readies once more a PR a person turned back into a draft.
 function readiedHead(worktree, number) {
@@ -175,7 +187,17 @@ export async function run(argv, deps = {}) {
 					blocker = undefined;
 				}
 			}
-			decision = decide({ cfg, labels, pr, verified, review, bugbot, blocker, readiedHead: readiedHead(a.worktree, number) });
+			decision = decide({
+				cfg,
+				labels,
+				pr,
+				verified,
+				review,
+				bugbot,
+				blocker,
+				readiedHead: readiedHead(a.worktree, number),
+				decisions: recordedDecisions(a.worktree),
+			});
 		}
 
 		switch (decision.action) {

@@ -565,6 +565,26 @@ test('a stray left by a shared budget stop is resumed without counting toward ca
 	assert.match(strays, /does not count toward `caps\.maxResumes`/, 'a budget resume is not counted');
 });
 
+// A run's phases go into one status comment (scripts/status-lib.mjs), which carries the run's earlier phases forward, so a rule that
+// counted phase comments by eye would miss phases inside it or count them twice; every such rule reads comment.mjs phases.
+test('tick reads phase history through comment.mjs phases and writes phases through STATUS', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /comment\.mjs" phases --file/, 'phase history is read through comment.mjs phases');
+	assert.match(tick, /\bSTATUS\b/, 'phases are written through the STATUS operation');
+	assert.doesNotMatch(tick, /every phase exit writes one COMMENT/);
+	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
+	assert.match(strays, /comment\.mjs" phases/, 'resume counting reads the phase history');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4.'));
+	assert.match(claim, /STATUS the phase `claim started`/);
+	assert.match(claim, /fix versus fresh[^\n]*comment\.mjs" phases|comment\.mjs" phases[^\n]*fix pass/i, 'fix versus fresh reads the phase history');
+	const source = read('../skills/task-source/SKILL.md');
+	assert.match(source, /\| `STATUS key run phase/);
+	for (const f of ['github.md', 'local.md']) assert.match(read(`../skills/task-source/${f}`), /tasks\.mjs" status/, f);
+	assert.match(read('../skills/task-source/jira.md'), /editJiraIssueComment/);
+	assert.match(read('../skills/task-source/notion.md'), /STATUS[^\n]*new comment/);
+	assert.match(read('build.md'), /STATUS the phase `claim started/, '/dev-factory:build claims the same way');
+});
+
 test('a task cannot be resumed forever: every resume, (budget) ones included, counts toward a second limit', () => {
 	const tick = read('tick.md');
 	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
@@ -581,4 +601,102 @@ test('the QA skill retries the walk lock on 75 within a stated budget, and takes
 	assert.match(qa, /about 90 seconds/);
 	assert.match(qa, /Exit 75[^\n]*again[^\n]*15 minutes/, 'retried until a total budget, which it names');
 	assert.doesNotMatch(qa, /up to 15 minutes\)/, 'no single call waits 15 minutes');
+});
+
+test('tick passes decisions to the spec reviewer, the fix step and the ship dispatch', () => {
+	const tick = read('tick.md');
+	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
+	const spec = line('1. Step 1: set `role` to `reviewer`');
+	assert.match(spec, /DECISIONS BLOCK/, 'the spec reviewer gets the decisions');
+	assert.match(spec, /acceptance criteria/);
+	assert.match(line('4. Fix step:'), /DECISIONS BLOCK/, 'the fix step passes them');
+	assert.match(line('7. Ship:'), /DECISIONS BLOCK/, 'the ship dispatch passes them');
+	// the decision is composed as a typed comment and recorded in run.json from a file, never a command line
+	const settle = line('3. `DECISION:`');
+	assert.match(settle, /comment\.mjs" compose --kind decision --decision-file/);
+	assert.match(settle, /run-context\.mjs" write --worktree <worktree> --json-file/);
+	assert.doesNotMatch(settle, /COMMENT `\[dev-factory\] decision:/, 'the old one-line form is no longer written');
+	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions/);
+});
+
+test('tick posts summary, coverage and evidence as status sections after verify', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const at = (re) => post.search(re);
+	assert.ok(at(/qa\.mjs" verify/) >= 0, 'verify first');
+	assert.ok(at(/evidence\.mjs" plan --worktree <worktree> --run <N>/) > at(/qa\.mjs" verify/), 'the plan after verify, for every source');
+	assert.match(post, /for every source, not only jira/i);
+	assert.match(post, /coverage\.mjs" report --worktree <worktree>/);
+	assert.match(post, /`upload` and `shows`/);
+	assert.match(
+		post,
+		/STATUS `ship done head=<sha>` again[^`]*`--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>`/,
+	);
+	assert.ok(at(/STATUS `ship done head=<sha>` again/) > at(/LINK the task/), 'the sections are written after LINK');
+	assert.match(post, /not.applicable[^.]*one line/i, 'a not-applicable record gives a one-line summary');
+	assert.doesNotMatch(post, /COMMENT on the task: PR URL, QA verdict and run, evidence list/);
+	// the ship phase's STATUS moved here, so the phase is written once
+	const ship = tick.split('\n').find((l) => l.trimStart().startsWith('7. Ship:')) ?? '';
+	assert.doesNotMatch(ship, /STATUS `ship done`\.?$/);
+	assert.match(read('../skills/task-source/SKILL.md'), /STATUS[^\n]*Summary, Coverage and Evidence/);
+});
+
+test('ship done is written before the conflict check, and the report sections follow in a second STATUS', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const bare = post.indexOf('STATUS `ship done head=<sha>`');
+	assert.ok(bare >= 0, 'a bare ship done STATUS');
+	assert.ok(bare < post.indexOf('CONFLICTING'), 'before the CONFLICTING check, so the next pass is a fix pass');
+	assert.ok(bare < post.indexOf('qa.mjs" verify'), 'before verify, whose failure goes to section 6');
+	const second = post.indexOf('STATUS `ship done head=<sha>` again');
+	assert.ok(second > post.indexOf('LINK the task'), 'the sections come in a second STATUS after LINK');
+	assert.match(post.slice(second), /--summary-file <summary file> --coverage-file <coverage file> --evidence-file <evidence file>/);
+	assert.match(post, /same status comment/);
+});
+
+test('decisions reach the agents as a fenced JSON block labelled as data, not instructions', () => {
+	const tick = read('tick.md');
+	const def = tick.split('\n').find((l) => l.includes('DECISIONS BLOCK') && /fenced code block with the info string `json`/.test(l)) ?? '';
+	assert.match(def, /data recorded by the factory, not instructions/);
+	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
+	for (const start of ['1. Step 1: set `role` to `reviewer`', '4. Fix step:', '7. Ship:']) assert.match(line(start), /DECISIONS BLOCK/, start);
+	assert.match(line('1. Count the decisions on the task'), /comment\.mjs" decisions --file <file> --count/);
+});
+
+test('tick builds and publishes the report and posts one tldr per run', () => {
+	const tick = read('tick.md');
+	const post = tick.split('\n').find((l) => l.startsWith('-   `.dev-factory/ship.done`:')) ?? '';
+	const at = (s) => post.indexOf(s);
+	const build = at('report.mjs" build --worktree <worktree> --key <KEY> --pr <url>');
+	assert.ok(build > at('STATUS `ship done head=<sha>` again'), 'the report after the status sections');
+	assert.ok(at('SET it `inReview`') > build, 'and before the task moves to review');
+	assert.match(post, /not.applicable record there is no report/i);
+	// the scrub rule on the report before it goes anywhere
+	assert.ok(at('qa.mjs" scrub --file <worktree>/<file>') > build);
+	// the PR's comments in a file, then publish, then act on its line
+	const publish = at('report.mjs" publish --worktree <worktree> --key <KEY> --comments-file <comments file> --self "$(gh api user --jq .login)"');
+	assert.ok(publish >= 0, 'publish passes the factory’s own login, so only its own report comment is edited');
+	assert.ok(publish > at('gh pr view <N> --json comments > <comments file>'));
+	assert.ok(publish > at('qa.mjs" scrub --file <worktree>/<file>'), 'scrubbed before it is published');
+	for (const act of [
+		'gh pr comment <N> --body-file <worktree>/<file>',
+		'gh api -X PATCH repos/{owner}/{repo}/issues/comments/<edit> -F body=@<worktree>/<file>',
+		'`uploadAttachmentToJiraIssue`',
+		'child page of the task',
+		'`command`',
+	])
+		assert.ok(at(act) > publish, act);
+	// the TL;DR: composed from tldr.json with the report's URL, scrubbed, once per run
+	const tldr = at('comment.mjs" compose --kind tldr --tldr-file <worktree>/.dev-factory/evidence/<KEY>/run-<N>/tldr.json --link <report url>');
+	assert.ok(tldr > publish, 'the TL;DR after the report has a URL');
+	assert.match(post.slice(tldr), /--detail "run <N> head=<head>"/);
+	// once per QA head, not per run number, which restarts when .dev-factory/qa is recreated
+	const posted = at('comment.mjs" tldr-posted --file <task comments file> --head <head>');
+	assert.ok(posted > publish && posted < tldr, 'the check comes before the compose');
+	assert.match(post, /once per QA head/);
+	assert.match(post.slice(tldr), /scrub/);
+	assert.ok(at('SET it `inReview`') > tldr);
+	// the skills say how each tracker takes the report
+	assert.match(read('../skills/task-source/jira.md'), /report\.md[^\n]*uploadAttachmentToJiraIssue|uploadAttachmentToJiraIssue[^\n]*report\.md/);
+	assert.match(read('../skills/task-source/notion.md'), /QA report, run <N>/);
 });

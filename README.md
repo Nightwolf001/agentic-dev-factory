@@ -45,7 +45,7 @@ Then start `claude` in your repository. If it was already running, type `/reload
 /dev-factory:build TASK-1
 ```
 
-**5. Review the PR like any other.** Request changes and the next pass fixes them on the same branch. Merge when you are happy, or turn on auto-merge for the small ones ([Auto-merge](docs/reference.md#auto-merge)).
+**5. Review the PR like any other.** Each run leaves a QA report on the PR (cases, API requests, coverage, findings, decisions; `report.publish` can send it elsewhere) and a short TL;DR on the task ([QA report and TL;DR](docs/reference.md#qa-report-and-tldr)). Request changes and the next pass fixes them on the same branch. Merge when you are happy, or turn on auto-merge for the small ones ([Auto-merge](docs/reference.md#auto-merge)).
 
 **6. Let it run on its own** once you trust it. On a Mac:
 

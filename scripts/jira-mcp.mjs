@@ -8,8 +8,12 @@
 // Started as `dev-factory jira-mcp` (the launcher in the state folder), so an update never leaves a stale path behind.
 //
 // Tools: getJiraIssue, searchJiraIssuesUsingJql, getTransitionsForJiraIssue, transitionJiraIssue, addCommentToJiraIssue,
-// editJiraIssue, createJiraIssue, addRemoteLinkToJiraIssue, lookupJiraAccountId, uploadAttachmentToJiraIssue. Comments and
-// descriptions go in and out as text (see scripts/adf.mjs): `[~accountid:ID]` in a comment becomes a real mention.
+// editJiraIssueComment, editJiraIssue, createJiraIssue, addRemoteLinkToJiraIssue, lookupJiraAccountId, uploadAttachmentToJiraIssue.
+// Comments and descriptions go in and out as text (see scripts/adf.mjs): `[~accountid:ID]` in a comment becomes a real mention.
+//
+// editJiraIssueComment edits only the factory's own status comment of a run (scripts/status-lib.mjs): the comment is read first and
+// the edit refused unless it is a status comment of that issue, written by this account, of the same run as the new text, and
+// the newest comment on the issue.
 //
 // uploadAttachmentToJiraIssue reads only .dev-factory/evidence/<KEY>/run-N/ of the same ticket's worktree, takes a bare file name,
 // refuses a link that leads out of that folder, and does not upload a file already attached with the same name and size.
@@ -19,8 +23,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { adfToText, textToAdf } from './adf.mjs';
 import { get, load } from './config.mjs';
+import { uploadName } from './evidence-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
+import { parseStatus } from './status-lib.mjs';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const KEY = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
@@ -61,6 +67,7 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 		description: i.fields?.description ? (typeof i.fields.description === 'string' ? i.fields.description : adfToText(i.fields.description)) : '',
 		comments: (i.fields?.comment?.comments ?? []).map((c) => ({
 			id: c.id,
+			editId: c.id,
 			author: c.author?.accountId,
 			created: c.created,
 			body: typeof c.body === 'string' ? c.body : adfToText(c.body),
@@ -75,12 +82,25 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 			input: { issueIdOrKey: 'string' },
 			async run({ issueIdOrKey }) {
 				const k = issueKey(issueIdOrKey);
-				return flatten(
-					await call(
-						'GET',
-						`/issue/${k}?fields=summary,status,labels,issuetype,assignee,reporter,description,comment,issuelinks,attachment`,
-					),
+				const issue = await call(
+					'GET',
+					`/issue/${k}?fields=summary,status,labels,issuetype,assignee,reporter,description,comment,issuelinks,attachment`,
 				);
+				// the issue carries only the first comments; a reply is the newest one, on the last page of a long thread, so the
+				// comments are read page by page when there are more (as scripts/sources/jira.mjs reads them)
+				const embedded = issue?.fields?.comment;
+				if (embedded && (embedded.total ?? 0) > (embedded.comments ?? []).length) {
+					const all = [];
+					for (let startAt = 0, pages = 0; pages < 50; pages++) {
+						const page = await call('GET', `/issue/${k}/comment?orderBy=created&maxResults=100&startAt=${startAt}`);
+						const got = page?.comments ?? [];
+						all.push(...got);
+						startAt += got.length;
+						if (!got.length || startAt >= (page.total ?? startAt)) break;
+					}
+					issue.fields.comment = { ...embedded, comments: all };
+				}
+				return flatten(issue);
 			},
 		},
 		searchJiraIssuesUsingJql: {
@@ -124,6 +144,36 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 				if (!isDoc && (typeof commentBody !== 'string' || !commentBody.trim())) throw new Error('commentBody is required');
 				const r = await call('POST', `/issue/${issueKey(issueIdOrKey)}/comment`, { body: isDoc ? commentBody : textToAdf(commentBody) });
 				return { id: r?.id };
+			},
+		},
+		// The one edit of a comment the factory makes: its run's status comment, as the phases move on. Everything else on an issue is
+		// a person's or a notice that must stay as it was written, so the comment is read first and the edit refused unless it is a
+		// status comment (scripts/status-lib.mjs) written by this account, of this issue and of the same run as the new body.
+		editJiraIssueComment: {
+			description:
+				"Replace the text of the factory's own status comment for a run (from comment.mjs status). Refused for any other comment. commentBody is text or an Atlassian Document Format document, as addCommentToJiraIssue takes it.",
+			input: { issueIdOrKey: 'string', commentId: 'string', commentBody: 'string | object' },
+			async run({ issueIdOrKey, commentId, commentBody }) {
+				const k = issueKey(issueIdOrKey);
+				if (typeof commentId !== 'string' || !/^\d+$/.test(commentId)) throw new Error('commentId must be a Jira comment id (digits only)');
+				const isDoc = commentBody && typeof commentBody === 'object' && commentBody.type === 'doc' && Array.isArray(commentBody.content);
+				if (!isDoc && (typeof commentBody !== 'string' || !commentBody.trim())) throw new Error('commentBody is required');
+				const next = parseStatus(isDoc ? adfToText(commentBody) : commentBody);
+				if (!next || next.key !== k) throw new Error('the new text is not a status comment of this issue');
+				const have = await call('GET', `/issue/${k}/comment/${commentId}`);
+				const old = parseStatus(typeof have?.body === 'string' ? have.body : adfToText(have?.body));
+				if (!old || old.key !== k) throw new Error('that comment is not a status comment of this issue; only those are edited');
+				if (old.runId !== next.runId) throw new Error('that status comment belongs to another run');
+				const me = await call('GET', '/myself');
+				if (!me?.accountId || have?.author?.accountId !== me.accountId)
+					throw new Error('that status comment was not written by this account');
+				// a comment after it (a person's reply, a fix request) must stay after the factory's words: then the run writes a new
+				// status comment instead, which the caller does on this refusal
+				const newest = await call('GET', `/issue/${k}/comment?orderBy=-created&maxResults=1`);
+				if (String(newest?.comments?.[0]?.id ?? '') !== commentId)
+					throw new Error('that status comment is not the newest comment on the issue; add a new status comment instead');
+				await call('PUT', `/issue/${k}/comment/${commentId}`, { body: isDoc ? commentBody : textToAdf(commentBody) });
+				return { id: commentId };
 			},
 		},
 		editJiraIssue: {
@@ -204,12 +254,14 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 				if (!file.startsWith(dir + path.sep)) throw new Error('that file is not inside the run’s evidence folder');
 				const size = fs.statSync(file).size;
 				if (size > MAX_UPLOAD_BYTES) throw new Error(`the file is ${size} bytes; Jira takes at most ${MAX_UPLOAD_BYTES}`);
+				// attached as <KEY>-run-<N>-<name>, so a later run's file of the same name and size is a new attachment
+				const upload = uploadName({ key: k, run, name: fileName });
 				const have = (await call('GET', `/issue/${k}?fields=attachment`))?.fields?.attachment ?? [];
-				if (have.some((a) => a.filename === fileName && a.size === size)) return { skipped: 'already attached', fileName, size };
+				if (have.some((a) => a.filename === upload && a.size === size)) return { skipped: 'already attached', fileName: upload, size };
 				const form = new FormData();
-				form.append('file', new Blob([fs.readFileSync(file)]), fileName);
+				form.append('file', new Blob([fs.readFileSync(file)]), upload);
 				await call('POST', `/issue/${k}/attachments`, null, { form, headers: { 'X-Atlassian-Token': 'no-check' } });
-				return { attached: fileName, size };
+				return { attached: upload, size };
 			},
 		},
 	};

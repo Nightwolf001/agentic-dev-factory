@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { globToRegExp } from './env-build-files.mjs';
 import { redactText } from './scrub-lib.mjs';
 
 export const DEFAULT_MAX_MB = 9;
@@ -17,8 +18,49 @@ const within = (child, parent) => child === parent || child.startsWith(parent + 
 
 export const runDir = (root, key, run) => path.join(root, '.dev-factory', 'evidence', key, `run-${run}`);
 
-// -> { attach: [{ name, file, bytes, type, case }], skipped: [{ name, bytes, why }], problems: [] }
-export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB }) {
+// The name a file is attached under on the tracker: `<KEY>-run-<N>-<name>`, `name` being the file's bare name on disk
+// (`<case>-<step>.<ext>`, `<case>-probe-<n>.json`, `summary.md`). The run in the name keeps a later run's screenshot of the same
+// size from being taken for one already attached, and the key and run tell a person which run a file came from. Only a task key
+// (letters, digits and _ then -<digits>), a positive whole run and a bare name of letters, digits, `.`, `_` and `-` are taken, so
+// the name can carry no path, no other key and nothing a scrub would have to remove. Past MAX_UPLOAD_NAME characters the case part
+// is shortened and a short hash of the whole name is added, so two long cases stay apart and the key, run, step and extension stay.
+export const MAX_UPLOAD_NAME = 120;
+const TASK_KEY = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export function uploadName({ key, run, name }) {
+	if (typeof key !== 'string' || !TASK_KEY.test(key)) throw new Error(`the key ${JSON.stringify(key)} is not a task key`);
+	if (!Number.isInteger(run) || run < 1) throw new Error(`the run ${JSON.stringify(run)} is not a QA run number`);
+	if (typeof name !== 'string' || !SAFE_NAME.test(name) || name.includes('..')) throw new Error(`${JSON.stringify(name)} is not a bare file name`);
+	const prefix = `${key}-run-${run}-`;
+	if (prefix.length + name.length <= MAX_UPLOAD_NAME) return prefix + name;
+	// the step and extension: -<n>.<ext...> or -probe-<n>.json at the end; else the extension alone
+	const tail = /-(?:probe-)?\d+\.[^-]*$/.exec(name)?.[0] ?? /\.[^.-]*$/.exec(name)?.[0] ?? '';
+	const hash = `-${createHash('sha256').update(name).digest('hex').slice(0, 6)}`;
+	const room = MAX_UPLOAD_NAME - prefix.length - tail.length - hash.length;
+	if (room < 1) throw new Error(`${JSON.stringify(name)} is too long to name an upload`);
+	const head =
+		name
+			.slice(0, name.length - tail.length)
+			.slice(0, room)
+			.replace(/[._-]+$/, '') || 'x';
+	return prefix + head + hash + tail;
+}
+
+// What a file shows a person: `<case>: <the case's assertion>`, one line, redacted before it is cut (a secret across the cut would
+// otherwise survive as a prefix no rule recognises)
+export const MAX_SHOWS = 300;
+const showsLine = (c, slug, red) =>
+	red(
+		`${slug}: ${
+			String(c?.assertion ?? '')
+				.replace(/\s+/g, ' ')
+				.trim() || 'no assertion recorded'
+		}`,
+	).slice(0, MAX_SHOWS);
+
+// -> { attach: [{ name, upload, file, bytes, type, case, step, shows }], skipped: [{ name, bytes, why }], problems: [] }
+export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB, secrets = [], patterns = [] }) {
+	const red = (t) => redactText(t, { secrets, extraPatterns: patterns }).text;
 	const manifestFile = path.join(root, '.dev-factory', 'qa', `run-${run}.json`);
 	if (!fs.existsSync(manifestFile)) throw new Error(`no QA run ${run} in ${root}`);
 	const m = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
@@ -45,22 +87,49 @@ export function listEvidence({ root, run, maxMb = DEFAULT_MAX_MB }) {
 			out.problems.push(`${name} changed since it was recorded and is not attached`);
 			continue;
 		}
-		if (names.has(name)) continue; // Jira would show two files of one name; the first stands
-		names.add(name);
+		let upload;
+		try {
+			upload = uploadName({ key: m.key, run, name });
+		} catch (err) {
+			out.problems.push(`${name} is not attached: ${err.message}`);
+			continue;
+		}
+		if (names.has(upload)) continue; // Jira would show two files of one name; the first stands
+		names.add(upload);
 		const bytes = fs.statSync(real).size;
 		if (bytes > maxMb * 1024 * 1024) {
 			out.skipped.push({ name, bytes, why: `over ${maxMb} MB` });
 			continue;
 		}
-		out.attach.push({ name, file: real, bytes, type: e.type ?? 'image', case: e.case });
+		const shows = showsLine(
+			(m.cases ?? []).find((c) => c.slug === e.case),
+			e.case ?? name,
+			red,
+		);
+		out.attach.push({ name, upload, file: real, bytes, type: e.type ?? 'image', case: e.case, step: e.step ?? null, shows });
 	}
 	return out;
 }
 
 const lines = (t) => String(t ?? '').split('\n');
 
-// The changed files and the first hunks of the biggest ones, redacted. Not the whole diff: a person wants to see what the change is,
-// the PR has the rest.
+// Generated files: kept in the diff stat, never picked as a key hunk, since a lockfile or a snapshot is often the biggest file of a
+// change and says nothing about it.
+export const KEY_HUNK_SKIP = [
+	'**/*.lock',
+	'**/package-lock.json',
+	'**/yarn.lock',
+	'**/pnpm-lock.yaml',
+	'**/*.snap',
+	'**/__snapshots__/**',
+	'**/*.min.js',
+	'**/*.min.css',
+	'**/*.map',
+];
+const SKIP_RES = KEY_HUNK_SKIP.map(globToRegExp);
+
+// The changed files and the first hunks of the biggest ones that are not generated (KEY_HUNK_SKIP), redacted. Not the whole diff: a
+// person wants to see what the change is, the PR has the rest.
 export function diffDigest({ root, base, head = 'HEAD', hunkFiles = 3, hunkLines = 30, secrets = [], patterns = [] }) {
 	const git = (...a) => execFileSync('git', ['-C', root, ...a], { encoding: 'utf8', maxBuffer: 128 << 20, stdio: ['ignore', 'pipe', 'ignore'] });
 	let stat = '';
@@ -74,13 +143,15 @@ export function diffDigest({ root, base, head = 'HEAD', hunkFiles = 3, hunkLines
 		return { stat: '', hunks: '', note: `the diff against ${base} could not be read` };
 	}
 	const files = patch.split(/^diff --git /m).filter(Boolean);
+	const fileOf = (f) => lines(f)[0].replace(/^a\/(\S+) b\/.*/, '$1');
 	const biggest = files
+		.filter((f) => !SKIP_RES.some((re) => re.test(fileOf(f))))
 		.map((f) => ({ f, n: lines(f).length }))
 		.sort((a, b) => b.n - a.n)
 		.slice(0, hunkFiles);
 	const hunks = biggest.map(({ f }) => {
 		const ls = lines(f);
-		const header = ls[0].replace(/^a\/(\S+) b\/.*/, '$1');
+		const header = fileOf(f);
 		const body = ls.slice(ls.findIndex((l) => l.startsWith('@@'))).slice(0, hunkLines);
 		return `--- ${header}\n${body.join('\n')}`;
 	});
@@ -101,6 +172,7 @@ export function summaryText({ root, run, listing, digest, secrets = [], patterns
 		);
 	out.push('', 'Cases');
 	for (const c of m.cases ?? []) out.push(`- ${c.slug} (${c.kind ?? 'ui'}): ${c.status}${c.assertion ? ` - ${c.assertion}` : ''}`);
+	if (listing.attach.length) out.push('', 'Files', ...listing.attach.map((a) => `- ${a.upload}: ${a.shows}`));
 	if (digest?.stat) out.push('', 'Change', digest.stat);
 	if (digest?.hunks) out.push('', 'Key hunks', digest.hunks);
 	if (digest?.note) out.push('', digest.note);

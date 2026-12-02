@@ -37,3 +37,27 @@ test('the builder pushes the ticket branch before it writes blocked.json', () =>
 		assert.doesNotMatch(rule, /--force|\s-f\b/, `${name}: never forced`);
 	}
 });
+
+test('ship writes the decisions section from run.json', () => {
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	const para = ship.split('\n').find((l) => l.includes('Decisions made without a person')) ?? '';
+	assert.match(para, /`decisions` in `?\.dev-factory\/run\.json`?/);
+	assert.doesNotMatch(para, /If the prompt passed you a decision/);
+});
+
+test('the spec reviewer treats a decision as a criterion and one outside the ticket scope as High', () => {
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/review/SKILL.md', import.meta.url), 'utf8');
+	for (const [name, text] of [
+		['factory-reviewer.md', reviewer],
+		['review/SKILL.md', skill],
+	]) {
+		assert.match(text, /decision[^\n]*criterion/i, name);
+		assert.match(text, /decision[^\n]*outside[^\n]*scope[^\n]*High/i, name);
+	}
+});
+
+test('ship names the exact decisions heading auto-merge looks for', () => {
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	assert.match(ship, /`## Decisions made without a person`/);
+});

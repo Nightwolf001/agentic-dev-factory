@@ -24,6 +24,7 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 		return m[1];
 	};
 	const json = (args) => JSON.parse(gh(args) || 'null');
+	let selfLogin;
 
 	const stateFrom = (issue) => {
 		if (String(issue.state).toLowerCase() === 'closed') return 'done';
@@ -82,12 +83,17 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 		},
 		async comments(key) {
 			const i = json(['issue', 'view', numberOf(key), '--json', 'comments', ...repoArgs]);
-			return (i.comments ?? []).map((c) => ({
-				id: String(c.id ?? c.url ?? c.createdAt),
-				author: c.author?.login ?? null,
-				created: c.createdAt,
-				body: c.body ?? '',
-			}));
+			// id stays the node id the frontier fingerprints; editId is the number the REST API edits a comment by
+			return (i.comments ?? []).map((c) => {
+				const editId = /#issuecomment-(\d+)$/.exec(c.url ?? '')?.[1];
+				return {
+					id: String(c.id ?? c.url ?? c.createdAt),
+					...(editId ? { editId } : {}),
+					author: c.author?.login ?? null,
+					created: c.createdAt,
+					body: c.body ?? '',
+				};
+			});
 		},
 		async create({ title, body, type, labels = [label], blockedBy = [], parent }) {
 			const refs = blockedBy.length ? `\n\nBlocked by: ${blockedBy.join(', ')}` : '';
@@ -122,8 +128,23 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 			}
 			if (edit.length > 3 + repoArgs.length) gh(edit);
 		},
-		async comment(key, text) {
-			gh(['issue', 'comment', numberOf(key), '--body-file', '-', ...repoArgs], text);
+		// GitHub has no comment threads, so a parentId is accepted and ignored. -> { id } from the URL gh prints, when it prints one
+		async comment(key, text, { parentId } = {}) {
+			void parentId;
+			const out = gh(['issue', 'comment', numberOf(key), '--body-file', '-', ...repoArgs], text);
+			const id = /#issuecomment-(\d+)/.exec(String(out ?? ''))?.[1];
+			return id ? { id } : undefined;
+		},
+		// The login gh writes as, so a status comment is edited only when it is this account's own; read once
+		async self() {
+			if (selfLogin === undefined) selfLogin = String(gh(['api', 'user', '--jq', '.login']) ?? '').trim() || null;
+			return selfLogin;
+		},
+		// Rewrites one comment (the run's status comment): the body goes as JSON on stdin, never through a shell or an argument
+		async editComment(key, editId, text) {
+			numberOf(key);
+			if (!/^\d+$/.test(String(editId ?? ''))) throw new Error(`${editId} is not a GitHub comment id (digits only)`);
+			gh(['api', '-X', 'PATCH', `repos/${repo ?? '{owner}/{repo}'}/issues/comments/${editId}`, '--input', '-'], JSON.stringify({ body: text }));
 		},
 		// The PR already carries the screenshots; the issue gets one comment that points at the branch and the PR.
 		async link(key, { branch, pr, qaVerdict }) {

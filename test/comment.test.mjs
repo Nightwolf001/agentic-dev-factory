@@ -11,15 +11,21 @@ import {
 	compose,
 	composeAdf,
 	composeHtml,
+	decisionCount,
 	defang,
 	findFixRequest,
 	findReplies,
 	isFixLine,
+	tldrPosted,
+	linkify,
 	markerLine,
 	markerOf,
 	paragraph,
+	parseDecisions,
+	renderHtml,
 	tagLine,
 } from '../scripts/comment-lib.mjs';
+import { parseStatus, phaseHistory, statusBody } from '../scripts/status-lib.mjs';
 
 test('a comment is a tag line, one short paragraph and a marker line that is always last', () => {
 	const c = compose({
@@ -44,6 +50,7 @@ test('a comment is a tag line, one short paragraph and a marker line that is alw
 	);
 	assert.equal(markerLine('factory'), '[dev-factory] blocked: factory');
 	assert.equal(markerLine('evidence', 'run-2'), '[dev-factory] evidence: run-2');
+	assert.equal(markerLine('report'), '[dev-factory] report');
 	assert.throws(() => compose({ kind: 'nope', text: 'x' }), /kind must be one of/);
 	assert.throws(() => compose({ kind: 'summary', text: '  \n ' }), /needs some text/);
 });
@@ -553,4 +560,414 @@ test('compose and compose-adf read the ask from --ask-file, verbatim', () => {
 	const bothAdf = run('compose-adf', '--kind', 'question', '--text', 'stuck', '--ask', 'x', '--ask-file', file);
 	assert.equal(bothAdf.status, 1);
 	assert.equal(run('compose', '--kind', 'question', '--text', 'stuck', '--ask-file', path.join(dir, 'nope.txt')).status, 1);
+});
+
+// ---- the status comment: links, HTML, and the status and phases commands ----
+
+const REPO = 'https://github.com/o/r';
+const TASK = 'https://example.atlassian.net/browse/{key}';
+
+test('linkify links PRs, heads and keys', () => {
+	const t = 'PR #12 is open; see #13, head=abc1234 and `deadbeefcafe`, for APP-7 (not UTF-8).';
+	const once = linkify(t, { repoUrl: REPO, taskUrl: TASK, key: 'APP-1' });
+	assert.equal(
+		once,
+		'PR [#12](https://github.com/o/r/pull/12) is open; see [#13](https://github.com/o/r/pull/13), head=[abc1234](https://github.com/o/r/commit/abc1234) and [`deadbeefcafe`](https://github.com/o/r/commit/deadbeefcafe), for [APP-7](https://example.atlassian.net/browse/APP-7) (not UTF-8).',
+	);
+	assert.equal(linkify(once, { repoUrl: REPO, taskUrl: TASK, key: 'APP-1' }), once, 'a text already linked is left as it is');
+	assert.equal(linkify('```\nhead=abc1234 #12\n```', { repoUrl: REPO }), '```\nhead=abc1234 #12\n```', 'a fenced block is left alone');
+	assert.equal(
+		linkify('x #12\n[dev-factory] phase: ship done run=1 head=abc1234', { repoUrl: REPO }),
+		'x [#12](https://github.com/o/r/pull/12)\n[dev-factory] phase: ship done run=1 head=abc1234',
+		'the marker line stays as resume reads it',
+	);
+});
+
+test('linkify leaves a non-https base alone', () => {
+	const t = 'PR #12 head=abc1234 APP-7';
+	assert.equal(linkify(t, { repoUrl: 'http://github.com/o/r', taskUrl: 'javascript:alert(1)/{key}' }), t);
+	assert.equal(linkify(t, {}), t);
+	assert.equal(linkify(t, { repoUrl: 'https://github.com/o/r) [x](https://evil' }), t, 'a base with a space or a bracket is not used');
+});
+
+test('renderHtml renders a table and a fenced block and escapes script tags', () => {
+	const md = [
+		'### Coverage',
+		'| file | lines |',
+		'| --- | ---: |',
+		'| `a.ts` | 81% |',
+		'',
+		'```',
+		'<script>alert(1)</script>',
+		'```',
+		'',
+		'- one <b>',
+		'- [two](https://x.test/a?b=1&c=2)',
+		'',
+		'plain <script>x</script> and [bad](javascript:alert(1))',
+	].join('\n');
+	const html = renderHtml(md);
+	assert.match(html, /<h3>Coverage<\/h3>/);
+	assert.match(
+		html,
+		/<table><thead><tr><th>file<\/th><th>lines<\/th><\/tr><\/thead><tbody><tr><td><code>a\.ts<\/code><\/td><td>81%<\/td><\/tr><\/tbody><\/table>/,
+	);
+	assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/code><\/pre>/);
+	assert.match(html, /<ul><li>one &lt;b&gt;<\/li><li><a href="https:\/\/x\.test\/a\?b=1&amp;c=2">two<\/a><\/li><\/ul>/);
+	assert.doesNotMatch(html, /<script>/);
+	assert.doesNotMatch(html, /href="javascript/);
+});
+
+test('renderHtml keeps the marker line last and plain', () => {
+	const body = linkify(
+		statusBody({ key: 'APP-1', runId: '17', phases: [{ text: 'ship done head=abc1234' }], sections: { summary: '**bold** PR #3' } }),
+		{ repoUrl: REPO, taskUrl: TASK, key: 'APP-1' },
+	);
+	const html = renderHtml(body);
+	assert.ok(html.endsWith('<p>[dev-factory] phase: ship done run=17 head=abc1234</p>'), html);
+	assert.match(html, /^<p><strong>dev-factory run 17<\/strong> <a href="https:\/\/example\.atlassian\.net\/browse\/APP-1">APP-1<\/a><\/p>/);
+	assert.equal(parseStatus(body).key, 'APP-1', 'a linked key still reads back as the key');
+	assert.deepEqual(parseStatus(body).phases, [{ text: 'ship done head=abc1234' }], 'a linked head reads back plain');
+});
+
+test('a bare @name in a section or a phase is shown as code, so the status comment pings nobody', () => {
+	const body = statusBody({
+		key: 'APP-1',
+		runId: '1',
+		phases: [{ text: 'build done by @bot' }],
+		sections: { summary: 'Bump @types/node\n```\n@x\n```' },
+	});
+	assert.match(body, /Bump `@types\/node`/);
+	assert.match(body, /```\n@x\n```/, 'inside a fenced block a mention pings nobody and is left alone');
+	assert.match(body, /- phase: build done by `@bot`/);
+});
+
+test('comment.mjs status prints create, then edit for the same run', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cs-'));
+	const f = path.join(dir, 'c.json');
+	fs.writeFileSync(f, '[]');
+	const one = run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'claim started');
+	assert.equal(one.status, 0, one.stderr);
+	const a = JSON.parse(one.stdout);
+	assert.equal(a.action, 'create');
+	assert.equal(a.id, null);
+	fs.writeFileSync(f, JSON.stringify([{ id: '10', editId: '10', author: 'f', created: 't', body: a.body }]));
+	const s = path.join(dir, 's.md');
+	fs.writeFileSync(s, 'Built in PR #4.');
+	const two = JSON.parse(
+		run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'build done head=abc1234', '--summary-file', s, '--repo-url', REPO)
+			.stdout,
+	);
+	assert.equal(two.action, 'edit');
+	assert.equal(two.id, '10');
+	assert.match(two.body, /Built in PR \[#4\]\(https:\/\/github\.com\/o\/r\/pull\/4\)\./);
+	assert.match(two.body, /\[dev-factory\] phase: build done run=17 head=abc1234$/);
+	const html = JSON.parse(run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'qa done', '--format', 'html').stdout);
+	assert.ok(html.body.startsWith('<p><strong>dev-factory run 17</strong> APP-1</p>'), html.body);
+	assert.equal(run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'x', '--format', 'adf').status, 1);
+	assert.equal(run('status', '--file', f, '--key', 'APP-1', '--phase', 'x').status, 1, 'a status needs --run');
+});
+
+test('comment.mjs phases lists resume started lines from a status comment', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-cp-')), 'c.json');
+	const body = statusBody({ key: 'APP-1', runId: '20', phases: [{ text: 'claim started' }, { text: 'resume started (budget) head=abc1234' }] });
+	fs.writeFileSync(
+		f,
+		JSON.stringify([
+			{ id: 'a', author: 'f', created: 't1', body: '[dev-factory] phase: resume started run=19 head=bbbbbbb' },
+			{ id: 'b', author: 'f', created: 't2', body },
+		]),
+	);
+	const h = JSON.parse(spawnSync(process.execPath, [bin, 'phases', '--file', f], { encoding: 'utf8' }).stdout);
+	assert.deepEqual(
+		h.filter((p) => p.text.startsWith('resume started')).map((p) => [p.text, p.runId, p.commentId]),
+		[
+			['resume started run=19 head=bbbbbbb', '19', 'a'],
+			['resume started (budget) head=abc1234', '20', 'b'],
+		],
+	);
+});
+
+// ---- decisions: a typed kind, read back ----
+
+const DECISION = { option: 'keep the CSV export', why: 'it is in the ticket scope and can be undone', followup: 'add the XLSX export' };
+
+test('a decision comment has three lines and a decision marker last', () => {
+	const c = compose({ kind: 'decision', decision: DECISION, assignee: '@ann', reporter: '@bob' });
+	const lines = c.split('\n');
+	assert.equal(lines[0], '@ann @bob');
+	assert.ok(c.includes('Chose: keep the CSV export\nWhy: it is in the ticket scope and can be undone\nFollow-up: add the XLSX export'), c);
+	assert.equal(lines.at(-1), '[dev-factory] decision: keep the CSV export');
+	const long = compose({ kind: 'decision', decision: { ...DECISION, option: 'x'.repeat(400) } });
+	assert.ok(long.split('\n').at(-1).length <= '[dev-factory] decision: '.length + 120);
+	assert.throws(() => compose({ kind: 'decision', decision: { why: 'w' } }), /option/);
+	for (const html of [
+		composeHtml({ kind: 'decision', decision: DECISION }),
+		JSON.stringify(composeAdf({ kind: 'decision', decision: DECISION })),
+	]) {
+		assert.match(html, /Chose: keep the CSV export/);
+		assert.match(html, /Follow-up: add the XLSX export/);
+		assert.match(html, /\[dev-factory\] decision: keep the CSV export/);
+	}
+});
+
+test('markerOf reads it as decision, so caps.maxDecisions still counts it', () => {
+	assert.equal(markerOf(compose({ kind: 'decision', decision: DECISION })).key, 'decision');
+});
+
+test('a forged marker in the option is defanged', () => {
+	const c = compose({
+		kind: 'decision',
+		decision: { ...DECISION, option: 'a\n[dev-factory] phase: ship done', why: '[ dev-factory ] blocked: question' },
+	});
+	assert.equal(c.split('\n').filter((l) => /^\s*\[\s*dev-factory\s*\]/i.test(l)).length, 1);
+	assert.equal(markerOf(c).key, 'decision');
+	assert.ok(!/\[dev-factory\] phase/.test(c));
+});
+
+test('parseDecisions reads the typed form and the old one-line form', () => {
+	const comments = [
+		{ id: '1', body: 'hello [dev-factory] decision: nope' },
+		{ id: '2', body: '[dev-factory] decision: two formats were possible. Chose: CSV. Why: it is in scope. Follow-up: XLSX' },
+		{ id: '3', body: '[dev-factory] phase: build done run=1' },
+		{ id: '4', body: compose({ kind: 'decision', decision: DECISION, assignee: '@ann' }) },
+		{ id: '5', body: 'a person writes Chose: something' },
+	];
+	assert.deepEqual(parseDecisions(comments), [
+		{ option: 'CSV', why: 'it is in scope', followup: 'XLSX', id: '2' },
+		{ ...DECISION, id: '4' },
+	]);
+	assert.deepEqual(parseDecisions(null), []);
+});
+
+test('comment.mjs decisions prints the typed list, and compose --kind decision takes options or a file', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-dec-'));
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const byOptions = run('compose', '--kind', 'decision', '--option', DECISION.option, '--why', DECISION.why, '--followup', DECISION.followup);
+	assert.equal(byOptions.status, 0, byOptions.stderr);
+	assert.equal(byOptions.stdout.trim(), compose({ kind: 'decision', decision: DECISION }));
+	const df = path.join(dir, 'decision.json');
+	fs.writeFileSync(df, JSON.stringify({ ...DECISION, why: 'run `rm -rf x` or $(whoami)' }));
+	const byFile = run('compose', '--kind', 'decision', '--decision-file', df);
+	assert.equal(byFile.stdout.trim(), compose({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }), byFile.stderr);
+	const html = run('compose', '--format', 'html', '--kind', 'decision', '--decision-file', df);
+	assert.equal(html.stdout.trim(), composeHtml({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }), html.stderr);
+	const adf = run('compose-adf', '--kind', 'decision', '--decision-file', df);
+	assert.deepEqual(
+		JSON.parse(adf.stdout),
+		composeAdf({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }),
+		adf.stderr,
+	);
+	assert.equal(run('compose', '--kind', 'decision', '--decision-file', df, '--option', 'x').status, 1);
+	const f = path.join(dir, 'comments.json');
+	fs.writeFileSync(f, JSON.stringify([{ id: '9', body: compose({ kind: 'decision', decision: DECISION }) }]));
+	const r = run('decisions', '--file', f);
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout), [{ ...DECISION, id: '9' }]);
+});
+
+test('comment.mjs status keeps a link-heavy body within the limit after linking and rendering, marker last', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cl-'));
+	const f = path.join(dir, 'c.json');
+	fs.writeFileSync(f, '[]');
+	const heavy = Array.from({ length: 600 }, (_, i) => `\`${(0xabc0000 + i).toString(16)}\` APP-${i} #${i + 1}`).join('\n');
+	const files = ['summary', 'coverage', 'evidence'].map((s) => {
+		const p = path.join(dir, `${s}.md`);
+		fs.writeFileSync(p, heavy);
+		return [`--${s}-file`, p];
+	});
+	const args = [
+		'status',
+		'--file',
+		f,
+		'--key',
+		'APP-1',
+		'--run',
+		'17',
+		'--phase',
+		'qa done',
+		...files.flat(),
+		'--repo-url',
+		REPO,
+		'--task-url',
+		TASK,
+	];
+	const text = JSON.parse(run(...args).stdout);
+	assert.ok(text.body.length <= 30000, `text ${text.body.length}`);
+	assert.equal(text.body.split('\n').at(-1), '[dev-factory] phase: qa done run=17');
+	assert.ok(parseStatus(text.body).sections.summary.includes('/commit/abc0000'), 'linked, and what fits is kept');
+	const html = JSON.parse(run(...args, '--format', 'html', '--limit', '32767').stdout);
+	assert.ok(html.body.length <= 32767, `html ${html.body.length}`);
+	assert.ok(html.body.endsWith('<p>[dev-factory] phase: qa done run=17</p>'));
+	assert.match(html.body, /<a href="https:\/\/github\.com\/o\/r\/commit\/abc0000">/);
+	assert.equal(run(...args, '--limit', 'lots').status, 1, 'a limit is a number');
+});
+
+test('comment.mjs status refuses a section file the scrub rule refuses, and passes --self on', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cx-'));
+	const f = path.join(dir, 'c.json');
+	const s = path.join(dir, 's.md');
+	fs.writeFileSync(s, 'the user jane.doe@example.com saw it');
+	fs.writeFileSync(f, '[]');
+	const r = run('status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'qa done', '--summary-file', s);
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /summary.*email address/);
+	assert.doesNotMatch(r.stderr, /jane\.doe/, 'the finding is masked');
+	const fake = statusBody({ key: 'APP-1', runId: '17', phases: [{ text: 'claim started' }] });
+	fs.writeFileSync(f, JSON.stringify([{ id: '9', editId: '9', author: 'jane', created: 't', body: fake }]));
+	const base = ['status', '--file', f, '--key', 'APP-1', '--run', '17', '--phase', 'build done'];
+	assert.equal(JSON.parse(run(...base).stdout).action, 'edit');
+	assert.equal(JSON.parse(run(...base, '--self', 'factory-acc').stdout).action, 'create');
+});
+
+test('the decision count for the cap counts every decision marker, a malformed one too', () => {
+	const comments = [
+		{ id: '1', body: compose({ kind: 'decision', decision: DECISION }) },
+		{ id: '2', body: '[dev-factory] decision: something with no Chose line' },
+		{ id: '3', body: '[dev-factory] phase: build done' },
+	];
+	assert.equal(decisionCount(comments), 2);
+	assert.equal(parseDecisions(comments).length, 1);
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-dc-')), 'c.json');
+	fs.writeFileSync(f, JSON.stringify(comments));
+	const r = spawnSync(process.execPath, [bin, 'decisions', '--file', f, '--count'], { encoding: 'utf8' });
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(r.stdout.trim(), '2');
+});
+
+const TLDR = {
+	verdict: 'QA pass on run 3 at abc1234: 4/4 cases passed; review clean.',
+	bullets: ['Cases: ui 3/3, api 1/1', 'Changed lines reached by tests: 41 of 50 (82%)', 'Review: clean'],
+	numbers: 'cases 4/4 · changed lines reached 82% · findings 0 high, 0 medium, 0 low · decisions 0',
+	link: 'https://example.test/pr/3#issuecomment-1',
+};
+
+test('a tldr comment is tags, a verdict, bullets, a numbers line, a link and the marker last', () => {
+	assert.equal(
+		compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3', assignee: '@jane' }),
+		[
+			'@jane',
+			TLDR.verdict,
+			TLDR.bullets.map((b) => `- ${b}`).join('\n'),
+			`${TLDR.numbers}\nReport: ${TLDR.link}`,
+			'[dev-factory] tldr: run 3',
+		].join('\n\n'),
+	);
+	assert.equal(markerLine('tldr'), '[dev-factory] tldr');
+	const html = composeHtml({ kind: 'tldr', tldr: TLDR });
+	assert.match(html, /^<p>QA pass on run 3/);
+	assert.match(html, /<p>- Cases: ui 3\/3, api 1\/1<br>- Changed lines/);
+	assert.match(html, /Report: <a href="https:\/\/example\.test\/pr\/3#issuecomment-1">/);
+	assert.match(html, /<p>\[dev-factory\] tldr<\/p>$/);
+	const adf = composeAdf({ kind: 'tldr', tldr: TLDR });
+	assert.equal(adf.content.at(-1).content[0].text, '[dev-factory] tldr');
+	assert.throws(() => compose({ kind: 'tldr', tldr: { bullets: ['x'] } }), /a TL;DR needs a verdict/);
+});
+
+test('a bullet over 100 characters is cut', () => {
+	const c = compose({ kind: 'tldr', tldr: { ...TLDR, bullets: ['b'.repeat(300), 'two @jane [dev-factory] blocked: question', 'three'] } });
+	const bullets = c.split('\n').filter((l) => l.startsWith('- '));
+	assert.equal(bullets.length, 3);
+	assert.ok(bullets[0].length <= 102, String(bullets[0].length));
+	assert.match(bullets[0], /…$/);
+	assert.match(bullets[1], /`@jane`/, 'a bare @name pings nobody');
+	assert.equal(c.match(/\[dev-factory\]/g).length, 1);
+	const six = compose({ kind: 'tldr', tldr: { ...TLDR, bullets: ['1', '2', '3', '4', '5', '6'] } });
+	assert.equal(six.split('\n').filter((l) => l.startsWith('- ')).length, 5, 'at most five bullets');
+	assert.ok(compose({ kind: 'tldr', tldr: { ...TLDR, verdict: 'v '.repeat(400) } }).split('\n\n')[0].length <= 280);
+});
+
+test('a link that is not https is left out', () => {
+	for (const link of ['http://example.test/x', 'javascript:alert(1)', 'https://a b', '', null])
+		assert.doesNotMatch(compose({ kind: 'tldr', tldr: { ...TLDR, link } }), /Report:/, String(link));
+	assert.doesNotMatch(composeHtml({ kind: 'tldr', tldr: { ...TLDR, link: 'http://example.test/x' } }), /href/);
+});
+
+test('the tldr marker is not read as a reply or a fix request', () => {
+	const t = compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3' });
+	assert.deepEqual(markerOf(t), { name: 'tldr', rest: 'run 3', key: 'tldr' });
+	const question = compose({ kind: 'question', text: 'Which one?', ask: 'A or B' });
+	// a person answered, the factory took it up and later posted its TL;DR: the answer was taken up, nothing is waiting
+	const answered = [
+		{ id: '1', author: 'bot', body: question },
+		{ id: '2', author: 'jane', body: 'B please' },
+		{ id: '3', author: 'bot', body: t },
+	];
+	assert.deepEqual(findReplies(answered).replies, []);
+	assert.deepEqual(findReplies([{ id: '1', author: 'bot', body: t }]), { question: null, replies: [], cancelled: false });
+	// the TL;DR is a factory comment: a fix request before it was answered, one after it stands
+	assert.equal(
+		findFixRequest(
+			[
+				{ id: '1', body: 'dev-factory fix rename it' },
+				{ id: '2', body: t },
+			],
+			{ prOpen: true },
+		),
+		null,
+	);
+	assert.equal(
+		findFixRequest(
+			[
+				{ id: '2', body: t },
+				{ id: '3', body: 'dev-factory fix rename it' },
+			],
+			{ prOpen: true },
+		)?.id,
+		'3',
+	);
+	// and it is not a phase: resume counting reads the phases around it only
+	const status = statusBody({ key: 'TASK-1', runId: '9', phases: [{ text: 'ship done head=abc1234' }] });
+	assert.deepEqual(
+		phaseHistory([
+			{ id: 's', body: status },
+			{ id: 't', body: t },
+		]).map((p) => p.text),
+		['ship done head=abc1234'],
+	);
+});
+
+test('comment.mjs compose --kind tldr reads --tldr-file, takes --link, and renders html', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-tldr-'));
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const f = path.join(dir, 'tldr.json');
+	fs.writeFileSync(f, JSON.stringify({ ...TLDR, link: null }));
+	const text = run('compose', '--kind', 'tldr', '--tldr-file', f, '--detail', 'run 3', '--link', TLDR.link);
+	assert.equal(text.status, 0, text.stderr);
+	assert.equal(text.stdout.trim(), compose({ kind: 'tldr', tldr: TLDR, detail: 'run 3' }));
+	const html = run('compose', '--format', 'html', '--kind', 'tldr', '--tldr-file', f);
+	assert.equal(html.stdout.trim(), composeHtml({ kind: 'tldr', tldr: { ...TLDR, link: null } }), html.stderr);
+	const adf = run('compose-adf', '--kind', 'tldr', '--tldr-file', f);
+	assert.deepEqual(JSON.parse(adf.stdout), composeAdf({ kind: 'tldr', tldr: { ...TLDR, link: null } }), adf.stderr);
+	assert.equal(run('compose', '--kind', 'tldr').status, 1, 'a tldr needs its file');
+});
+
+test('a TL;DR is posted once per QA head, whatever its run number, and only the factory’s own counts', () => {
+	const t = (detail, author = 'bot') => ({ id: detail, author, body: compose({ kind: 'tldr', tldr: TLDR, detail }) });
+	const comments = [t('run 2 head=abc1234'), { id: 'x', author: 'jane', body: 'thanks' }];
+	assert.equal(tldrPosted(comments, { head: 'abc1234' }), true);
+	assert.equal(tldrPosted(comments, { head: 'abc1234def0000' }), true, 'a longer head is cut to seven');
+	// .dev-factory/qa was recreated and run numbers restarted: run 2 again, at another head, is a new TL;DR
+	assert.equal(tldrPosted(comments, { head: 'fff9999' }), false);
+	assert.equal(tldrPosted([t('run 2')], { head: 'abc1234' }), false, 'an older marker with no head names no head');
+	assert.equal(tldrPosted([t('run 2 head=abc1234', 'jane')], { head: 'abc1234', self: 'bot' }), false, 'a person’s look-alike');
+	assert.equal(tldrPosted([t('run 2 head=abc1234', 'bot')], { head: 'abc1234', self: 'bot' }), true);
+	assert.equal(tldrPosted([{ id: 'q', body: 'quoted\n> [dev-factory] tldr: run 2 head=abc1234' }], { head: 'abc1234' }), false);
+	assert.throws(() => tldrPosted([], { head: 'zz' }), /head/);
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-tp-')), 'c.json');
+	fs.writeFileSync(f, JSON.stringify(comments));
+	const run = (...a) => spawnSync(process.execPath, [bin, 'tldr-posted', '--file', f, ...a], { encoding: 'utf8' });
+	assert.equal(run('--head', 'abc1234').stdout.trim(), 'true');
+	assert.equal(run('--head', 'abc1234', '--self', 'other').stdout.trim(), 'false');
 });

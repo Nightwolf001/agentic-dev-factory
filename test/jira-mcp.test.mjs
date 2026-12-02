@@ -7,6 +7,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { configFromEnv, handle, makeTools, MAX_UPLOAD_BYTES, worktreeRoots } from '../scripts/jira-mcp.mjs';
 import { entry, merge } from '../scripts/jira-mcp-config.mjs';
+import { textToAdf } from '../scripts/adf.mjs';
+import { statusBody } from '../scripts/status-lib.mjs';
 
 const ok = (body, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
 
@@ -68,6 +70,7 @@ test('the issue comes back flattened, with people and comments as text', async (
 	assert.equal(i.description, 'Do it');
 	assert.deepEqual(i.assignee, { accountId: 'a1', displayName: 'Jane' });
 	assert.equal(i.comments[0].body, '@Omar ok?');
+	assert.equal(i.comments[0].editId, '5', 'a Jira comment is edited by its own id');
 	assert.deepEqual(i.attachments, [{ filename: 'a.png', size: 5 }]);
 	assert.match(seen[0].init.headers.Authorization, /^Basic /);
 	assert.equal(Buffer.from(seen[0].init.headers.Authorization.slice(6), 'base64').toString(), 'a@b.c:tok');
@@ -165,28 +168,46 @@ function worktree(key = 'APP-1') {
 const upload = (extra = {}) => [/^POST \/issue\/APP-1\/attachments/, (m, init) => ((extra.log ??= []).push(init), ok([{ id: '1' }]))];
 const attachments = (list) => [/^GET \/issue\/APP-1\?fields=attachment/, () => ok({ fields: { attachment: list } })];
 
-test('an evidence file of this ticket is uploaded once, by bare name, with the header Jira requires', async () => {
+test('an evidence file of this ticket is uploaded once, under its upload name, with the header Jira requires', async () => {
 	const w = worktree();
 	const log = [];
 	const { tools } = server([attachments([]), [/^POST \/issue\/APP-1\/attachments/, (m, init) => (log.push(init), ok([{}]))]]);
 	const r = await tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' });
-	assert.deepEqual(r, { attached: 'login-1.png', size: 2048 });
+	assert.deepEqual(r, { attached: 'APP-1-run-1-login-1.png', size: 2048 });
 	assert.equal(log[0].headers['X-Atlassian-Token'], 'no-check');
 	assert.ok(log[0].body instanceof FormData);
-	assert.equal(log[0].body.get('file').name, 'login-1.png');
-	// the same name and size: not uploaded again
-	const again = server([attachments([{ filename: 'login-1.png', size: 2048 }]), [/attachments$/, () => assert.fail('uploaded twice')]]);
-	assert.deepEqual(await again.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' }), {
-		skipped: 'already attached',
-		fileName: 'login-1.png',
-		size: 2048,
-	});
-	// the same name with a different size is a different file
-	const changed = server([attachments([{ filename: 'login-1.png', size: 1 }]), [/^POST \/issue\/APP-1\/attachments/, () => ok([{}])]]);
+	assert.equal(log[0].body.get('file').name, 'APP-1-run-1-login-1.png');
+	// a different size under the same upload name is a different file
+	const changed = server([attachments([{ filename: 'APP-1-run-1-login-1.png', size: 1 }]), [/^POST \/issue\/APP-1\/attachments/, () => ok([{}])]]);
 	assert.equal(
 		(await changed.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' })).attached,
-		'login-1.png',
+		'APP-1-run-1-login-1.png',
 	);
+});
+
+test("the same run's file is still skipped when already attached", async () => {
+	const w = worktree();
+	const again = server([attachments([{ filename: 'APP-1-run-1-login-1.png', size: 2048 }]), [/attachments$/, () => assert.fail('uploaded twice')]]);
+	assert.deepEqual(await again.tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 1, fileName: 'login-1.png' }), {
+		skipped: 'already attached',
+		fileName: 'APP-1-run-1-login-1.png',
+		size: 2048,
+	});
+});
+
+test('a same-size screenshot from a later run is uploaded, not skipped', async () => {
+	const w = worktree();
+	const run2 = path.join(w.dir, '.dev-factory/evidence/APP-1/run-2');
+	fs.mkdirSync(run2, { recursive: true });
+	fs.writeFileSync(path.join(run2, 'home-1.png'), Buffer.alloc(2048, 9));
+	const log = [];
+	const { tools } = server([
+		attachments([{ filename: 'APP-1-run-1-home-1.png', size: 2048 }]),
+		[/^POST \/issue\/APP-1\/attachments/, (m, init) => (log.push(init), ok([{}]))],
+	]);
+	const r = await tools.uploadAttachmentToJiraIssue.run({ issueIdOrKey: 'APP-1', worktree: w.dir, run: 2, fileName: 'home-1.png' });
+	assert.deepEqual(r, { attached: 'APP-1-run-2-home-1.png', size: 2048 });
+	assert.equal(log.length, 1);
 });
 
 test('an attachment is refused when it is not the ticket’s own evidence, however the path is written', async () => {
@@ -231,6 +252,7 @@ test('the MCP handshake, the tool list and a call, as a client sends them', asyn
 		'getTransitionsForJiraIssue',
 		'transitionJiraIssue',
 		'addCommentToJiraIssue',
+		'editJiraIssueComment',
 		'editJiraIssue',
 		'createJiraIssue',
 		'addRemoteLinkToJiraIssue',
@@ -381,4 +403,112 @@ test('tools/list describes each tool’s input as a typed schema with its requir
 	}
 	const create = listed.result.tools.find((t) => t.name === 'createJiraIssue');
 	assert.deepEqual(create.inputSchema.required, ['projectKey', 'issueTypeName', 'summary']);
+});
+
+// ---- editing the run's status comment, and nothing else ----
+
+const runStatus = (runId, ...texts) => statusBody({ key: 'APP-1', runId, phases: texts.map((text) => ({ text })) });
+
+function commentServer(existing, { me = 'factory-acc', newest = '10' } = {}) {
+	return server([
+		[/^GET \/myself$/, () => ok({ accountId: me })],
+		[/^GET \/issue\/APP-1\/comment\?orderBy=-created&maxResults=1$/, () => ok({ comments: [{ id: newest }], total: 12 })],
+		[/^GET \/issue\/APP-1\/comment\/10$/, () => (existing ? ok(existing) : ok({}, 404))],
+		[/^PUT \/issue\/APP-1\/comment\/10$/, (m, init) => ok({ id: '10', body: JSON.parse(init.body).body })],
+	]);
+}
+const puts = (seen) => seen.filter((s) => s.method === 'PUT');
+
+test('editJiraIssueComment replaces a status comment', async () => {
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	const next = runStatus('17', 'claim started', 'build done head=abc1234');
+	assert.deepEqual(await tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: next }), { id: '10' });
+	assert.equal(puts(seen).length, 1);
+	assert.deepEqual(JSON.parse(puts(seen)[0].init.body), { body: textToAdf(next) });
+	// an ADF document is taken as addCommentToJiraIssue takes it
+	await tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: textToAdf(next) });
+	assert.deepEqual(JSON.parse(puts(seen)[1].init.body), { body: textToAdf(next) });
+});
+
+test('editJiraIssueComment refuses a comment that is not a status comment and sends no PUT', async () => {
+	const next = runStatus('17', 'claim started', 'build done');
+	const cases = [
+		['a person’s comment', { id: '10', author: { accountId: 'jane' }, body: textToAdf('please rename the button') }],
+		[
+			'a question',
+			{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf('@Jane\n\nWhich format?\n\n[dev-factory] blocked: question') },
+		],
+		[
+			'a standalone phase comment',
+			{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf('[dev-factory] phase: claim started run=17') },
+		],
+		['a status comment a person wrote', { id: '10', author: { accountId: 'jane' }, body: textToAdf(runStatus('17', 'claim started')) }],
+		['another run’s status comment', { id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('16', 'ship done')) }],
+		['a comment that is not there', null],
+	];
+	for (const [what, existing] of cases) {
+		const { tools, seen } = commentServer(existing);
+		await assert.rejects(tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: next }), /./, what);
+		assert.equal(puts(seen).length, 0, `${what}: nothing sent`);
+	}
+	// and the new body has to be a status comment of the same issue too
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	for (const body of ['hello', '@Jane\n\nWhich?\n\n[dev-factory] blocked: question', runStatus('17', 'x').replace('APP-1', 'APP-2')])
+		await assert.rejects(tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: body }), /status comment/);
+	assert.equal(puts(seen).length, 0);
+});
+
+test('editJiraIssueComment refuses a non-numeric comment id', async () => {
+	const { tools, seen } = commentServer({ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) });
+	for (const commentId of ['10/../../x', 'abc', '', ' 10', 10.5])
+		await assert.rejects(
+			tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId, commentBody: runStatus('17', 'a') }),
+			/commentId/,
+			String(commentId),
+		);
+	await assert.rejects(
+		tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1/x', commentId: '10', commentBody: runStatus('17', 'a') }),
+		/issue key/,
+	);
+	assert.equal(seen.length, 0, 'nothing is read or sent for a bad id');
+});
+
+test('editJiraIssueComment refuses when a newer comment follows the status comment, so a person’s reply stays below it', async () => {
+	const { tools, seen } = commentServer(
+		{ id: '10', author: { accountId: 'factory-acc' }, body: textToAdf(runStatus('17', 'claim started')) },
+		{ newest: '11' },
+	);
+	await assert.rejects(
+		tools.editJiraIssueComment.run({ issueIdOrKey: 'APP-1', commentId: '10', commentBody: runStatus('17', 'claim started', 'build done') }),
+		/newest comment/,
+	);
+	assert.equal(puts(seen).length, 0);
+	assert.ok(
+		seen.some((s) => s.url === '/issue/APP-1/comment?orderBy=-created&maxResults=1'),
+		'the newest comment was read',
+	);
+});
+
+test('getJiraIssue reads every comment page, so the newest reply on a long thread is seen', async () => {
+	const mk = (from, n) =>
+		Array.from({ length: n }, (_, i) => ({ id: String(from + i), author: { accountId: 'a' }, created: 'c', body: `c${from + i}` }));
+	const { tools, seen } = server([
+		[/^GET \/issue\/APP-1\?/, () => ok({ key: 'APP-1', fields: { summary: 'S', comment: { comments: mk(0, 20), total: 205, maxResults: 20 } } })],
+		[
+			/^GET \/issue\/APP-1\/comment\?orderBy=created&maxResults=100&startAt=(\d+)$/,
+			(m) => {
+				const at = Number(m[1]);
+				return ok({ comments: mk(at, Math.min(100, 205 - at)), total: 205, startAt: at });
+			},
+		],
+	]);
+	const i = await tools.getJiraIssue.run({ issueIdOrKey: 'APP-1' });
+	assert.equal(i.comments.length, 205);
+	assert.equal(i.comments.at(-1).body, 'c204');
+	assert.equal(i.comments.at(-1).editId, '204');
+	assert.equal(seen.filter((s) => s.url.includes('/comment?')).length, 3);
+	// an issue whose embedded comments are all of them is read once
+	const one = server([[/^GET \/issue\/APP-2\?/, () => ok({ key: 'APP-2', fields: { comment: { comments: mk(0, 2), total: 2 } } })]]);
+	assert.equal((await one.tools.getJiraIssue.run({ issueIdOrKey: 'APP-2' })).comments.length, 2);
+	assert.equal(one.seen.length, 1);
 });

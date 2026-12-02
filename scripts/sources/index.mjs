@@ -1,5 +1,10 @@
 // Picks the task source named by tasks.source. Every source answers list({ states, staleMinutes }); local and github
 // also read, create and update tasks (scripts/tasks.mjs). Jira and Notion writes go through their MCP servers.
+//
+// Optional, for the run's status comment (scripts/status-lib.mjs): comments(key) may give each comment an `editId`, the id
+// editComment takes; comment(key, body, { parentId }) may return { id } of the new comment (a source without threads ignores
+// parentId); editComment(key, editId, body) rewrites one comment of that task and refuses an id of another task. A source without
+// editComment gets a new status comment for every phase.
 import { get } from '../config.mjs';
 import { githubSource } from './github.mjs';
 import { jiraSource } from './jira.mjs';

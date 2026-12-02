@@ -118,7 +118,7 @@ export function localSource(cfg, { root = process.cwd(), env = process.env, now 
 		async comments(key) {
 			return read(key).comments.map((line, i) => {
 				const m = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)\s+([\s\S]*)$/.exec(line);
-				return { id: `${key}#${i}`, author: null, created: m?.[1] ?? null, body: m ? m[2] : line };
+				return { id: `${key}#${i}`, editId: `${key}#${i}`, author: null, created: m?.[1] ?? null, body: m ? m[2] : line };
 			});
 		},
 		async create({ title, body, type = 'task', labels = [label], blockedBy = [], parent }) {
@@ -144,9 +144,24 @@ export function localSource(cfg, { root = process.cwd(), env = process.env, now 
 			d.meta.updated = now().toISOString();
 			write(d.file, d);
 		},
-		async comment(key, text) {
+		// activity lines have no threads, so a parentId is accepted and ignored. -> { id } of the new line
+		async comment(key, text, { parentId } = {}) {
+			void parentId;
 			const d = read(key);
 			d.comments.push(`${now().toISOString()} ${text.replace(/\r\n/g, '\n').replace(/\n+$/, '')}`);
+			d.meta.updated = now().toISOString();
+			write(d.file, d);
+			return { id: `${key}#${d.comments.length - 1}` };
+		},
+		// Rewrites one activity line of this task (the run's status comment), keeping the time it was first written
+		async editComment(key, editId, text) {
+			const m = /^(.+)#(\d+)$/.exec(String(editId ?? ''));
+			if (!m || m[1] !== key) throw new Error(`${editId} is not a comment of ${key}`);
+			const d = read(key);
+			const i = Number(m[2]);
+			if (i >= d.comments.length) throw new Error(`${key} has no comment ${editId}`);
+			const at = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)\s/.exec(d.comments[i])?.[1] ?? now().toISOString();
+			d.comments[i] = `${at} ${text.replace(/\r\n/g, '\n').replace(/\n+$/, '')}`;
 			d.meta.updated = now().toISOString();
 			write(d.file, d);
 		},

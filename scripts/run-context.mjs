@@ -13,6 +13,9 @@
 //   run-context.mjs clear                  forget every binding (and a leftover pointer), every session's: a person's tool, not a pass's
 //   run-context.mjs write --worktree DIR --json '{"key":"APP-1","role":"builder"}'
 //                                          create DIR's .dev-factory/run.json, or merge these fields into it (null removes one)
+//   run-context.mjs write --worktree DIR --json-file F
+//                                          the same, with the object read from a file, so an agent's words (a decision) never
+//                                          pass through a command line
 //   run-context.mjs set --worktree DIR     no longer used; kept for one release, does nothing
 //
 // A binding goes when the scheduler's role write starts the worktree's next stage, when the stop gate lets its agent stop, and when
@@ -484,6 +487,24 @@ export const clearPointer = (env = process.env) => fs.rmSync(pointerFile(env), {
 
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
 
+// run.json `decisions`: the decisions an agent made for a person in this run, [{ option, why, followup }], each a string of at most
+// MAX_DECISION_TEXT characters and the option not empty. A write gives the whole list (it replaces the one before).
+export const MAX_DECISION_TEXT = 500;
+function checkDecisions(list) {
+	if (!Array.isArray(list)) throw new Error('decisions must be a list of {option, why, followup}');
+	for (const d of list) {
+		if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('each decision must be an object {option, why, followup}');
+		for (const k of ['option', 'why', 'followup']) {
+			const v = d[k] ?? '';
+			if (typeof v !== 'string') throw new Error(`decision ${k} must be a string`);
+			if (v.length > MAX_DECISION_TEXT) throw new Error(`decision ${k} is over ${MAX_DECISION_TEXT} characters`);
+		}
+		if (!d.option?.trim()) throw new Error('a decision needs an option');
+		const extra = Object.keys(d).filter((k) => !['option', 'why', 'followup'].includes(k));
+		if (extra.length) throw new Error(`a decision has only option, why and followup (got ${extra.join(', ')})`);
+	}
+}
+
 // Create <worktree>/.dev-factory/run.json from `patch`, or merge `patch` into the file already there; a null value removes a field.
 // The result must name a key and, when it names a role, one the hooks know, or nothing is written. A patch that names a role drops
 // the worktree's bindings.
@@ -499,6 +520,7 @@ export function writeRun(worktree, patch, env = process.env) {
 	if (typeof merged.key !== 'string' || !merged.key) throw new Error('run.json needs a key (the task key): none given and none in the file');
 	if (merged.role !== undefined && !ROLES.includes(merged.role))
 		throw new Error(`role must be one of ${ROLES.join(', ')} (got ${JSON.stringify(merged.role)})`);
+	if (merged.decisions !== undefined) checkDecisions(merged.decisions);
 	// before the new role is on disk, so no agent of the old stage ever resolves to the new one
 	if (Object.hasOwn(patch, 'role')) unbindWorktree(worktree, env);
 	fs.mkdirSync(dir, { recursive: true });
@@ -509,7 +531,7 @@ export function writeRun(worktree, patch, env = process.env) {
 	return merged;
 }
 
-const USAGE = 'usage: run-context.mjs bind --worktree DIR | clear | write --worktree DIR --json OBJECT';
+const USAGE = 'usage: run-context.mjs bind --worktree DIR | clear | write --worktree DIR (--json OBJECT | --json-file F)';
 
 if (isMain(import.meta.url)) {
 	const [cmd, ...rest] = process.argv.slice(2);
@@ -526,12 +548,15 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'clear') {
 			clearBindings();
 			clearPointer();
-		} else if (cmd === 'write' && flags['--worktree'] && flags['--json'] !== undefined) {
+		} else if (cmd === 'write' && flags['--worktree'] && (flags['--json'] !== undefined) !== (flags['--json-file'] !== undefined)) {
+			const fromFile = flags['--json-file'] !== undefined;
 			let patch;
 			try {
-				patch = JSON.parse(flags['--json']);
-			} catch {
-				throw new Error('--json is not valid JSON');
+				patch = JSON.parse(fromFile ? fs.readFileSync(flags['--json-file'], 'utf8') : flags['--json']);
+			} catch (e) {
+				throw new Error(
+					fromFile && e.code ? `cannot read --json-file: ${e.message}` : `${fromFile ? '--json-file' : '--json'} is not valid JSON`,
+				);
 			}
 			writeRun(flags['--worktree'], patch);
 		} else throw new Error(USAGE);

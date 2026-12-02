@@ -1,13 +1,19 @@
 // The factory's task-source commands, for the sources a script can drive on its own (local, github). Jira and Notion
-// are read by `list` here (preflight) and written through their MCP servers: see skills/task-source.
+// are read here (`list`, and `comments` and `people` where the adapter has them) and written through their MCP servers: see
+// skills/task-source.
 //
 //   tasks.mjs list   --state ready|inProgress|inReview|reviewed|done [--stale-minutes N]    JSON array of tasks
 //                    [--label NAME] [--updated-within-minutes N]                           narrow it further
 //                    [--not-label NAME] [--not-state STATE]                                exclude tasks with a label or in a state
 //   tasks.mjs get    KEY                                                                    JSON task with body and comments
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
+//   tasks.mjs people KEY                                                                    {assignee, reporter}: who a question asks
 //   tasks.mjs set-state KEY STATE                                                           move a task
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
+//   tasks.mjs status KEY --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
+//                    the run's one status comment (scripts/status-lib.mjs): edited while it is the task's newest comment, else a new
+//                    one that carries the run's phases. Only the source's own account's comment is edited when it can say (self()).
+//                    The section files pass the scrub rule or nothing is written. Prints {action, id}
 //   tasks.mjs label  KEY --add NAME | --remove NAME
 //   tasks.mjs link   KEY [--branch NAME|URL] [--pr URL] [--qa-verdict pass|fail|not applicable] [--evidence F,F]   record where the work is
 //   tasks.mjs block  KEY --reason R --decision D|--decision-file F [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
@@ -18,7 +24,7 @@
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
 //   tasks.mjs init                                                                          create the labels or the folder
 //
-// Exit codes: 0 ok, 1 failure, 3 usage, 4 the active source is written through its MCP server, 21 a list that needs credentials this
+// Exit codes: 0 ok, 1 failure, 3 usage, 4 the active source is written through its MCP server, 21 a read that needs credentials this
 // machine lacks (an empty list would be a wrong answer, not an empty queue).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,6 +33,7 @@ import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { STATES } from './sources/common.mjs';
+import { SECTIONS, scrubSections, updateStatus } from './status-lib.mjs';
 import { SCRIPTED, makeSource, missingCredentials } from './sources/index.mjs';
 
 export const PHASE_PREFIX = '[dev-factory]';
@@ -48,12 +55,14 @@ export async function branchUrl(branch, resolve) {
 	return `${(await resolve()).replace(/\/$/, '')}/tree/${branch}`;
 }
 
-export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver = resolveRepoUrl } = {}) {
+export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver = resolveRepoUrl, env = process.env, fetchImpl } = {}) {
 	const [cmd, ...rest] = argv;
 	const a = parse(rest);
 	const name = get('tasks.source', { config: cfg });
-	const src = source ?? makeSource(cfg);
-	const needsWrite = !['list'].includes(cmd);
+	const src = source ?? makeSource(cfg, { env, ...(fetchImpl ? { fetchImpl } : {}) });
+	// comments and people are reads: any source whose adapter has them answers them here
+	const reads = ['comments', 'people'];
+	const needsWrite = !['list', ...reads].includes(cmd);
 	if (needsWrite && !source && !SCRIPTED.includes(name)) {
 		const err = new Error(`tasks.source is ${name}: its tasks are written through the ${name} MCP server (see skills/task-source/${name}.md)`);
 		err.code = 4;
@@ -67,7 +76,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'list': {
 			// Jira answers a search it is not allowed to run with an empty list, which reads as "no work". Without the credentials
 			// the answer would be wrong, not empty: say so, with a code a script can tell apart.
-			const missing = source ? null : missingCredentials(cfg);
+			const missing = source ? null : missingCredentials(cfg, env);
 			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
 			const stale = a['stale-minutes'] !== undefined ? Number(a['stale-minutes']) : undefined;
 			const within = a['updated-within-minutes'] !== undefined ? Number(a['updated-within-minutes']) : undefined;
@@ -87,14 +96,41 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'get':
 			return src.get(a._[0]);
 		case 'comments':
-			if (typeof src.comments !== 'function') throw Object.assign(new Error(`${name} comments are read through its MCP server`), { code: 4 });
-			return src.comments(a._[0]);
+		case 'people': {
+			if (typeof src[cmd] !== 'function') {
+				if (SCRIPTED.includes(name)) throw new Error(`${cmd} is not supported by the ${name} source`);
+				throw Object.assign(new Error(`${name} ${cmd} are read through its MCP server`), { code: 4 });
+			}
+			const missing = source ? null : missingCredentials(cfg, env);
+			if (missing) throw Object.assign(new Error(`cannot read ${name} ${cmd}: ${missing}`), { code: 21 });
+			return src[cmd](a._[0]);
+		}
 		case 'set-state':
 			await src.setState(a._[0], needState(a._[1]));
 			return { ok: true };
 		case 'comment':
 			await src.comment(a._[0], fs.readFileSync(a.file, 'utf8').trim());
 			return { ok: true };
+		case 'status': {
+			const key = a._[0];
+			if (!key || typeof a.run !== 'string' || typeof a.phase !== 'string')
+				throw Object.assign(new Error('status needs KEY, --run and --phase'), { code: 3 });
+			if (typeof src.comments !== 'function') throw Object.assign(new Error(`${name} comments are read through its MCP server`), { code: 4 });
+			// every file is read before anything is written
+			const sections = {};
+			for (const s of SECTIONS) if (typeof a[`${s}-file`] === 'string') sections[s] = fs.readFileSync(a[`${s}-file`], 'utf8');
+			// the scrub rule for every task comment, applied here so a section file cannot skip it
+			scrubSections(sections, get('telemetry.scrubPatterns', { config: cfg }) ?? []);
+			// the account the source writes as, when it can say: a person's look-alike status comment is never edited
+			const self = typeof src.self === 'function' ? await src.self().catch(() => null) : null;
+			const next = updateStatus(await src.comments(key), { key, runId: a.run, phase: a.phase, sections, self });
+			if (next.action === 'edit' && typeof src.editComment === 'function') {
+				await src.editComment(key, next.id, next.body);
+				return { action: 'edit', id: next.id };
+			}
+			const made = await src.comment(key, next.body);
+			return { action: 'create', id: made?.id ?? null };
+		}
 		case 'label':
 			if (a.add) await src.addLabel(a._[0], a.add);
 			else if (a.remove) await src.removeLabel(a._[0], a.remove);
@@ -190,7 +226,9 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'init':
 			return src.init();
 		default:
-			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|set-state|comment|label|block|unblock|create|init'), { code: 3 });
+			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|people|set-state|comment|status|label|block|unblock|create|init'), {
+				code: 3,
+			});
 	}
 }
 

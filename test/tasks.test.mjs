@@ -289,3 +289,124 @@ test('an error carrying a system code such as ENOENT exits 1 instead of crashing
 	assert.match(r.stderr, /no task TASK-404/);
 	assert.doesNotMatch(r.stderr, /ERR_INVALID_ARG_TYPE/);
 });
+
+test('tasks status creates the first status comment and edits it on the next phase', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const one = cli('status', 'TASK-1', '--run', '17', '--phase', 'claim started');
+	assert.equal(one.status, 0, one.stderr);
+	assert.deepEqual(JSON.parse(one.stdout), { action: 'create', id: 'TASK-1#0' });
+	const two = cli('status', 'TASK-1', '--run', '17', '--phase', 'build done head=abc1234', '--summary-file', file('s.md', 'Built it.'));
+	assert.deepEqual(JSON.parse(two.stdout), { action: 'edit', id: 'TASK-1#0' });
+	const c = JSON.parse(cli('comments', 'TASK-1').stdout);
+	assert.equal(c.length, 1);
+	assert.match(c[0].body, /^\*\*dev-factory run 17\*\* TASK-1/);
+	assert.match(c[0].body, /- phase: claim started\n- phase: build done head=abc1234/);
+	assert.match(c[0].body, /### Summary\nBuilt it\./);
+	assert.match(c[0].body, /\[dev-factory\] phase: build done run=17 head=abc1234$/);
+});
+
+test('tasks status creates a new comment after a person’s activity line', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	cli('status', 'TASK-1', '--run', '17', '--phase', 'claim started');
+	cli('comment', 'TASK-1', '--file', file('p.txt', 'dev-factory fix rename it'));
+	const r = cli('status', 'TASK-1', '--run', '17', '--phase', 'build done');
+	assert.deepEqual(JSON.parse(r.stdout), { action: 'create', id: 'TASK-1#2' });
+	const c = JSON.parse(cli('comments', 'TASK-1').stdout);
+	assert.equal(c.length, 3);
+	assert.match(c[2].body, /- phase: claim started\n- phase: build done/);
+	assert.equal(cli('status', 'TASK-1', '--phase', 'x').status, 3, 'a status needs --run');
+});
+
+test('tasks status creates every time on a source with no editComment', async () => {
+	const cfg = merge(load(), { tasks: { source: 'notion' } });
+	const posted = [];
+	const source = {
+		comments: async () => [],
+		comment: async (key, body) => (posted.push({ key, body }), { id: 'n1' }),
+	};
+	assert.deepEqual(await run(['status', 'N-1', '--run', '3', '--phase', 'claim started'], { cfg, source }), { action: 'create', id: 'n1' });
+	assert.match(posted[0].body, /\[dev-factory\] phase: claim started run=3$/);
+});
+
+test('tasks status applies the scrub rule to the section files and writes nothing when one is refused', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('status', 'TASK-1', '--run', '17', '--phase', 'qa done', '--coverage-file', file('c.md', 'token Bearer abcdefghijklmnopqrstuv'));
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /coverage.*bearer token/);
+	assert.deepEqual(JSON.parse(cli('comments', 'TASK-1').stdout), []);
+});
+
+test('tasks status passes the source’s own account, so a person’s look-alike status comment is not edited', async () => {
+	const { statusBody } = await import('../scripts/status-lib.mjs');
+	const cfg = merge(load(), { tasks: { source: 'github' } });
+	const body = statusBody({ key: 'GH-1', runId: '3', phases: [{ text: 'claim started' }] });
+	const calls = [];
+	const source = {
+		self: async () => 'factory-bot',
+		comments: async () => [{ id: 'IC', editId: '9', author: 'jane', created: 't', body }],
+		comment: async (key, b) => (calls.push(['comment', b]), { id: '10' }),
+		editComment: async (...a) => calls.push(['edit', ...a]),
+	};
+	assert.deepEqual(await run(['status', 'GH-1', '--run', '3', '--phase', 'build done'], { cfg, source }), { action: 'create', id: '10' });
+	assert.equal(calls[0][0], 'comment');
+});
+
+test('tasks comments works for notion with a token and exits 21 without one', async () => {
+	const cfg = merge(load(), { tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1' } } });
+	const page = {
+		id: 'p3',
+		created_by: { id: 'u-c' },
+		properties: { ID: { unique_id: { prefix: 'TASK', number: 3 } }, Assignee: { people: [{ id: 'u-a', name: 'Ann' }] } },
+	};
+	const fetchImpl = async (url) => {
+		const u = new URL(url);
+		const respond = (j) => ({ ok: true, status: 200, json: async () => j });
+		if (u.pathname === '/v1/databases/db1/query') return respond({ results: [page] });
+		if (u.pathname === '/v1/comments')
+			return respond({
+				results: [{ id: 'c1', created_time: '2026-10-15T10:00:00Z', created_by: { id: 'u-a' }, rich_text: [{ plain_text: 'hi' }] }],
+				has_more: false,
+			});
+		throw new Error(url);
+	};
+	const env = { NOTION_TOKEN: 's' };
+	assert.deepEqual(await run(['comments', 'TASK-3'], { cfg, env, fetchImpl }), [
+		{ id: 'c1', author: 'u-a', created: '2026-10-15T10:00:00Z', body: 'hi' },
+	]);
+	assert.deepEqual(await run(['people', 'TASK-3'], { cfg, env, fetchImpl }), {
+		assignee: { id: 'u-a', name: 'Ann' },
+		reporter: { id: 'u-c', name: null },
+	});
+	await assert.rejects(run(['comments', 'TASK-3'], { cfg, env: {}, fetchImpl }), (e) => e.code === 21 && /no Notion token/.test(e.message));
+	await assert.rejects(
+		run(['set-state', 'TASK-3', 'done'], { cfg, env, fetchImpl }),
+		(e) => e.code === 4,
+		'a write still goes through the MCP server',
+	);
+	// and from the command line, without a token
+	const r = repo({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'd' } } });
+	const out = spawnSync('node', [SCRIPT, 'comments', 'TASK-3'], {
+		cwd: r.root,
+		encoding: 'utf8',
+		env: { ...process.env, DF_STATE_DIR: r.root, NOTION_TOKEN: '' },
+	});
+	assert.equal(out.status, 21, out.stderr);
+	assert.match(out.stderr, /cannot read notion comments: no Notion token/);
+	assert.equal(out.stdout, '');
+});
+
+test('people on a source that cannot name them says so, not that an MCP server reads them', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('people', 'TASK-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /people is not supported by the local source/);
+	assert.doesNotMatch(r.stderr, /MCP server/);
+});

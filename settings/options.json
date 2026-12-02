@@ -460,6 +460,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"autoMerge.allowDecisions": {
+			"group": "Git and pull requests",
+			"title": "Auto-merge PRs that carry agent decisions",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
 		"environment.type": {
 			"group": "Environment",
 			"title": "Environment type",
@@ -743,6 +749,24 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"report.publish": {
+			"group": "Review and QA",
+			"title": "Where the QA report is published",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"report.command": {
+			"group": "Review and QA",
+			"title": "Report publish command",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"report.commandEnv": {
+			"group": "Review and QA",
+			"title": "Variables the report command may read",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"coverage.command": {
 			"group": "Review and QA",
 			"title": "Coverage command",
@@ -751,8 +775,8 @@
 		},
 		"coverage.lcovPath": {
 			"group": "Review and QA",
-			"title": "Coverage lcov file",
-			"type": "string",
+			"title": "Coverage lcov files (paths or globs)",
+			"type": "list",
 			"scopeHint": "project"
 		},
 		"coverage.unitGlobs": {
