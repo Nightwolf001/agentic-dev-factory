@@ -1350,3 +1350,25 @@ test('review.fixFailedChecks is off by default and caps.maxCiFixRounds is a posi
 			JSON.stringify(bad),
 		);
 });
+
+test('review.peer.enabled must be true or false, and is off by default', () => {
+	assert.equal(get('review.peer.enabled', { config: load(), env: {} }), false);
+	assert.equal(get('review.peer.promptsFrom', { config: load(), env: {} }), null);
+	assert.deepEqual(withSetting('review.peer.enabled', true), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('review.peer.enabled', bad).some((p) => /review\.peer\.enabled must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('review.peer.promptsFrom must be null or a relative path inside the repository', () => {
+	for (const ok of [null, 'review/peer', '.devfactory/peer', 'prompts']) assert.deepEqual(withSetting('review.peer.promptsFrom', ok), [], ok);
+	for (const bad of ['', '../peer', 'a/../../b', '/etc/peer', 3, ['x'], true])
+		assert.ok(
+			withSetting('review.peer.promptsFrom', bad).some((p) =>
+				/review\.peer\.promptsFrom must be null or a folder inside the repository \(a relative path, no \.\.\)/.test(p),
+			),
+			JSON.stringify(bad),
+		);
+});

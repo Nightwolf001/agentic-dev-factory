@@ -256,3 +256,19 @@ test('tasks.stackOnAnyPr is a project boolean in Tasks, off by default, with the
 	assert.equal(o.env, 'DF_STACK_ON_ANY_PR');
 	assert.equal(dig(config, 'tasks.stackOnAnyPr'), false);
 });
+
+test('the peer review options: review.peer.enabled off and review.peer.promptsFrom null, both project settings in Review and QA', () => {
+	const on = catalog.options['review.peer.enabled'];
+	const from = catalog.options['review.peer.promptsFrom'];
+	assert.ok(on, 'review.peer.enabled in settings/options.json');
+	assert.ok(from, 'review.peer.promptsFrom in settings/options.json');
+	assert.equal(on.type, 'boolean');
+	assert.equal(from.type, 'string');
+	for (const o of [on, from]) {
+		assert.equal(o.group, 'Review and QA');
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+	assert.equal(dig(config, 'review.peer.enabled'), false);
+	assert.equal(dig(config, 'review.peer.promptsFrom'), null);
+});

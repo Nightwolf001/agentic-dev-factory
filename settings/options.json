@@ -886,6 +886,18 @@
 			"scopeHint": "project",
 			"env": "DF_FIX_FAILED_CHECKS"
 		},
+		"review.peer.enabled": {
+			"group": "Review and QA",
+			"title": "Peer review step (find, verify by running, re-check)",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"review.peer.promptsFrom": {
+			"group": "Review and QA",
+			"title": "Folder with the peer prompts (empty: the plugin's own)",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"review.bugbotComment": {
 			"group": "Review and QA",
 			"title": "Bugbot trigger comment",
