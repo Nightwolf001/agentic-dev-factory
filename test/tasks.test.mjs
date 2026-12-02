@@ -289,3 +289,45 @@ test('an error carrying a system code such as ENOENT exits 1 instead of crashing
 	assert.match(r.stderr, /no task TASK-404/);
 	assert.doesNotMatch(r.stderr, /ERR_INVALID_ARG_TYPE/);
 });
+
+test('tasks status creates the first status comment and edits it on the next phase', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const one = cli('status', 'TASK-1', '--run', '17', '--phase', 'claim started');
+	assert.equal(one.status, 0, one.stderr);
+	assert.deepEqual(JSON.parse(one.stdout), { action: 'create', id: 'TASK-1#0' });
+	const two = cli('status', 'TASK-1', '--run', '17', '--phase', 'build done head=abc1234', '--summary-file', file('s.md', 'Built it.'));
+	assert.deepEqual(JSON.parse(two.stdout), { action: 'edit', id: 'TASK-1#0' });
+	const c = JSON.parse(cli('comments', 'TASK-1').stdout);
+	assert.equal(c.length, 1);
+	assert.match(c[0].body, /^\*\*dev-factory run 17\*\* TASK-1/);
+	assert.match(c[0].body, /- phase: claim started\n- phase: build done head=abc1234/);
+	assert.match(c[0].body, /### Summary\nBuilt it\./);
+	assert.match(c[0].body, /\[dev-factory\] phase: build done run=17 head=abc1234$/);
+});
+
+test('tasks status creates a new comment after a person’s activity line', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	cli('status', 'TASK-1', '--run', '17', '--phase', 'claim started');
+	cli('comment', 'TASK-1', '--file', file('p.txt', 'dev-factory fix rename it'));
+	const r = cli('status', 'TASK-1', '--run', '17', '--phase', 'build done');
+	assert.deepEqual(JSON.parse(r.stdout), { action: 'create', id: 'TASK-1#2' });
+	const c = JSON.parse(cli('comments', 'TASK-1').stdout);
+	assert.equal(c.length, 3);
+	assert.match(c[2].body, /- phase: claim started\n- phase: build done/);
+	assert.equal(cli('status', 'TASK-1', '--phase', 'x').status, 3, 'a status needs --run');
+});
+
+test('tasks status creates every time on a source with no editComment', async () => {
+	const cfg = merge(load(), { tasks: { source: 'notion' } });
+	const posted = [];
+	const source = {
+		comments: async () => [],
+		comment: async (key, body) => (posted.push({ key, body }), { id: 'n1' }),
+	};
+	assert.deepEqual(await run(['status', 'N-1', '--run', '3', '--phase', 'claim started'], { cfg, source }), { action: 'create', id: 'n1' });
+	assert.match(posted[0].body, /\[dev-factory\] phase: claim started run=3$/);
+});

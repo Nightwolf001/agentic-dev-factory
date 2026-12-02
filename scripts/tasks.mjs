@@ -8,6 +8,9 @@
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
 //   tasks.mjs set-state KEY STATE                                                           move a task
 //   tasks.mjs comment KEY --file F                                                          add a comment / activity line
+//   tasks.mjs status KEY --run R --phase TEXT [--summary-file F] [--coverage-file F] [--evidence-file F]
+//                    the run's one status comment (scripts/status-lib.mjs): edited while it is the task's newest comment, else a new
+//                    one that carries the run's phases. Prints {action, id}
 //   tasks.mjs label  KEY --add NAME | --remove NAME
 //   tasks.mjs link   KEY [--branch NAME|URL] [--pr URL] [--qa-verdict pass|fail|not applicable] [--evidence F,F]   record where the work is
 //   tasks.mjs block  KEY --reason R --decision D|--decision-file F [--kind question|factory] [--assignee TAG] [--reporter TAG] [--progress-file F]
@@ -27,6 +30,7 @@ import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { STATES } from './sources/common.mjs';
+import { SECTIONS, updateStatus } from './status-lib.mjs';
 import { SCRIPTED, makeSource, missingCredentials } from './sources/index.mjs';
 
 export const PHASE_PREFIX = '[dev-factory]';
@@ -95,6 +99,22 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'comment':
 			await src.comment(a._[0], fs.readFileSync(a.file, 'utf8').trim());
 			return { ok: true };
+		case 'status': {
+			const key = a._[0];
+			if (!key || typeof a.run !== 'string' || typeof a.phase !== 'string')
+				throw Object.assign(new Error('status needs KEY, --run and --phase'), { code: 3 });
+			if (typeof src.comments !== 'function') throw Object.assign(new Error(`${name} comments are read through its MCP server`), { code: 4 });
+			// every file is read before anything is written
+			const sections = {};
+			for (const s of SECTIONS) if (typeof a[`${s}-file`] === 'string') sections[s] = fs.readFileSync(a[`${s}-file`], 'utf8');
+			const next = updateStatus(await src.comments(key), { key, runId: a.run, phase: a.phase, sections });
+			if (next.action === 'edit' && typeof src.editComment === 'function') {
+				await src.editComment(key, next.id, next.body);
+				return { action: 'edit', id: next.id };
+			}
+			const made = await src.comment(key, next.body);
+			return { action: 'create', id: made?.id ?? null };
+		}
 		case 'label':
 			if (a.add) await src.addLabel(a._[0], a.add);
 			else if (a.remove) await src.removeLabel(a._[0], a.remove);
@@ -190,7 +210,9 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 		case 'init':
 			return src.init();
 		default:
-			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|set-state|comment|label|block|unblock|create|init'), { code: 3 });
+			throw Object.assign(new Error('usage: tasks.mjs list|get|comments|set-state|comment|status|label|block|unblock|create|init'), {
+				code: 3,
+			});
 	}
 }
 
