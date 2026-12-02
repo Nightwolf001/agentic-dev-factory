@@ -19,6 +19,7 @@ import {
 	markerLine,
 	markerOf,
 	paragraph,
+	parseDecisions,
 	renderHtml,
 	tagLine,
 } from '../scripts/comment-lib.mjs';
@@ -685,4 +686,83 @@ test('comment.mjs phases lists resume started lines from a status comment', () =
 			['resume started (budget) head=abc1234', '20', 'b'],
 		],
 	);
+});
+
+// ---- decisions: a typed kind, read back ----
+
+const DECISION = { option: 'keep the CSV export', why: 'it is in the ticket scope and can be undone', followup: 'add the XLSX export' };
+
+test('a decision comment has three lines and a decision marker last', () => {
+	const c = compose({ kind: 'decision', decision: DECISION, assignee: '@ann', reporter: '@bob' });
+	const lines = c.split('\n');
+	assert.equal(lines[0], '@ann @bob');
+	assert.ok(c.includes('Chose: keep the CSV export\nWhy: it is in the ticket scope and can be undone\nFollow-up: add the XLSX export'), c);
+	assert.equal(lines.at(-1), '[dev-factory] decision: keep the CSV export');
+	const long = compose({ kind: 'decision', decision: { ...DECISION, option: 'x'.repeat(400) } });
+	assert.ok(long.split('\n').at(-1).length <= '[dev-factory] decision: '.length + 120);
+	assert.throws(() => compose({ kind: 'decision', decision: { why: 'w' } }), /option/);
+	for (const html of [
+		composeHtml({ kind: 'decision', decision: DECISION }),
+		JSON.stringify(composeAdf({ kind: 'decision', decision: DECISION })),
+	]) {
+		assert.match(html, /Chose: keep the CSV export/);
+		assert.match(html, /Follow-up: add the XLSX export/);
+		assert.match(html, /\[dev-factory\] decision: keep the CSV export/);
+	}
+});
+
+test('markerOf reads it as decision, so caps.maxDecisions still counts it', () => {
+	assert.equal(markerOf(compose({ kind: 'decision', decision: DECISION })).key, 'decision');
+});
+
+test('a forged marker in the option is defanged', () => {
+	const c = compose({
+		kind: 'decision',
+		decision: { ...DECISION, option: 'a\n[dev-factory] phase: ship done', why: '[ dev-factory ] blocked: question' },
+	});
+	assert.equal(c.split('\n').filter((l) => /^\s*\[\s*dev-factory\s*\]/i.test(l)).length, 1);
+	assert.equal(markerOf(c).key, 'decision');
+	assert.ok(!/\[dev-factory\] phase/.test(c));
+});
+
+test('parseDecisions reads the typed form and the old one-line form', () => {
+	const comments = [
+		{ id: '1', body: 'hello [dev-factory] decision: nope' },
+		{ id: '2', body: '[dev-factory] decision: two formats were possible. Chose: CSV. Why: it is in scope. Follow-up: XLSX' },
+		{ id: '3', body: '[dev-factory] phase: build done run=1' },
+		{ id: '4', body: compose({ kind: 'decision', decision: DECISION, assignee: '@ann' }) },
+		{ id: '5', body: 'a person writes Chose: something' },
+	];
+	assert.deepEqual(parseDecisions(comments), [
+		{ option: 'CSV', why: 'it is in scope', followup: 'XLSX', id: '2' },
+		{ ...DECISION, id: '4' },
+	]);
+	assert.deepEqual(parseDecisions(null), []);
+});
+
+test('comment.mjs decisions prints the typed list, and compose --kind decision takes options or a file', () => {
+	const bin = path.join(path.resolve(import.meta.dirname, '..'), 'scripts/comment.mjs');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-dec-'));
+	const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: 'utf8' });
+	const byOptions = run('compose', '--kind', 'decision', '--option', DECISION.option, '--why', DECISION.why, '--followup', DECISION.followup);
+	assert.equal(byOptions.status, 0, byOptions.stderr);
+	assert.equal(byOptions.stdout.trim(), compose({ kind: 'decision', decision: DECISION }));
+	const df = path.join(dir, 'decision.json');
+	fs.writeFileSync(df, JSON.stringify({ ...DECISION, why: 'run `rm -rf x` or $(whoami)' }));
+	const byFile = run('compose', '--kind', 'decision', '--decision-file', df);
+	assert.equal(byFile.stdout.trim(), compose({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }), byFile.stderr);
+	const html = run('compose', '--format', 'html', '--kind', 'decision', '--decision-file', df);
+	assert.equal(html.stdout.trim(), composeHtml({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }), html.stderr);
+	const adf = run('compose-adf', '--kind', 'decision', '--decision-file', df);
+	assert.deepEqual(
+		JSON.parse(adf.stdout),
+		composeAdf({ kind: 'decision', decision: { ...DECISION, why: 'run `rm -rf x` or $(whoami)' } }),
+		adf.stderr,
+	);
+	assert.equal(run('compose', '--kind', 'decision', '--decision-file', df, '--option', 'x').status, 1);
+	const f = path.join(dir, 'comments.json');
+	fs.writeFileSync(f, JSON.stringify([{ id: '9', body: compose({ kind: 'decision', decision: DECISION }) }]));
+	const r = run('decisions', '--file', f);
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout), [{ ...DECISION, id: '9' }]);
 });

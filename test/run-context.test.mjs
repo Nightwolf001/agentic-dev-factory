@@ -611,3 +611,29 @@ test('a binding older than twelve hours is treated as gone everywhere and pruned
 	assert.equal(resolveRun({ cwd: repo, agentType: BUILDER, agentId: 'mid', env }).unbound, true);
 	assert.equal(workRoot({ cwd: repo, env }), fs.realpathSync.native(worktree));
 });
+
+test('run-context write keeps decisions and refuses one over 500 characters', () => {
+	const { worktree, env } = freshWorktree();
+	const d = { option: 'CSV', why: 'in scope', followup: 'XLSX' };
+	assert.equal(write(env, worktree, { key: 'APP-7', decisions: [d] }).status, 0);
+	assert.deepEqual(readRun(worktree).decisions, [d]);
+	const refused = (r) => assert.equal(r.status, 3, r.stdout);
+	refused(write(env, worktree, { decisions: [{ ...d, why: 'x'.repeat(501) }] }));
+	refused(write(env, worktree, { decisions: d }));
+	refused(write(env, worktree, { decisions: [{ ...d, option: 3 }] }));
+	refused(write(env, worktree, { decisions: [{ ...d, option: '' }] }));
+	assert.deepEqual(readRun(worktree).decisions, [d]);
+	assert.equal(write(env, worktree, { decisions: [d, { option: 'B', why: '', followup: '' }] }).status, 0);
+	assert.equal(readRun(worktree).decisions.length, 2);
+});
+
+test('run-context write --json-file reads the object from a file', () => {
+	const { base, worktree, env } = freshWorktree();
+	const f = path.join(base, 'patch.json');
+	fs.writeFileSync(f, JSON.stringify({ key: 'APP-7', decisions: [{ option: 'run `x` $(whoami)', why: "it's 'quoted'", followup: '' }] }));
+	const r = cli(env, 'write', '--worktree', worktree, '--json-file', f);
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(readRun(worktree).decisions[0].option, 'run `x` $(whoami)');
+	assert.equal(cli(env, 'write', '--worktree', worktree, '--json-file', path.join(base, 'nope.json')).status, 3);
+	assert.equal(cli(env, 'write', '--worktree', worktree, '--json-file', f, '--json', '{}').status, 3);
+});

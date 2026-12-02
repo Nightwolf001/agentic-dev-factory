@@ -13,10 +13,14 @@
 //
 //   [dev-factory] blocked: question              <- the marker line, always last: the machine-readable part
 //
+// A decision an agent made for a person (kind `decision`) has no headline: its paragraph is three lines, `Chose: <option>`,
+// `Why: <why>` and `Follow-up: <the option passed over>`, each cut like a paragraph, and its marker is
+// `[dev-factory] decision: <option, cut at 120>`. parseDecisions reads them back.
+//
 // The marker line is how the factory finds its own comments again (a person's answer is a comment with no marker line after the
 // question's), so text that came from outside is defanged: a task title or a person's words cannot forge one.
 export const MARK = '[dev-factory]';
-export const KINDS = ['phase', 'question', 'factory', 'summary', 'coverage', 'evidence'];
+export const KINDS = ['phase', 'question', 'factory', 'decision', 'summary', 'coverage', 'evidence'];
 export const MAX_PARAGRAPH = 280;
 
 // kind -> the words after `[dev-factory] ` on the marker line
@@ -24,6 +28,7 @@ const MARKER = {
 	phase: 'phase',
 	question: 'blocked: question',
 	factory: 'blocked: factory',
+	decision: 'decision',
 	summary: 'summary',
 	coverage: 'coverage',
 	evidence: 'evidence',
@@ -111,11 +116,26 @@ function fit(ask, items, size) {
 	return { ask: cut, items: kept };
 }
 
-export function compose({ kind, text, ask = '', progress = [], detail = '', assignee = null, reporter = null }) {
+// A decision's three lines, and the detail its marker carries: [lines, detail], or null for any other kind
+const DECISION_LINES = [
+	['option', 'Chose: '],
+	['why', 'Why: '],
+	['followup', 'Follow-up: '],
+];
+function decisionParts(kind, decision) {
+	if (kind !== 'decision') return null;
+	const option = paragraph(decision?.option);
+	if (!option) throw new Error('a decision needs an option (what was chosen)');
+	const lines = DECISION_LINES.map(([k, prefix]) => [prefix, k === 'option' ? option : paragraph(decision?.[k])]).filter(([, v]) => v);
+	return { lines, detail: decision.option };
+}
+
+export function compose({ kind, text, ask = '', progress = [], detail = '', decision = null, assignee = null, reporter = null }) {
 	const tags = tagLine(assignee, reporter);
-	const body = paragraph(text);
+	const dec = decisionParts(kind, decision);
+	const body = dec ? dec.lines.map(([p, v]) => p + quietText(v)).join('\n') : paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
-	const marker = markerLine(kind, detail);
+	const marker = markerLine(kind, dec ? dec.detail : detail);
 	const render = (a, items) =>
 		[
 			tags,
@@ -132,9 +152,10 @@ export function compose({ kind, text, ask = '', progress = [], detail = '', assi
 // The same comment as an Atlassian Document Format document, with real mention nodes for the people tagged. A wiki token such as
 // [~accountid:abc] written into a comment through an MCP server can arrive as literal text; a mention node always notifies.
 // people: [{ id, name }]
-export function composeAdf({ kind, text, ask = '', progress = [], detail = '', people = [] }) {
-	const body = paragraph(text);
-	if (!body) throw new Error('a comment needs some text');
+export function composeAdf({ kind, text, ask = '', progress = [], detail = '', decision = null, people = [] }) {
+	const dec = decisionParts(kind, decision);
+	const body = dec ? null : paragraph(text);
+	if (!dec && !body) throw new Error('a comment needs some text');
 	const seen = new Set();
 	const mentions = [];
 	for (const p of people) {
@@ -143,7 +164,7 @@ export function composeAdf({ kind, text, ask = '', progress = [], detail = '', p
 		if (mentions.length) mentions.push({ type: 'text', text: ' ' });
 		mentions.push({ type: 'mention', attrs: { id: p.id, text: `@${p.name ?? p.id}` } });
 	}
-	const marker = markerLine(kind, detail);
+	const marker = markerLine(kind, dec ? dec.detail : detail);
 	// a bare @name becomes a text node with a code mark; the prefix joins the plain text that follows it
 	const quiet = (prefix, t) => {
 		const segs = segments(t);
@@ -154,7 +175,9 @@ export function composeAdf({ kind, text, ask = '', progress = [], detail = '', p
 	const render = (a, items) => {
 		const content = [];
 		if (mentions.length) content.push({ type: 'paragraph', content: mentions });
-		content.push({ type: 'paragraph', content: [{ type: 'text', text: body }] });
+		if (dec)
+			content.push({ type: 'paragraph', content: dec.lines.flatMap(([p, v], i) => [...(i ? [{ type: 'hardBreak' }] : []), ...quiet(p, v)]) });
+		else content.push({ type: 'paragraph', content: [{ type: 'text', text: body }] });
 		if (a) content.push({ type: 'paragraph', content: quiet(ASK_PREFIX, a) });
 		// one line each, separated by hardBreak nodes as textToAdf writes them: a newline inside a text node is not a line break
 		if (items.length)
@@ -182,9 +205,10 @@ const escapeHtml = (t) =>
 // text, the ask, the progress and the marker line go through the same steps as in compose, so they are defanged and limited, then
 // escaped: the marker line stays plain text and last.
 // people: [{ id, name }]
-export function composeHtml({ kind, text, ask = '', progress = [], detail = '', people = [] }) {
-	const body = paragraph(text);
-	if (!body) throw new Error('a comment needs some text');
+export function composeHtml({ kind, text, ask = '', progress = [], detail = '', decision = null, people = [] }) {
+	const dec = decisionParts(kind, decision);
+	const body = dec ? null : paragraph(text);
+	if (!dec && !body) throw new Error('a comment needs some text');
 	const seen = new Set();
 	const mentions = [];
 	for (const p of people) {
@@ -192,7 +216,7 @@ export function composeHtml({ kind, text, ask = '', progress = [], detail = '', 
 		seen.add(p.id);
 		mentions.push(`<span data-type="mention" data-user-id="${escapeHtml(p.id)}">@${escapeHtml(p.name ?? p.id)}</span>`);
 	}
-	const marker = markerLine(kind, detail);
+	const marker = markerLine(kind, dec ? dec.detail : detail);
 	const quiet = (t) =>
 		segments(t)
 			.map((s) => (s.mention ? `<code>${escapeHtml(s.text)}</code>` : escapeHtml(s.text)))
@@ -200,7 +224,7 @@ export function composeHtml({ kind, text, ask = '', progress = [], detail = '', 
 	const render = (a, items) => {
 		const parts = [];
 		if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
-		parts.push(`<p>${escapeHtml(body)}</p>`);
+		parts.push(dec ? `<p>${dec.lines.map(([p, v]) => escapeHtml(p) + quiet(v)).join('<br>')}</p>` : `<p>${escapeHtml(body)}</p>`);
 		if (a) parts.push(`<p>${escapeHtml(ASK_PREFIX)}${quiet(a)}</p>`);
 		if (items.length) parts.push(`<p>${['Done so far:', ...items.map((l) => `- ${quiet(l)}`)].join('<br>')}</p>`);
 		parts.push(`<p>${escapeHtml(marker)}</p>`);
@@ -428,4 +452,30 @@ export function findFixRequest(comments, { fixComment = 'dev-factory fix', prOpe
 		if (isFixLine(list[i].body, fixComment)) return list[i];
 	}
 	return null;
+}
+
+// The decisions on a task, oldest first: [{ option, why, followup, id }]. A decision comment is one whose marker is `decision`; its
+// lines are read from the typed form (`Chose:`, `Why:`, `Follow-up:` lines) or, for comments written before it, from the one-line
+// form `[dev-factory] decision: <reason>. Chose: <option>. Why: <reason>. Follow-up: <option>`. A decision marker with neither form
+// is not a decision this reads.
+const OLD_DECISION = /\bChose:\s*(.*?)\.?\s+Why:\s*(.*?)\.?\s+Follow-up:\s*(.*?)\.?\s*$/i;
+export function parseDecisions(comments) {
+	const out = [];
+	for (const c of comments ?? []) {
+		const m = markerOf(c?.body);
+		if (m?.key !== 'decision') continue;
+		const lines = String(c.body).split(/\r?\n/);
+		const field = (prefix) => {
+			const l = lines.find((x) => x.startsWith(prefix));
+			return l === undefined ? null : l.slice(prefix.length).trim();
+		};
+		const option = field('Chose: ');
+		if (option) {
+			out.push({ option, why: field('Why: ') ?? '', followup: field('Follow-up: ') ?? '', id: c.id });
+			continue;
+		}
+		const old = OLD_DECISION.exec(m.rest);
+		if (old) out.push({ option: old[1].trim(), why: old[2].trim(), followup: old[3].trim(), id: c.id });
+	}
+	return out;
 }
