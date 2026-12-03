@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 import { ENV_OVERRIDES } from '../scripts/config.mjs';
 import { optionCatalog } from '../scripts/settings-lib.mjs';
+import { readReference } from './reference.mjs';
 
 const read = (f) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 const config = JSON.parse(read('config.json'));
@@ -25,7 +26,7 @@ function leaves(obj, prefix = '') {
 }
 
 test('every setting in config.json is in the reference with its default, so the docs cannot fall behind the code', () => {
-	const readme = read('docs/reference.md');
+	const readme = readReference('settings');
 	const reference = readme.slice(readme.indexOf('### Complete reference'), readme.indexOf('## Starting a session'));
 	assert.ok(reference.length > 1000, 'the reference exists');
 	const missing = leaves(config).filter((k) => !new RegExp(`^\\|\\s*\`${k.replace(/\./g, '\\.')}\`\\s*\\|`, 'm').test(reference));
@@ -33,7 +34,7 @@ test('every setting in config.json is in the reference with its default, so the 
 });
 
 test('the reference names no setting that config.json does not have', () => {
-	const readme = read('docs/reference.md');
+	const readme = readReference('settings');
 	const reference = readme.slice(readme.indexOf('### Complete reference'), readme.indexOf('## Starting a session'));
 	const known = new Set(leaves(config));
 	const documented = [...reference.matchAll(/^\|\s*`([a-z][A-Za-z.]+)`\s*\|/gm)].map((m) => m[1]);
@@ -42,7 +43,7 @@ test('the reference names no setting that config.json does not have', () => {
 });
 
 test('the variables the reference lists as overriding a setting are the ones the code reads', () => {
-	const readme = read('docs/reference.md');
+	const readme = readReference('settings');
 	const section = readme.slice(readme.indexOf('#### Variables that override a setting'), readme.indexOf('#### Common changes'));
 	const listed = Object.fromEntries([...section.matchAll(/^\|\s*`([\w.]+)`\s*\|\s*`(DF_\w+)`\s*\|/gm)].map((m) => [m[1], m[2]]));
 	assert.deepEqual(listed, ENV_OVERRIDES);
@@ -50,7 +51,7 @@ test('the variables the reference lists as overriding a setting are the ones the
 
 test('the reference examples of settings are valid settings', async () => {
 	const { merge, validate } = await import('../scripts/config.mjs');
-	const readme = read('docs/reference.md');
+	const readme = readReference('settings');
 	const block = /#### Common changes\s+```json\n([\s\S]*?)```/.exec(readme)[1];
 	const example = JSON.parse(block);
 	for (const k of Object.keys(example)) assert.ok(k in config, `${k} is a real section`);
@@ -58,7 +59,7 @@ test('the reference examples of settings are valid settings', async () => {
 });
 
 test('the reference has a Settings page section and a Moving to .devfactory section that name their commands', () => {
-	const readme = read('docs/reference.md');
+	const readme = readReference('settings');
 	const section = (title) => {
 		const start = readme.indexOf(`\n## ${title}\n`);
 		assert.ok(start >= 0, `## ${title}`);
@@ -75,7 +76,7 @@ test('the reference has a Settings page section and a Moving to .devfactory sect
 });
 
 test('the reference explains the three state folders in one place and the cloud variables', () => {
-	const readme = read('docs/reference.md');
+	const readme = readReference();
 	for (const needle of [
 		'`.devfactory/`',
 		'`.factory/`',

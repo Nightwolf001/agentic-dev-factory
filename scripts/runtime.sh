@@ -19,7 +19,7 @@
 #   df_interval_minutes           minutes between scheduled ticks: DF_SCHEDULER_INTERVAL_MINUTES, else scheduler.intervalMinutes
 #   df_load_env           secrets: <state>/.env.local, else the machine folder's, never a file inside the plugin directory
 #   df_mcp_args REPO LOG  into DF_MCP_ARGS: the Claude arguments for the MCP servers of a pass (from mcp.mjs write-config)
-# The usage of a pass (tick.sh and improve.sh; see "Usage-aware scheduling" in docs/reference.md):
+# The usage of a pass (tick.sh and improve.sh; see "Usage-aware scheduling" in docs/reference/settings.md):
 #   df_setting KEY DEFAULT        one setting through config.mjs, else DEFAULT
 #   df_usage_gate STATE LOG [--improve]   refresh the usage snapshot and ask the gate: 0 to start (DF_USAGE_SLOTS exported), 1 when the
 #                                 pass is deferred (DF_USAGE_REASON says why); with usage.enabled false, no probe and caps.maxConcurrent slots

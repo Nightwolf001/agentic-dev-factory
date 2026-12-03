@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
+import { readReference } from './reference.mjs';
 
 const dir = new URL('../agents/', import.meta.url);
 const agents = fs.readdirSync(dir).filter((f) => /^factory-.*\.md$/.test(f));
@@ -116,7 +117,7 @@ test('the standards checklist rates a test that mocks the unit under test, or wo
 test('the verify prompt and the reviewer give review run a 600000 ms tool timeout, and the reference says what a killed call leaves', () => {
 	const verify = fs.readFileSync(new URL('../skills/review/peer/verify.md', import.meta.url), 'utf8');
 	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
-	const reference = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	const reference = readReference();
 	assert.match(verify, /timeout[^\n]*600000/);
 	assert.match(reviewer, /review run[^\n]*600000/);
 	assert.match(reference, /600000[^\n]*process group[^\n]*(left|keeps)/);
