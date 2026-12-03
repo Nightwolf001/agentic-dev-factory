@@ -400,3 +400,29 @@ test('the stop gate lets a criteria researcher stop on criteria.md or blocked.js
 	assert.equal(decide({ run: plain, has: has('../docs/plans/APP-1/criteria.md') }).finished, false);
 	assert.equal(decide({ run: plain, has: has() }).unmet, 'no docs/plans/APP-1/research.md');
 });
+
+test('a peer reviewer in the find stage may stop once the find file exists at HEAD; in the recheck stage only the peer record lets it stop', () => {
+	const h = 'abcdef0123456789';
+	const files =
+		(...f) =>
+		(x) =>
+			f.includes(x);
+	const find = { role: 'reviewer', axis: 'peer', stage: 'find' };
+	assert.equal(decide({ run: find, has: files(), head: h }).finished, false);
+	assert.equal(decide({ run: find, has: files(`review/peer/${h}-verify.json`), head: h }).finished, false);
+	assert.equal(decide({ run: find, has: files(`review/peer/${h}-find.json`), head: h }).finished, true);
+	assert.equal(decide({ run: find, has: files(`review/peer/old-find.json`), head: h }).finished, false, 'another commit does not count');
+	assert.match(decide({ run: find, has: files(), head: h, root: '/w' }).next, /review stage --worktree "\/w" --stage find/);
+	const verify = { ...find, stage: 'verify' };
+	assert.equal(decide({ run: verify, has: files(`review/peer/${h}-find.json`), head: h }).finished, false);
+	assert.equal(decide({ run: verify, has: files(`review/peer/${h}-verify.json`), head: h }).finished, true);
+	const recheck = { ...find, stage: 'recheck' };
+	assert.equal(decide({ run: recheck, has: files(`review/peer/${h}-find.json`, `review/peer/${h}-verify.json`), head: h }).finished, false);
+	assert.equal(decide({ run: recheck, has: files(`review/${h}-peer.json`), head: h }).finished, true);
+	// the other axes are unchanged, whatever stage run.json carries
+	assert.equal(
+		decide({ run: { role: 'reviewer', axis: 'spec', stage: 'find' }, has: files(`review/peer/${h}-find.json`), head: h }).finished,
+		false,
+	);
+	assert.equal(decide({ run: { role: 'reviewer', axis: 'spec' }, has: files(`review/${h}-spec.json`), head: h }).finished, true);
+});

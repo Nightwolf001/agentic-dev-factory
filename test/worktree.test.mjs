@@ -408,3 +408,23 @@ test('add and attach pick the worktree from the key, and a new worktree is never
 	assert.equal(fs.realpathSync(JSON.parse(again.stdout).worktree), fs.realpathSync(path.join(dir, '.worktrees', 'X-1')));
 	assert.equal(run('add', '--branch', 'feature/X-7-thing', '--key', 'x;y').status, 3);
 });
+
+test('adopting a worktree whose block was cleared writes qaSince into run.json, so QA failures count again from there', () => {
+	const t = ticket();
+	t.add();
+	t.commit();
+	g(t.dest, 'push', '-q', '-u', 'origin', t.branch);
+	const dir = path.join(t.dest, '.dev-factory');
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ key: 'APP-1', role: 'builder' }));
+	fs.writeFileSync(path.join(dir, 'blocked.json'), '{}');
+	const before = Date.now();
+	t.add();
+	const run = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+	assert.equal(run.key, 'APP-1');
+	assert.ok(Date.parse(run.qaSince) >= before - 1000);
+	// no block cleared: run.json is left as it was
+	fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({ key: 'APP-1' }));
+	t.add();
+	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')).qaSince, undefined);
+});
