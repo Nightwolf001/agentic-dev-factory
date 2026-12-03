@@ -6,7 +6,8 @@
 //                                             [{name, conclusion, url, runId}] (runId null for a check that is not a GitHub
 //                                             Actions run: its log cannot be read with gh, only its name and link are passed)
 //   ci-logs.mjs excerpt --log-file F [--log-file G ...] --out O [--max-lines N] [--worktree W]
-//                                             writes the last N lines (80) of each failing step, through redactText, to O
+//                                             writes the last N lines (80) of each failing step, through redactText and cut to
+//                                             the last 8 KB, to O, in a fenced block the log cannot close
 //
 // The text of a CI log is not the factory's: it can hold tokens, addresses and anything a test printed. Every line goes through
 // the scrub (scrub-lib.mjs redactText) with telemetry.scrubPatterns and, with --worktree, the QA account's password from its
@@ -19,6 +20,29 @@ import { isMain } from './is-main.mjs';
 import { redactText } from './scrub-lib.mjs';
 
 export const DEFAULT_MAX_LINES = 80;
+export const DEFAULT_MAX_BYTES = 8192;
+
+// The last maxBytes bytes of a text (whole lines), with a note of what was cut: an excerpt goes into a prompt, so it stays small.
+export function capBytes(text, maxBytes = DEFAULT_MAX_BYTES) {
+	if (Buffer.byteLength(text) <= maxBytes) return text;
+	const lines = text.split('\n');
+	const kept = [];
+	let size = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const n = Buffer.byteLength(lines[i]) + 1;
+		if (size + n > maxBytes) break;
+		kept.unshift(lines[i]);
+		size += n;
+	}
+	return `(${Buffer.byteLength(text) - size} bytes left out)\n${kept.join('\n')}`;
+}
+
+// The text in a fenced block no line of it can close: the fence is longer than the longest run of backticks in the text.
+export function fenced(text, info = 'text') {
+	const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((m) => m[0].length));
+	const fence = '`'.repeat(Math.max(3, longest + 1));
+	return `${fence}${info}\n${String(text).replace(/\n$/, '')}\n${fence}\n`;
+}
 
 // The failing checks of a rollup, with the GitHub Actions run each belongs to (from its link), so the scheduler knows which logs to read.
 export function failingRuns(rollup) {
@@ -31,7 +55,7 @@ export function failingRuns(rollup) {
 // `gh run view --log-failed` prints `<job>\t<step>\t<time> <text>` per line. Lines are grouped by job and step, in the order the
 // log shows them, and each group keeps its last maxLines lines (the error is at the end of a failing step). A line without that
 // shape is kept under its file's own heading. Returns the redacted text.
-export function excerpt(log, { maxLines = DEFAULT_MAX_LINES, patterns = [], secrets = [], label = 'log' } = {}) {
+export function excerpt(log, { maxLines = DEFAULT_MAX_LINES, maxBytes = DEFAULT_MAX_BYTES, patterns = [], secrets = [], label = 'log' } = {}) {
 	const groups = new Map();
 	for (const raw of String(log ?? '').split(/\r?\n/)) {
 		if (!raw.trim()) continue;
@@ -49,7 +73,7 @@ export function excerpt(log, { maxLines = DEFAULT_MAX_LINES, patterns = [], secr
 		if (lines.length > tail.length) out.push(`(${lines.length - tail.length} earlier lines left out)`);
 		out.push(...tail, '');
 	}
-	return redactText(out.join('\n'), { extraPatterns: patterns, secrets }).text.trimEnd() + '\n';
+	return capBytes(redactText(out.join('\n'), { extraPatterns: patterns, secrets }).text.trimEnd(), maxBytes) + '\n';
 }
 
 function args(argv) {
@@ -89,7 +113,7 @@ function main() {
 		const text = a['log-file']
 			.map((f) => excerpt(fs.readFileSync(f, 'utf8'), { maxLines, patterns, secrets, label: path.basename(f) }))
 			.join('\n');
-		fs.writeFileSync(a.out, text);
+		fs.writeFileSync(a.out, fenced(capBytes(text, DEFAULT_MAX_BYTES)));
 		console.log(JSON.stringify({ out: a.out, files: a['log-file'].length, lines: text.split('\n').length - 1 }));
 		return;
 	}

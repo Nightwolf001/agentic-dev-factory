@@ -16,6 +16,7 @@ import { get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { catalog, desired, serverConfig } from './mcp-scope.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
+import { TICK_WORKFLOW } from './wake.mjs';
 
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
@@ -95,34 +96,49 @@ export function cronFor(minutes) {
 }
 
 // With scheduler.wake (wake), GitHub events start the workflow too; the job's `if` is shouldWake (scripts/wake.mjs) written as a
-// GitHub expression: a comment or review that holds the [dev-factory] marker, a check suite that passed and a pull request from
-// a fork (it would run without the secrets) start nothing. Every event runs the pass on the default branch, not the PR's merge
-// commit. Without wake each placeholder line is removed, so the workflow is the one an interval alone gives.
-export const WAKE_EVENTS = `  pull_request:
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, closed]
-  pull_request_review:
-    types: [submitted]
-  issue_comment:
+// GitHub expression: a comment that holds the [dev-factory] marker or whose author has no role in the repository, a check suite or
+// workflow run that passed, and the tick workflow's own runs start nothing. Only events that run on the default branch are used:
+// pull_request and pull_request_review run on the PR's merge ref, where the state cache (frontier.json, the usage ledger) would be
+// another branch's and go backwards, so a PR change is seen on the next interval. workflow_run needs the workflows named
+// (scheduler.wakeWorkflows): with none, Actions CI failures are seen on the interval (check_suite is not sent for Actions' own
+// suites). An event's actor is whoever commented, so with wake on the commit identity falls back to the repository owner, never the
+// actor. actions: read (readActions, also for review.fixFailedChecks) lets the token read failing run logs. Without wake each
+// placeholder line is removed, so the workflow is the one an interval alone gives.
+const NOT_FAILED_EXPR = (field) => ['success', 'neutral', 'skipped'].map((c) => `${field} != '${c}'`).join(' && ');
+export const WAKE_EVENTS = `  issue_comment:
     types: [created, edited]
   check_suite:
     types: [completed]
   issues:
     types: [opened, reopened, edited, labeled, unlabeled, closed]`;
+export const wakeWorkflowRun = (workflows) => `  workflow_run:
+    workflows: [${workflows.map((w) => JSON.stringify(w)).join(', ')}]
+    types: [completed]`;
 export const WAKE_IF = `    if: >-
-      \${{ ((github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment') || !contains(github.event.comment.body, '[dev-factory]'))
-      && (github.event_name != 'pull_request_review' || !contains(github.event.review.body, '[dev-factory]'))
-      && (github.event_name != 'check_suite' || (github.event.check_suite.conclusion != 'success' && github.event.check_suite.conclusion != 'neutral' && github.event.check_suite.conclusion != 'skipped'))
-      && (github.event.pull_request.head.repo.full_name == null || github.event.pull_request.head.repo.full_name == github.repository) }}`;
+      \${{ (github.event_name != 'issue_comment' || (!contains(github.event.comment.body, '[dev-factory]') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+      && (github.event_name != 'check_suite' || (${NOT_FAILED_EXPR('github.event.check_suite.conclusion')}))
+      && (github.event_name != 'workflow_run' || (github.event.workflow_run.name != '${TICK_WORKFLOW}' && ${NOT_FAILED_EXPR('github.event.workflow_run.conclusion')})) }}`;
 export const WAKE_REF = '          ref: ${{ github.event.repository.default_branch }}';
+export const WAKE_PERMISSIONS = '  actions: read';
 
-export function renderWorkflow(template, repo, minutes = 5, { wake = false } = {}) {
-	const filled = template.replaceAll('__MARKETPLACE__', repo).replaceAll('__CRON__', cronFor(minutes).cron);
+export function renderWorkflow(template, repo, minutes = 5, { wake = false, workflows = [], readActions = false } = {}) {
+	if (workflows.includes(TICK_WORKFLOW)) throw new Error(`scheduler.wakeWorkflows names the factory's own workflow (${TICK_WORKFLOW})`);
+	let filled = template.replaceAll('__MARKETPLACE__', repo).replaceAll('__CRON__', cronFor(minutes).cron);
+	if (wake)
+		filled = filled
+			.replace('vars.DF_GIT_NAME || github.actor }}', 'vars.DF_GIT_NAME || github.repository_owner }}')
+			.replace('github.actor_id, github.actor)', 'github.repository_owner_id, github.repository_owner)');
 	// each placeholder is a comment line of its own (`# __WAKE_EVENTS__`), so the template stays valid YAML
-	const parts = { __WAKE_EVENTS__: WAKE_EVENTS, __WAKE_IF__: WAKE_IF, __WAKE_REF__: WAKE_REF };
+	const parts = {
+		__WAKE_EVENTS__: wake ? [WAKE_EVENTS, ...(workflows.length ? [wakeWorkflowRun(workflows)] : [])] : [],
+		__WAKE_IF__: wake ? [WAKE_IF] : [],
+		__WAKE_REF__: wake ? [WAKE_REF] : [],
+		__WAKE_PERMISSIONS__: wake || readActions ? [WAKE_PERMISSIONS] : [],
+	};
 	const placeholder = (line) => line.trim().replace(/^#\s*/, '');
 	return filled
 		.split('\n')
-		.flatMap((line) => (Object.hasOwn(parts, placeholder(line)) ? (wake ? [parts[placeholder(line)]] : []) : [line]))
+		.flatMap((line) => (Object.hasOwn(parts, placeholder(line)) ? parts[placeholder(line)] : [line]))
 		.join('\n');
 }
 
@@ -189,11 +205,14 @@ if (isMain(import.meta.url)) {
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			const wanted = get('scheduler.intervalMinutes', { config: load() }) ?? 5;
 			const { minutes, note } = cronFor(wanted);
-			const wake = get('scheduler.wake', { config: load() }) === true;
-			fs.writeFileSync(file, renderWorkflow(template, repo, wanted, { wake }));
+			const cfg = load();
+			const wake = get('scheduler.wake', { config: cfg }) === true;
+			const workflows = get('scheduler.wakeWorkflows', { config: cfg }) ?? [];
+			const readActions = get('review.fixFailedChecks', { config: cfg }) === true;
+			fs.writeFileSync(file, renderWorkflow(template, repo, wanted, { wake, workflows, readActions }));
 			if (wake)
 				console.log(
-					'scheduler.wake is on: the workflow also runs on pull requests, reviews, comments, failed check suites and issues (a comment the factory wrote starts nothing)',
+					`scheduler.wake is on: the workflow also runs on comments by people with a role in the repository, failed check suites, issues${workflows.length ? ` and failed runs of ${workflows.join(', ')}` : ''} (a comment the factory wrote starts nothing; pull request changes are seen on the interval)`,
 				);
 			console.log(
 				`wrote ${file} (a pass every ${minutes} minutes${note ? `: ${note}` : ''}); add the secrets listed at its top, then run it once with workflow_dispatch`,

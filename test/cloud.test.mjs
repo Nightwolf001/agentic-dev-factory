@@ -276,18 +276,14 @@ test('every repository uses a state folder of its own, unless DF_STATE_DIR says 
 
 // ---- scheduler.wake: GitHub events start the workflow too ----
 const tickTemplate = () => fs.readFileSync(path.join(ROOT, 'templates/dev-factory-tick.yml'), 'utf8');
+const onTrigger = (wf) => wf.slice(wf.indexOf('\non:\n'), wf.indexOf('\nconcurrency:'));
 
-test('cloud init with scheduler.wake renders the five event triggers and keeps the dev-factory concurrency group', () => {
+test('cloud init with scheduler.wake renders the event triggers on the default branch and keeps the dev-factory concurrency group', () => {
 	const wf = renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true });
-	for (const e of ['pull_request', 'pull_request_review', 'issue_comment', 'check_suite', 'issues'])
-		assert.match(wf, new RegExp(`^  ${e}:\\n    types: \\[`, 'm'), e);
+	for (const e of ['issue_comment', 'check_suite', 'issues']) assert.match(wf, new RegExp(`^  ${e}:\\n    types: \\[`, 'm'), e);
 	assert.match(wf, /check_suite:\n {4}types: \[completed\]/);
 	assert.match(wf, /concurrency:\n {2}group: dev-factory\n {2}cancel-in-progress: false/);
-	assert.match(
-		wf,
-		/ref: \$\{\{ github\.event\.repository\.default_branch \}\}/,
-		'an event runs the pass on the default branch, not a PR merge commit',
-	);
+	assert.match(wf, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
 	assert.doesNotMatch(wf, /__WAKE_/);
 	// the written file follows the setting
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cloud-'));
@@ -301,6 +297,47 @@ test('cloud init with scheduler.wake renders the five event triggers and keeps t
 	assert.match(r.stdout, /scheduler\.wake is on/);
 });
 
+test('no pull_request or pull_request_review trigger: those run on the PR merge ref, where the cached state would go backwards', () => {
+	const on = onTrigger(renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true, workflows: ['CI'] }));
+	assert.doesNotMatch(on, /^ {2}pull_request(_review)?:/m);
+	assert.doesNotMatch(on, /pull_request_target/);
+});
+
+test('with wake on, the commit identity falls back to the repository owner, never the actor who triggered the event', () => {
+	const wf = renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true });
+	const step = wf.slice(wf.indexOf('- name: Commit identity'), wf.indexOf('- name: Install Claude Code'));
+	assert.doesNotMatch(step, /github\.actor/);
+	assert.match(step, /vars\.DF_GIT_NAME \|\| github\.repository_owner \}\}/);
+	assert.match(step, /format\('\{0\}\+\{1\}@users\.noreply\.github\.com', github\.repository_owner_id, github\.repository_owner\)/);
+});
+
+test('workflow_run wakes on another workflow’s failure only for the workflows named, never the tick’s own', () => {
+	const none = renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true });
+	assert.doesNotMatch(onTrigger(none), /workflow_run/, 'no workflow named: no trigger');
+	const wf = renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true, workflows: ['CI', 'E2E "nightly"'] });
+	assert.match(onTrigger(wf), /^ {2}workflow_run:\n {4}workflows: \["CI", "E2E \\"nightly\\""\]\n {4}types: \[completed\]$/m);
+	const cond = /^ {4}if: >-\n([\s\S]*?\}\})/m.exec(wf)[1];
+	assert.match(cond, /github\.event\.workflow_run\.name != 'dev-factory tick'/);
+	for (const c of ['success', 'neutral', 'skipped']) assert.match(cond, new RegExp(`github\\.event\\.workflow_run\\.conclusion != '${c}'`));
+	assert.throws(() => renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true, workflows: ['dev-factory tick'] }), /own workflow/);
+});
+
+test('actions: read is granted only with wake or review.fixFailedChecks (the failing logs are read with gh run view)', () => {
+	assert.match(renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true }), /^permissions:\n(?: {2}\S.*\n)* {2}actions: read$/m);
+	assert.match(renderWorkflow(tickTemplate(), 'o/r', 5, { readActions: true }), /^ {2}actions: read$/m);
+	assert.doesNotMatch(renderWorkflow(tickTemplate(), 'o/r', 5), /actions: read/);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cloud-'));
+	const r = spawnSync('node', [path.join(ROOT, 'scripts/cloud.mjs'), 'init', '--marketplace', 'o/r', '--github-actions'], {
+		cwd: dir,
+		encoding: 'utf8',
+		env: { ...process.env, DF_FIX_FAILED_CHECKS: 'true' },
+	});
+	assert.equal(r.status, 0, r.stderr);
+	const written = fs.readFileSync(path.join(dir, '.github/workflows/dev-factory-tick.yml'), 'utf8');
+	assert.match(written, /actions: read/);
+	assert.doesNotMatch(written, /issue_comment/, 'fixFailedChecks alone adds no trigger');
+});
+
 test('without scheduler.wake the workflow is the interval alone: the placeholder lines are removed and nothing else changes', () => {
 	const t = tickTemplate();
 	const off = renderWorkflow(t, 'o/r', 5);
@@ -312,8 +349,10 @@ test('without scheduler.wake the workflow is the interval alone: the placeholder
 		.replaceAll('__MARKETPLACE__', 'o/r')
 		.replaceAll('__CRON__', '*/5 * * * *');
 	assert.equal(off, today);
-	assert.equal(off.split('\n').length, t.split('\n').length - 3, 'exactly the three placeholder lines go');
-	for (const word of ['pull_request', 'issue_comment', 'check_suite', '    if:', 'default_branch', '__WAKE_']) assert.ok(!off.includes(word), word);
+	assert.equal(off.split('\n').length, t.split('\n').length - 4, 'exactly the four placeholder lines go');
+	for (const word of ['pull_request', 'issue_comment', 'check_suite', 'workflow_run', '    if:', 'default_branch', 'actions: read', '__WAKE_'])
+		assert.ok(!off.includes(word), word);
+	assert.match(off, /vars\.DF_GIT_NAME \|\| github\.actor \}\}/, 'off, the identity step is as before');
 	assert.doesNotMatch(off, /^ {2}issues:$/m, 'no issues trigger (the permissions keep issues: write)');
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cloud-'));
 	const r = spawnSync('node', [path.join(ROOT, 'scripts/cloud.mjs'), 'init', '--marketplace', 'o/r', '--github-actions'], {
@@ -324,13 +363,12 @@ test('without scheduler.wake the workflow is the interval alone: the placeholder
 	assert.equal(fs.readFileSync(path.join(dir, '.github/workflows/dev-factory-tick.yml'), 'utf8'), off);
 });
 
-test("the rendered job if skips a comment or review that holds the marker, a passing check suite and a fork's pull request", () => {
+test('the rendered job if skips a marker comment, a comment by someone without a role, and a passing check suite', () => {
 	const wf = renderWorkflow(tickTemplate(), 'o/r', 5, { wake: true });
 	const cond = /^ {4}if: >-\n([\s\S]*?\}\})/m.exec(wf)?.[1];
 	assert.ok(cond, 'the tick job has an if');
 	assert.match(cond, /!contains\(github\.event\.comment\.body, '\[dev-factory\]'\)/);
-	assert.match(cond, /!contains\(github\.event\.review\.body, '\[dev-factory\]'\)/);
+	assert.match(cond, /contains\(fromJSON\('\["OWNER","MEMBER","COLLABORATOR"\]'\), github\.event\.comment\.author_association\)/);
 	for (const c of ['success', 'neutral', 'skipped']) assert.match(cond, new RegExp(`github\\.event\\.check_suite\\.conclusion != '${c}'`));
-	assert.match(cond, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
 	assert.ok(wf.indexOf('    if: >-') > wf.indexOf('  tick:') && wf.indexOf('    if: >-') < wf.indexOf('    steps:'), 'on the tick job');
 });

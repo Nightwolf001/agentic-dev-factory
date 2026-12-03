@@ -180,7 +180,8 @@
 	},
 	"scheduler": {
 		"intervalMinutes": 5,
-		"wake": false
+		"wake": false,
+		"wakeWorkflows": []
 	},
 	"usage": {
 		"enabled": true,

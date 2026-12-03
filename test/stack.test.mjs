@@ -651,7 +651,7 @@ test('stackOnAnyPr is off by default, and on only together with unblockOnPr', ()
 	assert.ok(validate({ ...c, tasks: { ...c.tasks, stackOnAnyPr: 'yes' } }).some((p) => /tasks\.stackOnAnyPr must be true or false/.test(p)));
 });
 
-test('planStack accepts a blocker that is inProgress (or ready) with an open PR when anyPr, and not otherwise', () => {
+test('planStack accepts a blocker that is inProgress with an open PR when anyPr (never one still ready), and not otherwise', () => {
 	const linked = 'Blocked by: A-1';
 	const b = blocker('A-1', { taskState: 'inProgress' });
 	assert.equal(planStack({ blockers: [b], text: linked, enabled: true }).action, 'wait');
@@ -661,7 +661,11 @@ test('planStack accepts a blocker that is inProgress (or ready) with an open PR 
 		pr: 1,
 		depth: 2,
 	});
-	assert.equal(planStack({ blockers: [blocker('A-1', { taskState: 'ready' })], text: linked, enabled: true, anyPr: true }).action, 'stack');
+	assert.equal(
+		planStack({ blockers: [blocker('A-1', { taskState: 'ready' })], text: linked, enabled: true, anyPr: true }).action,
+		'wait',
+		'a ready blocker is the factory’s to claim',
+	);
 	assert.equal(
 		planStack({ blockers: [blocker('A-1', { taskState: 'inProgress', pr: null })], text: linked, enabled: true, anyPr: true }).action,
 		'wait',
@@ -671,7 +675,7 @@ test('planStack accepts a blocker that is inProgress (or ready) with an open PR 
 	assert.equal(planStack({ blockers: [b], text: linked, enabled: false, anyPr: true }).action, 'wait', 'anyPr alone does nothing');
 });
 
-test('livePlan with stackOnAnyPr finds a person’s open PR whose branch names the blocker, whatever the blocker state', async () => {
+test('livePlan with stackOnAnyPr finds a person’s open PR that closes the blocker, while the blocker is in progress', async () => {
 	const { livePlan } = await import('../scripts/stack.mjs');
 	const asked = [];
 	const run = (args) => {
@@ -679,7 +683,7 @@ test('livePlan with stackOnAnyPr finds a person’s open PR whose branch names t
 		if (args[1] === 'list' && args.includes('--search')) return '[]';
 		if (args[1] === 'list')
 			return JSON.stringify([
-				{ number: 8, title: 'Rework billing', headRefName: 'jo/A-1-billing', body: '', isCrossRepository: false, state: 'OPEN' },
+				{ number: 8, title: 'Rework billing', headRefName: 'jo/A-1-billing', body: 'Closes A-1', isCrossRepository: false, state: 'OPEN' },
 			]);
 		if (args[1] === 'view')
 			return JSON.stringify({

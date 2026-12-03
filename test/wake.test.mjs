@@ -96,3 +96,23 @@ test('wake filter exits 0 to wake and 20 to skip, reading the event payload from
 	assert.notEqual(run(['filter', '--event', 'issue_comment', '--event-file', file]).status, 0, 'an unreadable payload is not a wake');
 	assert.equal(run(['nonsense']).status, 3);
 });
+
+test('a comment or review by someone outside the repository (author_association) does not wake', () => {
+	const by = (author_association, body = 'please fix') => ({ action: 'created', comment: { body, author_association } });
+	for (const a of ['OWNER', 'MEMBER', 'COLLABORATOR']) assert.equal(shouldWake('issue_comment', by(a)).wake, true, a);
+	for (const a of ['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER', 'NONE', 'MANNEQUIN']) {
+		const r = shouldWake('issue_comment', by(a));
+		assert.equal(r.wake, false, a);
+		assert.match(r.why, /not an owner, member or collaborator/);
+	}
+	assert.equal(shouldWake('pull_request_review', { review: { body: 'x', author_association: 'NONE' } }).wake, false);
+	assert.equal(shouldWake('issue_comment', by('OWNER', markerLine('phase', 'x'))).wake, false, 'the marker still wins');
+});
+
+test('a completed workflow run wakes on failure, never for the factory’s own tick workflow', () => {
+	const wr = (conclusion, name = 'CI') => ({ action: 'completed', workflow_run: { name, conclusion, status: 'completed' } });
+	for (const c of ['failure', 'timed_out', 'cancelled', 'startup_failure']) assert.equal(shouldWake('workflow_run', wr(c)).wake, true, c);
+	for (const c of ['success', 'neutral', 'skipped']) assert.equal(shouldWake('workflow_run', wr(c)).wake, false, c);
+	assert.equal(shouldWake('workflow_run', wr('failure', 'dev-factory tick')).wake, false, 'its own failure would wake itself');
+	assert.equal(shouldWake('workflow_run', { action: 'requested', workflow_run: { name: 'CI', status: 'queued' } }).wake, false);
+});

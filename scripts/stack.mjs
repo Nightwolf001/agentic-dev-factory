@@ -38,10 +38,11 @@ const gh = (a) => execFileSync('gh', a, { encoding: 'utf8' });
 
 export function livePlan({ cfg, text, blockers, run = gh }) {
 	const { enabled, maxDepth, anyPr } = stackSettings(cfg);
+	const openPrCache = {};
 	const rows = blockers.map(({ key, state }) => {
 		const done = state === 'done';
 		if (done || (!anyPr && !['inReview', 'reviewed'].includes(state))) return { key, done, taskState: state, pr: null };
-		const pr = prStateFor(key, run, { anyPr });
+		const pr = prStateFor(key, run, { anyPr, openPrCache });
 		let files = [];
 		if (pr?.state === 'OPEN')
 			files = run(['pr', 'diff', String(pr.number), '--name-only'])

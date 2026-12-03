@@ -1004,6 +1004,12 @@
 			"scopeHint": "project",
 			"env": "DF_SCHEDULER_WAKE"
 		},
+		"scheduler.wakeWorkflows": {
+			"group": "Runtime",
+			"title": "CI workflows whose failures wake the pass",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"alerts.notify": {
 			"group": "Runtime",
 			"title": "Notify when a pass cannot start",

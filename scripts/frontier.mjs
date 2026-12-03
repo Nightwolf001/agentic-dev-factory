@@ -100,6 +100,8 @@ export function prNeedsAction(
 	{ reviewedOn = null, doneOn = null, fixComment = null, bugbot = false, keepUpToDate = false, fixFailedChecks = false } = {},
 ) {
 	if (!pr) return null;
+	// a PR found only because it names a blocker (tasks.stackOnAnyPr) is a person's: the factory builds on it and never acts on it
+	if (pr.own === false) return null;
 	const stackStep = stackAction(pr);
 	if (stackStep) return stackStep;
 	if (pr.state === 'MERGED' && isStacked(pr)) return doneOn && pr.reachedDone ? 'done' : null;
@@ -194,7 +196,8 @@ export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined
 export async function decide({ cfg, deps, state, now = Date.now() }) {
 	const repeatMs = get('caps.frontierRepeatHours', { config: cfg }) * 3600_000;
 	const stall = get('caps.stallMinutes', { config: cfg });
-	const opts = actionOptions(cfg);
+	// openPrCache: tasks.stackOnAnyPr reads the open PRs once a preflight, however many blockers it looks up
+	const opts = { ...actionOptions(cfg), openPrCache: {} };
 	// Each task's comments are read at most once a pass (a task in review can also wait on a question), since every read is a
 	// tracker call. Comments that cannot be read are no evidence of anything: the pass does not start on a guess, and the reason
 	// names them, outside the fingerprint, as it names an unreadable PR.
@@ -265,12 +268,11 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			continue;
 		}
 		if (action === 'ci') {
+			// no continue: a fix request written on the ticket is read below all the same, so a head already tried does not hide it
 			const row = `${t.key}|${pr.headRefOid ?? '-'}`;
 			failingHeads.push(row);
 			if (!triedHeads.has(row)) cis.push({ key: t.key, head: pr.headRefOid ?? '-' });
-			continue;
-		}
-		if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
+		} else if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
@@ -301,8 +303,11 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	}
 	const ready = await deps.list({ states: ['ready'] });
 	const reviewing = new Map();
-	if (opts.enabled && ready.some((t) => !isBuildable(t)))
+	if (opts.enabled && ready.some((t) => !isBuildable(t))) {
 		for (const state of ['inReview', 'reviewed']) for (const t of await deps.list({ states: [state] })) reviewing.set(t.key, state);
+		// a blocker that is itself ready is the factory's to claim: with stackOnAnyPr it is not stacked on (planStack)
+		if (opts.stackOnAnyPr) for (const t of ready) if (!reviewing.has(t.key)) reviewing.set(t.key, 'ready');
+	}
 	const frontier = [];
 	const stacks = [];
 	for (const t of ready) {
@@ -388,17 +393,17 @@ function readStack(pr, run) {
 	return { stack, chain };
 }
 
-// Whether a PR is a task's: its title ends in [KEY] (every factory PR), or (for tasks.stackOnAnyPr) the title or head branch holds
-// the key as a whole word, case-insensitive (APP-1 is not APP-12), or the body closes it (closes, fixes or resolves KEY, or #N for a
-// GitHub key GH-N). A mention in the body alone is not enough.
+// Whether a PR is a task's, for tasks.stackOnAnyPr: its title holds [KEY] (case-insensitive; every factory PR title ends in it), or
+// its body closes the key (closes, fixes or resolves KEY, or #N for a GitHub key GH-N; APP-1 is not APP-12). A branch name or a bare
+// mention is not enough, and a title that ends in another task's [OTHER-KEY] is that task's PR, whatever its body says.
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function matchesTask(pr, key) {
 	const k = String(key ?? '').trim();
 	if (!k) return false;
 	const title = String(pr?.title ?? '').trimEnd();
-	if (title.endsWith(`[${k}]`)) return true;
-	const word = new RegExp(`(?<![A-Za-z0-9])${escapeRe(k)}(?![A-Za-z0-9])`, 'i');
-	if (word.test(title) || word.test(String(pr?.headRefName ?? ''))) return true;
+	const last = /\[([A-Za-z][A-Za-z0-9]*-\d+)\]$/.exec(title);
+	if (last && last[1].toUpperCase() !== k.toUpperCase()) return false;
+	if (title.toUpperCase().includes(`[${k.toUpperCase()}]`)) return true;
 	const closing = String.raw`\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+`;
 	const gh = /^GH-(\d+)$/i.exec(k);
 	const target = gh ? `(?:${escapeRe(k)}|#${gh[1]})` : escapeRe(k);
@@ -413,7 +418,7 @@ const THREADS_QUERY =
 export function prStateFor(
 	key,
 	run = (args) => execFileSync('gh', args, { encoding: 'utf8' }),
-	{ doneOn = null, bugbot = false, bugbotAuthor = null, anyPr = false } = {},
+	{ doneOn = null, bugbot = false, bugbotAuthor = null, anyPr = false, openPrCache = null } = {},
 ) {
 	// every factory PR title ends in [KEY]: the search is loose (KEY-1 also finds KEY-12), so the title is checked, and an open PR is
 	// preferred when a task has had more than one
@@ -426,11 +431,14 @@ export function prStateFor(
 	let list = [...own.filter((p) => p.state === 'OPEN'), ...own.filter((p) => p.state !== 'OPEN')];
 	// tasks.stackOnAnyPr, for a blocker only: with no open PR of the factory's own, an open PR from this repository that names the key
 	let isOwn = true;
+	// (more than one is ambiguous: the task waits rather than guess which one to build on)
 	if (anyPr && !list.some((p) => p.state === 'OPEN')) {
-		const open = JSON.parse(
+		const cache = openPrCache ?? {};
+		cache.open ??= JSON.parse(
 			run(['pr', 'list', '--state', 'open', '--json', 'number,title,headRefName,body,isCrossRepository', '--limit', '100']),
 		);
-		const named = open.filter((p) => p.isCrossRepository !== true && matchesTask(p, key));
+		const named = cache.open.filter((p) => p.isCrossRepository !== true && matchesTask(p, key));
+		if (named.length > 1) return { ambiguous: named.map((p) => p.number), state: 'AMBIGUOUS', own: false, onOrigin: false };
 		if (named.length) {
 			list = named.map((p) => ({ ...p, state: 'OPEN' }));
 			isOwn = false;

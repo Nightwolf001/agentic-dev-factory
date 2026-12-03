@@ -1372,3 +1372,13 @@ test('review.peer.promptsFrom must be null or a relative path inside the reposit
 			JSON.stringify(bad),
 		);
 });
+
+test('scheduler.wakeWorkflows is an empty list by default: workflow names, never the tick workflow itself', () => {
+	assert.deepEqual(load().scheduler.wakeWorkflows, []);
+	assert.deepEqual(withSetting('scheduler.wakeWorkflows', ['CI', 'E2E tests']), []);
+	for (const bad of ['CI', [''], [3], ['a\nb'], ['dev-factory tick'], ['x'.repeat(201)]])
+		assert.ok(
+			withSetting('scheduler.wakeWorkflows', bad).some((p) => p.includes('scheduler.wakeWorkflows')),
+			JSON.stringify(bad),
+		);
+});

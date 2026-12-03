@@ -272,3 +272,13 @@ test('the peer review options: review.peer.enabled off and review.peer.promptsFr
 	assert.equal(dig(config, 'review.peer.enabled'), false);
 	assert.equal(dig(config, 'review.peer.promptsFrom'), null);
 });
+
+test('scheduler.wakeWorkflows is a project list in Runtime, empty by default', () => {
+	const o = catalog.options['scheduler.wakeWorkflows'];
+	assert.ok(o, 'scheduler.wakeWorkflows in settings/options.json');
+	assert.equal(o.group, 'Runtime');
+	assert.equal(o.type, 'list');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.deepEqual(dig(config, 'scheduler.wakeWorkflows'), []);
+});
