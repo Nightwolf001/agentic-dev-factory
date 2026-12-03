@@ -544,9 +544,48 @@ test('with pr.keepUpToDate off a conflicting PR answers nothing, and the setting
 
 test('a stacked PR with no stack step is not a conflict: the scheduler moves its base', () => {
 	const stacked = conflicting('h1', {
+		baseRefName: 'task/a',
 		stack: { number: 1, branch: 'task/a', state: 'OPEN', baseRefName: 'develop', headRefOid: 'p1', containsHead: true, containsMerge: false },
 	});
 	assert.equal(prNeedsAction(stacked, keep), null);
+});
+
+test('a stacked PR already retargeted onto the live base is an ordinary conflict', () => {
+	const retargeted = conflicting('h1', {
+		baseRefName: 'develop',
+		stack: { number: 1, branch: 'task/a', state: 'MERGED', baseRefName: 'develop', containsHead: true, containsMerge: true },
+	});
+	assert.equal(prNeedsAction(retargeted, keep), 'conflict');
+});
+
+test('an approved PR that starts to conflict answers conflict, not advance', () => {
+	const approved = conflicting('h1', { reviewDecision: 'APPROVED' });
+	assert.equal(prNeedsAction(approved, keep), 'conflict');
+	assert.equal(prNeedsAction({ ...approved, mergeable: 'MERGEABLE' }, keep), 'advance');
+});
+
+test('an approval given before the head it would approve no longer counts: the PR is back in review', () => {
+	const pr = { state: 'OPEN', author: 'bot', headCommittedAt: '2026-10-15T12:00:00Z', reviewDecision: 'APPROVED', comments: [] };
+	const at = (submittedAt, author = 'fr') => ({ state: 'APPROVED', submittedAt, author });
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('2026-10-15T11:00:00Z')] }), null, 'approved before the new head');
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('2026-10-15T11:00:00Z'), at('2026-10-15T13:00:00Z', 'jo')] }), 'advance');
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('2026-10-15T13:00:00Z')] }), 'advance', 'approved at this head');
+	// the factory's own approval is not a person's; no review list to read keeps what GitHub says
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('2026-10-15T13:00:00Z', 'bot')] }), 'advance');
+	assert.equal(prNeedsAction({ ...pr, reviews: undefined }), 'advance');
+});
+
+test('a reviewed task whose open PR starts to conflict is a conflict row, fingerprinted by head', async () => {
+	const pr = conflicting('h1', { reviewDecision: 'APPROVED' });
+	const reviewed = (head) => deps({ reviewed: [task('R-9', { state: 'reviewed' })] }, { 'R-9': conflicting(head, { reviewDecision: 'APPROVED' }) });
+	const d = await decide({ cfg: load(), deps: deps({ reviewed: [task('R-9', { state: 'reviewed' })] }, { 'R-9': pr }), state: null });
+	assert.equal(d.run, true);
+	assert.match(d.reason, /R-9 PR conflicts with its base branch/);
+	const state = { fingerprint: d.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: load(), deps: reviewed('h1'), state })).run, false, 'the same head is not paid for twice');
+	assert.equal((await decide({ cfg: load(), deps: reviewed('h2'), state })).run, true, 'a new head is a new item');
+	const off = { ...load(), pr: { ...load().pr, keepUpToDate: false } };
+	assert.equal((await decide({ cfg: off, deps: reviewed('h1'), state: null })).run, false, 'with keepUpToDate off it is a person’s');
 });
 
 test('a stack step outranks a conflict, and a merged PR is never a conflict', () => {
