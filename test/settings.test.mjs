@@ -461,6 +461,16 @@ const args = process.argv.slice(2);
 if (process.env.DF_FAKE_LOG) fs.appendFileSync(process.env.DF_FAKE_LOG, JSON.stringify({ args, cwd: process.cwd() }) + '\\n');
 if (args[0] === 'plugin' && args[1] === 'list') console.log('[]');
 if ((process.env.DF_FAKE_FAIL || '').split(',').includes(args[4])) { console.error('boom ' + args[4]); process.exit(1); }
+// the servers are kept in $CLAUDE_CONFIG_DIR/.claude.json as Claude does, so a removal finds the entry it added
+if (args[0] === 'mcp' && (args[1] === 'add-json' || args[1] === 'remove')) {
+	const file = require('node:path').join(process.env.CLAUDE_CONFIG_DIR, '.claude.json');
+	let doc = {};
+	try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+	const where = args[3] === 'user' ? (doc.mcpServers ??= {}) : (((doc.projects ??= {})[process.cwd()] ??= {}).mcpServers ??= {});
+	if (args[1] === 'remove') delete where[args[4]];
+	else { const c = JSON.parse(args[5]); where[args[4]] = c.url ? { type: 'http', ...c } : { type: 'stdio', env: {}, ...c }; }
+	fs.writeFileSync(file, JSON.stringify(doc));
+}
 `,
 		{ mode: 0o755 },
 	);
@@ -485,6 +495,7 @@ function sandbox() {
 	const env = {
 		...process.env,
 		DF_STATE_DIR: state,
+		CLAUDE_CONFIG_DIR: tmp('df-settings-claude-'),
 		DF_CLAUDE_BIN: fake.bin,
 		DF_FAKE_LOG: fake.log,
 		DF_MCP_LISTING: path.join(state, 'listing.txt'),
