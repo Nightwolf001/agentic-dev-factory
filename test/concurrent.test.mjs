@@ -294,3 +294,24 @@ test("the pass's sandbox reaches the direct stacks' own addresses and lets tests
 	assert.equal(sb({ type: 'none' }).allowedDomains.includes('*.orb.local'), false, 'no stack, no stack address');
 	assert.equal(sb({ type: 'compose' }).allowLocalBinding, true);
 });
+
+test('parseFor accepts peer:find and peer:verify, and handedOff peer:verify is done when the verify file exists at HEAD', () => {
+	assert.equal(parseFor('/w/TASK-1=peer:find').phase, 'peer:find');
+	assert.equal(parseFor('/w/TASK-1=peer:verify').phase, 'peer:verify');
+	assert.equal(parseFor('/w/TASK-1=review:peer').phase, 'review:peer');
+	for (const bad of ['/w=peer:recheck', '/w=peer:', '/w=peer:x']) assert.equal(parseFor(bad), null, bad);
+	const w = worktree();
+	const ready = { ready: () => true, headOf: () => 'abc' };
+	assert.equal(handedOff({ worktree: w, phase: 'peer:verify' }, ready), null);
+	put(w, '.dev-factory/review/peer/abc-find.json');
+	assert.equal(handedOff({ worktree: w, phase: 'peer:find' }, ready), 'done');
+	assert.equal(handedOff({ worktree: w, phase: 'peer:verify' }, ready), null);
+	put(w, '.dev-factory/review/peer/abc-verify.json');
+	assert.equal(handedOff({ worktree: w, phase: 'peer:verify' }, ready), 'done');
+	assert.equal(handedOff({ worktree: w, phase: 'peer:verify' }, { ...ready, headOf: () => 'def' }), null, 'an older commit does not count');
+	assert.equal(handedOff({ worktree: w, phase: 'review:peer' }, ready), null);
+	put(w, '.dev-factory/review/abc-peer.json');
+	assert.equal(handedOff({ worktree: w, phase: 'review:peer' }, ready), 'done');
+	put(w, '.dev-factory/blocked.json');
+	assert.equal(handedOff({ worktree: w, phase: 'peer:find' }, ready), 'blocked');
+});

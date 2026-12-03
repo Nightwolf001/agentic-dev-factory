@@ -18,6 +18,9 @@
 //                                          pass through a command line
 //   run-context.mjs set --worktree DIR     no longer used; kept for one release, does nothing
 //
+// The fields the scheduler writes include `axis` for a reviewer and, for the peer axis (review.peer), `stage`: find, verify or recheck.
+// The stop gate and qa.mjs read the stage to decide what that reviewer may record and when it may stop.
+//
 // A binding goes when the scheduler's role write starts the worktree's next stage, when the stop gate lets its agent stop, and when
 // it is older than MAX_BINDING_AGE_MS (twelve hours). A pass does not clear them: interactive builds share the state folder and take
 // no lock, so a pass that wiped the folder would unbind a live agent of another session.
@@ -520,6 +523,9 @@ export function writeRun(worktree, patch, env = process.env) {
 	if (typeof merged.key !== 'string' || !merged.key) throw new Error('run.json needs a key (the task key): none given and none in the file');
 	if (merged.role !== undefined && !ROLES.includes(merged.role))
 		throw new Error(`role must be one of ${ROLES.join(', ')} (got ${JSON.stringify(merged.role)})`);
+	// qaSince: when the scheduler took the run up again; bin/qa.mjs counts a repeated QA failure only in runs started after it
+	if (merged.qaSince !== undefined && (typeof merged.qaSince !== 'string' || !Number.isFinite(Date.parse(merged.qaSince))))
+		throw new Error(`qaSince must be an ISO 8601 time (got ${JSON.stringify(merged.qaSince)})`);
 	if (merged.decisions !== undefined) {
 		checkDecisions(merged.decisions);
 		// a pass that writes the earlier decisions with new ones (a claim taken up again) keeps each once, the first in place

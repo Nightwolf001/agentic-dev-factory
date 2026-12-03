@@ -285,6 +285,10 @@
 		"readFirst": [],
 		"bugbot": false,
 		"fixFailedChecks": false,
+		"peer": {
+			"enabled": false,
+			"promptsFrom": null
+		},
 		"bugbotComment": "bugbot run",
 		"bugbotAuthor": "cursor[bot]",
 		"specialistAxes": {
