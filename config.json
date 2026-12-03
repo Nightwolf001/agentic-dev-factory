@@ -213,7 +213,9 @@
 		"trackerHosts": []
 	},
 	"cleanup": {
-		"ports": []
+		"ports": [],
+		"minFreeGb": 10,
+		"mergedWorktrees": true
 	},
 	"mobile": {
 		"appDir": null,

@@ -63,6 +63,17 @@ if [ -z "$MODEL" ] || [ -z "$EFFORT" ]; then
 fi
 git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
+# the disk check: free space on the volume of the worktree folder against cleanup.minFreeGb. Below it, the worktrees whose PR is
+# merged go first (cleanup.mergedWorktrees); still below, the pass finishes what is in flight and claims no new task. A check that
+# cannot run never stops a pass.
+DISK_LOW=0
+disk="$(node "$DIR/scripts/cleanup.mjs" --disk --repo "$REPO" 2>> "$LOG")"
+printf '%s\n' "$disk" >> "$LOG"
+if [ -n "$disk" ] && DISK_JSON="$disk" node -e 'process.exit(JSON.parse(process.env.DISK_JSON).low === true ? 0 : 1)' 2>/dev/null; then
+  DISK_LOW=1
+  echo "$(date -u +%FT%TZ) disk: $(DISK_JSON="$disk" node -e 'const d = JSON.parse(process.env.DISK_JSON); process.stdout.write(`${d.freeGb} GB free, below cleanup.minFreeGb ${d.minFreeGb}`)'): no new task this pass" >> "$LOG"
+fi
+
 # cheap preflight: a session starts only when the check says there is work, so a tracker or gh failure costs nothing
 . "$DIR/scripts/preflight.sh"
 if [ "${DF_PREFLIGHT:-on}" != off ]; then
@@ -92,6 +103,8 @@ if ! df_usage_gate "$STATE" "$LOG"; then
   echo "$(date -u +%FT%TZ) pass end: deferred" >> "$LOG"
   exit 0
 fi
+# a disk below cleanup.minFreeGb: no new slots, and the session is told why (DF_DISK_LOW), so its result line says so
+if [ "$DISK_LOW" = 1 ]; then DF_USAGE_SLOTS=0; DF_DISK_LOW=1; export DF_USAGE_SLOTS DF_DISK_LOW; fi
 USAGE_START=""
 if [ "$DF_USAGE_ON" = 1 ]; then USAGE_START="$(df_usage_read)"; df_usage_refresher "$LOG"; fi
 

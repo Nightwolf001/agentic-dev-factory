@@ -10,6 +10,8 @@ import { spawnSync } from 'node:child_process';
 import {
 	cleanup,
 	defaultRun,
+	diskCheck,
+	mergedCleanup,
 	isLocalHost,
 	lineage,
 	listeners,
@@ -590,4 +592,183 @@ test('an unreadable env.json does not stop the clean-up, and what was stopped is
 	const m2 = machine({ ports: { 3000: [{ pid: 902, name: 'node' }] }, ps: [{ pid: 902, ppid: 1, command: 'node other.js' }] });
 	await cleanup({ worktree: wt, takeover: true, run: m2.run, stop: async () => 'failed', state, cfg: load(), ports: [3000] });
 	assert.equal(fs.existsSync(path.join(state, 'takeover-stopped.json')), false);
+});
+
+// ---- merged-only clean-up and the disk check ----
+
+const sh = (cwd, ...args) => {
+	const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+	if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+	return r.stdout.trim();
+};
+
+// A repository with an origin and one task worktree per key under <root>, each on its own pushed branch.
+function repoWithWorktrees(keys) {
+	const base = fs.realpathSync(tmp());
+	const origin = path.join(base, 'origin.git');
+	const repo = path.join(base, 'repo');
+	const root = path.join(base, 'worktrees');
+	sh(base, 'init', '-q', '--bare', '-b', 'main', origin);
+	sh(base, 'init', '-q', '-b', 'main', repo);
+	sh(repo, 'config', 'user.email', 'dev@example.com');
+	sh(repo, 'config', 'user.name', 'Dev One');
+	fs.writeFileSync(path.join(repo, 'README.md'), 'hello\n');
+	sh(repo, 'add', 'README.md');
+	sh(repo, 'commit', '-q', '-m', 'first');
+	sh(repo, 'remote', 'add', 'origin', origin);
+	sh(repo, 'push', '-q', 'origin', 'main');
+	const trees = {};
+	for (const key of keys) {
+		const branch = `feature/${key}-thing`;
+		const wt = path.join(root, key);
+		sh(repo, 'worktree', 'add', '-q', '-b', branch, wt, 'main');
+		fs.writeFileSync(path.join(wt, `${key}.txt`), key);
+		sh(wt, 'add', `${key}.txt`);
+		sh(wt, 'commit', '-q', '-m', key);
+		sh(wt, 'push', '-q', 'origin', branch);
+		trees[key] = { wt, branch, head: sh(wt, 'rev-parse', 'HEAD') };
+	}
+	return { repo, root, trees };
+}
+
+// git runs for real in the test's own repository; gh answers from `prs` (head branch -> [{state, headRefOid}]); docker, df and
+// everything else are recorded and answered from `docker` (subcommand line -> stdout) or `df`.
+function gcMachine({ prs = {}, ghFails = false, docker = {}, dfKb = [] } = {}) {
+	const calls = [];
+	let dfCall = 0;
+	const run = (cmd, args, opts = {}) => {
+		calls.push([cmd, ...args]);
+		if (cmd === 'git') return defaultRun(cmd, args, opts);
+		if (cmd === 'gh') {
+			if (ghFails) return { status: 1, stdout: '', stderr: 'gh: not logged in' };
+			const head = args[args.indexOf('--head') + 1];
+			return { status: 0, stdout: JSON.stringify(prs[head] ?? []), stderr: '' };
+		}
+		if (cmd === 'df') {
+			const kb = dfKb[Math.min(dfCall++, dfKb.length - 1)];
+			return {
+				status: 0,
+				stdout: `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3 999999999 1 ${kb} 50% /\n`,
+				stderr: '',
+			};
+		}
+		if (cmd === 'docker') return { status: 0, stdout: docker[args.join(' ')] ?? '', stderr: '' };
+		return { status: 0, stdout: '', stderr: '' };
+	};
+	return { run, calls };
+}
+
+test('merged clean-up removes only a worktree whose PR is merged, with the stack, images, networks and volumes of its project', () => {
+	const { repo, root, trees } = repoWithWorktrees(['TASK-1', 'TASK-2', 'TASK-3', 'TASK-4', 'TASK-5']);
+	fs.mkdirSync(path.join(trees['TASK-4'].wt, '.dev-factory'));
+	fs.writeFileSync(path.join(trees['TASK-4'].wt, '.dev-factory', 'blocked.json'), '{}');
+	const merged = (key) => [{ number: 1, state: 'MERGED', headRefOid: trees[key].head }];
+	const label = (kind) => `${kind} ls -q --filter label=com.docker.compose.project=df-task-1`;
+	const m = gcMachine({
+		prs: {
+			[trees['TASK-1'].branch]: merged('TASK-1'),
+			[trees['TASK-2'].branch]: [{ number: 2, state: 'OPEN', headRefOid: trees['TASK-2'].head }],
+			// a merged PR and a newer open one for the same branch: the work goes on
+			[trees['TASK-3'].branch]: [...merged('TASK-3'), { number: 4, state: 'OPEN', headRefOid: trees['TASK-3'].head }],
+			[trees['TASK-4'].branch]: merged('TASK-4'),
+			// TASK-5 has no PR at all
+		},
+		docker: { [label('image')]: 'img1\nimg2', [label('network')]: 'net1', [label('volume')]: 'vol1' },
+	});
+	const state = tmp();
+	const r = mergedCleanup({ repo, root, run: m.run, state });
+	assert.deepEqual(
+		r.done.filter((d) => d.what === 'worktree removed').map((d) => d.target),
+		[trees['TASK-1'].wt],
+	);
+	assert.equal(fs.existsSync(trees['TASK-1'].wt), false);
+	assert.equal(sh(repo, 'branch', '--list', trees['TASK-1'].branch), '', 'its local branch goes with it');
+	for (const key of ['TASK-2', 'TASK-3', 'TASK-4', 'TASK-5']) assert.ok(fs.existsSync(trees[key].wt), `${key} stays`);
+	const why = Object.fromEntries(r.left.map((l) => [path.basename(l.target), l.why]));
+	assert.match(why['TASK-2'], /open PR/);
+	assert.match(why['TASK-3'], /open PR/);
+	assert.match(why['TASK-4'], /blocked/);
+	assert.match(why['TASK-5'], /no merged PR/);
+	const dockerCalls = m.calls.filter((c) => c[0] === 'docker').map((c) => c.slice(1).join(' '));
+	assert.ok(dockerCalls.includes('image rm img1 img2'), dockerCalls.join('\n'));
+	assert.ok(dockerCalls.includes('network rm net1'));
+	assert.ok(dockerCalls.includes('volume rm vol1'));
+	// only the merged task's project is ever named, and nothing is pruned
+	for (const c of dockerCalls) {
+		assert.doesNotMatch(c, /prune/);
+		if (/--filter/.test(c)) assert.match(c, /label=com\.docker\.compose\.project=df-task-1$/, c);
+	}
+});
+
+test('merged clean-up backs up uncommitted changes first, and keeps a worktree with commits the merged PR does not hold', () => {
+	const { repo, root, trees } = repoWithWorktrees(['TASK-7', 'TASK-8']);
+	fs.writeFileSync(path.join(trees['TASK-7'].wt, 'notes.txt'), 'left behind\n');
+	fs.writeFileSync(path.join(trees['TASK-8'].wt, 'more.txt'), 'x');
+	sh(trees['TASK-8'].wt, 'add', 'more.txt');
+	sh(trees['TASK-8'].wt, 'commit', '-q', '-m', 'after the merge');
+	const m = gcMachine({
+		prs: Object.fromEntries(['TASK-7', 'TASK-8'].map((k) => [trees[k].branch, [{ number: 1, state: 'MERGED', headRefOid: trees[k].head }]])),
+	});
+	const state = tmp();
+	const r = mergedCleanup({ repo, root, run: m.run, state });
+	assert.equal(fs.existsSync(trees['TASK-7'].wt), false);
+	const backups = fs.readdirSync(path.join(state, 'backups'));
+	assert.equal(backups.length, 1);
+	assert.match(fs.readFileSync(path.join(state, 'backups', backups[0]), 'utf8'), /left behind/);
+	assert.ok(fs.existsSync(trees['TASK-8'].wt));
+	assert.match(r.left.find((l) => l.target === trees['TASK-8'].wt).why, /commits the merged PR does not hold/);
+});
+
+test('merged clean-up removes nothing when GitHub cannot be read, and a dry run changes nothing', () => {
+	const { repo, root, trees } = repoWithWorktrees(['TASK-9']);
+	const state = tmp();
+	const failing = gcMachine({ ghFails: true });
+	const r = mergedCleanup({ repo, root, run: failing.run, state });
+	assert.ok(fs.existsSync(trees['TASK-9'].wt));
+	assert.match(r.left[0].why, /could not read its PRs/);
+	const dry = gcMachine({ prs: { [trees['TASK-9'].branch]: [{ number: 1, state: 'MERGED', headRefOid: trees['TASK-9'].head }] } });
+	const d = mergedCleanup({ repo, root, run: dry.run, state, dryRun: true });
+	assert.ok(fs.existsSync(trees['TASK-9'].wt));
+	assert.equal(d.done.find((x) => x.what === 'worktree removed').result, 'would run');
+	assert.equal(dry.calls.filter((c) => c[0] === 'docker' && !c.includes('ls')).length, 0, 'no docker change in a dry run');
+});
+
+test('the disk check cleans merged worktrees when space is low, and reports low when that was not enough', () => {
+	const { repo, root, trees } = repoWithWorktrees(['TASK-11']);
+	const prs = { [trees['TASK-11'].branch]: [{ number: 1, state: 'MERGED', headRefOid: trees['TASK-11'].head }] };
+	const gb = (n) => String(n * 1024 * 1024);
+	const cfg = load();
+	// enough space: nothing is cleaned
+	let m = gcMachine({ prs, dfKb: [gb(50)] });
+	let r = diskCheck({ repo, root, run: m.run, state: tmp(), cfg });
+	assert.equal(r.low, false);
+	assert.equal(r.freeGb, 50);
+	assert.equal(r.minFreeGb, 10);
+	assert.equal(r.cleaned, undefined);
+	assert.ok(fs.existsSync(trees['TASK-11'].wt));
+	// low, and cleaning is switched off: nothing is removed, the pass is told
+	m = gcMachine({ prs, dfKb: [gb(2)] });
+	r = diskCheck({ repo, root, run: m.run, state: tmp(), cfg: merge(cfg, { cleanup: { mergedWorktrees: false } }) });
+	assert.equal(r.low, true);
+	assert.ok(fs.existsSync(trees['TASK-11'].wt));
+	// low: the merged worktree goes, and the space read after it decides
+	m = gcMachine({ prs, dfKb: [gb(2), gb(3)] });
+	r = diskCheck({ repo, root, run: m.run, state: tmp(), cfg });
+	assert.equal(fs.existsSync(trees['TASK-11'].wt), false);
+	assert.equal(r.low, true);
+	assert.equal(r.freeGb, 3);
+	m = gcMachine({ prs: {}, dfKb: [gb(2), gb(30)] });
+	assert.equal(diskCheck({ repo, root, run: m.run, state: tmp(), cfg }).low, false);
+	// a df that cannot be read never stops a pass
+	const broken = { run: () => ({ status: 1, stdout: '', stderr: 'df: no such file' }) };
+	assert.equal(diskCheck({ repo, root, run: broken.run, state: tmp(), cfg }).low, false);
+});
+
+test('cleanup.minFreeGb and cleanup.mergedWorktrees ship as 10 and true and are validated', () => {
+	assert.equal(load().cleanup.minFreeGb, 10);
+	assert.equal(load().cleanup.mergedWorktrees, true);
+	assert.deepEqual(validate(merge(load(), { cleanup: { minFreeGb: 0, mergedWorktrees: false } })), []);
+	assert.match(validate(merge(load(), { cleanup: { minFreeGb: -1 } })).join('\n'), /cleanup\.minFreeGb/);
+	assert.match(validate(merge(load(), { cleanup: { minFreeGb: 'ten' } })).join('\n'), /cleanup\.minFreeGb/);
+	assert.match(validate(merge(load(), { cleanup: { mergedWorktrees: 'yes' } })).join('\n'), /cleanup\.mergedWorktrees/);
 });

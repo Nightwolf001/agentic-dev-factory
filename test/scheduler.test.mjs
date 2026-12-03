@@ -473,6 +473,7 @@ done
 printf '%s\\n' "$@" > "${path.join(f.home, 'claude-args')}"
 if [ "$1" = -p ]; then
   echo "\${DF_USAGE_SLOTS-unset}" > "$HOME/slots"
+  echo "\${DF_DISK_LOW-unset}" > "$HOME/disk-low"
   : > "$HOME/session-started"
   [ -f "$HOME/pass-sleep" ] && sleep "$(cat "$HOME/pass-sleep")"
 fi
@@ -523,6 +524,29 @@ test('a pass that ended with "tick: aborted" discards the frontier it was about 
 		.map((l) => JSON.parse(l));
 	assert.equal(runs.at(-1).subtype, 'success');
 	assert.equal(typeof runs.at(-1).wallMs, 'number');
+});
+
+// ---- the disk check at pass start ----
+
+test('a pass on a disk below cleanup.minFreeGb starts with no new slots and tells the session; enough space changes nothing', () => {
+	const pass = (availableKb) => {
+		const f = passFixture({ result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' });
+		fs.writeFileSync(
+			path.join(f.home, 'bin/df'),
+			`#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/disk3 999999999 1 ${availableKb} 50% /"\n`,
+			{ mode: 0o755 },
+		);
+		f.tick();
+		const read = (name) => fs.readFileSync(path.join(f.home, name), 'utf8').trim();
+		return { slots: read('slots'), low: read('disk-low'), log: fs.readFileSync(f.env.DF_LOG, 'utf8') };
+	};
+	const low = pass(2 * 1024 * 1024);
+	assert.equal(low.low, '1', low.log);
+	assert.equal(low.slots, '0');
+	assert.match(low.log, /disk: 2 GB free, below cleanup\.minFreeGb 10: no new task this pass/);
+	const fine = pass(50 * 1024 * 1024);
+	assert.equal(fine.low, 'unset', fine.log);
+	assert.notEqual(fine.slots, '0');
 });
 
 // ---- the pass starts from the generated MCP config ----

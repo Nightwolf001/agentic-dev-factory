@@ -527,7 +527,9 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 		'the claim step re-reads the pass spend before each claim',
 	);
 	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
-	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
+	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)` or ` deferred=<n> \(disk\)`/);
+	// a disk the scheduler found low (DF_DISK_LOW) stops new claims, whatever the gate says
+	assert.match(tick, /`DF_DISK_LOW` is `1`[^\n]*Claim no new task this pass, whatever the gate says[^\n]*`deferred=<n> \(disk\)`/);
 });
 
 test('status.md runs the usage report first', () => {

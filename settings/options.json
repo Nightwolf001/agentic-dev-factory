@@ -1021,6 +1021,18 @@
 			"title": "Extra ports a takeover frees",
 			"type": "list",
 			"scopeHint": "project"
+		},
+		"cleanup.minFreeGb": {
+			"group": "Runtime",
+			"title": "Free disk a pass needs before it claims (GB)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"cleanup.mergedWorktrees": {
+			"group": "Runtime",
+			"title": "Remove merged worktrees when the disk is low",
+			"type": "boolean",
+			"scopeHint": "project"
 		}
 	}
 }

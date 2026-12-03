@@ -4,6 +4,10 @@
 // Maestro sessions a run opens. The toggle is not a flag: `--takeover` is refused, so it cannot be set from a command line.
 //
 //   cleanup.mjs [--worktree DIR] [--ports 3000,1337] [--dry-run]
+//   cleanup.mjs --merged [--repo DIR] [--dry-run]   remove the task worktrees whose PR is merged, with their df-<key> stack, images,
+//                                         networks and volumes (see mergedCleanup)
+//   cleanup.mjs --disk [--repo DIR]       the pass-start disk check: free space against cleanup.minFreeGb, cleaning merged
+//                                         worktrees when it is low and cleanup.mergedWorktrees is on (see diskCheck)
 //   cleanup.mjs --restore [--dry-run]     give back what takeover stopped: restart the containers it recorded in
 //                                         <state>/takeover-stopped.json; processes cannot be restarted and are only listed
 //
@@ -29,6 +33,7 @@ import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { aliveVia, clearStale, staleness, startOf, walkLockDir } from './walk-lock.mjs';
+import { backupDiff, worktreeRoot } from './worktree.mjs';
 
 const SELF = path.dirname(fileURLToPath(import.meta.url));
 
@@ -47,7 +52,7 @@ export const adbBin = (env = process.env) => {
 };
 
 export const defaultRun = (cmd, args, opts = {}) => {
-	const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: opts.timeout ?? 60000, env: opts.env ?? process.env });
+	const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: opts.timeout ?? 60000, env: opts.env ?? process.env, cwd: opts.cwd });
 	return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 };
 
@@ -403,12 +408,178 @@ export async function cleanup({
 	return { takeover, done, left };
 }
 
+// ---- merged-only clean-up and the disk check ----
+
+// The compose project e2e-env.sh names after a task key (project_for there).
+export const projectFor = (key) =>
+	`df-${String(key)
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]/g, '-')}`;
+
+const realOr = (p) => {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return path.resolve(p);
+	}
+};
+
+// The task worktrees of `repo` that sit in the worktree folder `root`: [{ path, branch }]. The main checkout, a detached head and a
+// worktree anywhere else are never listed, so nothing outside the factory's own folder is ever a candidate.
+export function taskWorktrees(repo, root, run = defaultRun) {
+	const r = run('git', ['-C', repo, 'worktree', 'list', '--porcelain']);
+	if (r.status !== 0) return [];
+	const inside = realOr(root) + path.sep;
+	const out = [];
+	let cur = null;
+	for (const line of `${r.stdout}\n`.split('\n')) {
+		if (line.startsWith('worktree ')) cur = { path: line.slice(9), branch: null };
+		else if (line.startsWith('branch ') && cur) cur.branch = line.slice(7).replace(/^refs\/heads\//, '');
+		else if (line === '' && cur) {
+			if (cur.branch && realOr(cur.path).startsWith(inside)) out.push({ path: realOr(cur.path), branch: cur.branch });
+			cur = null;
+		}
+	}
+	return out;
+}
+
+// Why a worktree must stay, or null when its work is merged and nothing would be lost by removing it. Only a merged PR counts:
+// a branch that is merely contained in the base is also what a new worktree with no commits looks like.
+function keepReason({ repo, wt, run }) {
+	if (fs.existsSync(path.join(wt.path, '.dev-factory', 'blocked.json'))) return 'the task is blocked';
+	const r = run('gh', ['pr', 'list', '--head', wt.branch, '--state', 'all', '--json', 'number,state,headRefOid', '--limit', '20'], {
+		cwd: repo,
+	});
+	let prs;
+	try {
+		prs = r.status === 0 ? JSON.parse(r.stdout || '[]') : null;
+	} catch {
+		prs = null;
+	}
+	if (!Array.isArray(prs)) return `could not read its PRs (${(r.stderr || '').trim().split('\n')[0] || `gh exit ${r.status}`})`;
+	if (prs.some((p) => p.state === 'OPEN')) return 'it has an open PR';
+	const merged = prs.filter((p) => p.state === 'MERGED');
+	if (!merged.length) return 'it has no merged PR';
+	// every commit of the worktree must be in a merged PR: one made after the merge exists nowhere else
+	const head = run('git', ['-C', wt.path, 'rev-parse', 'HEAD']).stdout.trim();
+	const held = merged.some(
+		(p) => p.headRefOid && (p.headRefOid === head || run('git', ['-C', wt.path, 'merge-base', '--is-ancestor', head, p.headRefOid]).status === 0),
+	);
+	if (!held) return 'it holds commits the merged PR does not hold';
+	return null;
+}
+
+// Removes the worktrees whose PR is merged, each with its compose stack and the containers, images, networks and volumes labelled
+// with its own df-<key> project, and its local branch. Uncommitted changes are saved to <state>/backups first. Blocked, open, draft
+// and PR-less worktrees stay, and so does every worktree when GitHub cannot be read. Never a prune, never an unlabelled image.
+// -> { done: [...], left: [...] }
+export function mergedCleanup({
+	repo,
+	root,
+	run = defaultRun,
+	state = process.env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'),
+	dryRun = false,
+}) {
+	const done = [];
+	const left = [];
+	for (const wt of taskWorktrees(repo, root, run)) {
+		const why = keepReason({ repo, wt, run });
+		if (why) {
+			left.push({ what: 'worktree', target: wt.path, why });
+			continue;
+		}
+		const key = path.basename(wt.path);
+		let project = projectFor(key);
+		try {
+			const recorded = JSON.parse(fs.readFileSync(path.join(wt.path, '.dev-factory', 'env.json'), 'utf8'))?.project;
+			if (typeof recorded === 'string' && /^df-[a-z0-9_-]+$/.test(recorded)) project = recorded;
+		} catch {
+			/* no stack on record: the project is the key's */
+		}
+		if (dryRun) {
+			done.push({ what: 'worktree removed', target: wt.path, result: 'would run', project });
+			continue;
+		}
+		let backup;
+		try {
+			backup = backupDiff(wt.path, wt.branch, state);
+		} catch (e) {
+			left.push({ what: 'worktree', target: wt.path, why: e.message });
+			continue;
+		}
+		if (backup.skipped.length) {
+			left.push({ what: 'worktree', target: wt.path, why: `${backup.skipped.length} untracked file(s) the backup cannot keep` });
+			continue;
+		}
+		if (fs.existsSync(path.join(wt.path, '.dev-factory', 'env.json')))
+			run('bash', [path.join(SELF, 'e2e-env.sh'), 'down', '--worktree', wt.path], { timeout: 300000 });
+		const label = `label=com.docker.compose.project=${project}`;
+		const ids = (args) =>
+			run('docker', args)
+				.stdout.split('\n')
+				.map((s) => s.trim())
+				.filter(Boolean);
+		const containers = ids(['ps', '-aq', '--filter', label]);
+		if (containers.length) run('docker', ['rm', '-f', ...containers], { timeout: 120000 });
+		for (const kind of ['image', 'network', 'volume']) {
+			const found = ids([kind, 'ls', '-q', '--filter', label]);
+			if (found.length) {
+				const ok = run('docker', [kind, 'rm', ...found], { timeout: 120000 }).status === 0;
+				done.push({ what: `${kind}s removed`, target: project, result: ok ? `${found.length} removed` : 'failed' });
+			}
+		}
+		const removed = run('git', ['-C', repo, 'worktree', 'remove', '--force', wt.path]).status === 0;
+		if (removed) run('git', ['-C', repo, 'branch', '-D', wt.branch]);
+		done.push({ what: 'worktree removed', target: wt.path, result: removed ? 'removed' : 'failed', backup: backup.file ?? null });
+	}
+	return { done, left };
+}
+
+// Free space, in GB, on the volume that holds `dir` (df -Pk), or null when it cannot be read.
+export function freeGb(dir, run = defaultRun) {
+	let at = dir;
+	while (!fs.existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
+	const r = run('df', ['-Pk', at]);
+	const line = r.status === 0 ? r.stdout.trim().split('\n').at(-1) : '';
+	const kb = Number(line.split(/\s+/)[3]);
+	return Number.isFinite(kb) && line ? Math.round((kb / (1024 * 1024)) * 10) / 10 : null;
+}
+
+// The disk check a pass starts with: below cleanup.minFreeGb it runs the merged-only clean-up (when cleanup.mergedWorktrees is on)
+// and reads the space again. -> { path, freeGb, minFreeGb, low, cleaned? }. A space that cannot be read is never low: a broken
+// df must not stop the factory.
+export function diskCheck({ repo, root, run = defaultRun, state, cfg = load() }) {
+	const minFreeGb = get('cleanup.minFreeGb', { config: cfg }) ?? 10;
+	const out = { path: root, freeGb: freeGb(root, run), minFreeGb, low: false };
+	if (out.freeGb == null || out.freeGb >= minFreeGb) return out;
+	if (get('cleanup.mergedWorktrees', { config: cfg }) !== false) {
+		out.cleaned = mergedCleanup({ repo, root, run, state });
+		out.freeGb = freeGb(root, run) ?? out.freeGb;
+	}
+	out.low = out.freeGb < minFreeGb;
+	return out;
+}
+
 if (isMain(import.meta.url)) {
 	const argv = process.argv.slice(2);
 	const val = (n) => (argv.includes(`--${n}`) ? argv[argv.indexOf(`--${n}`) + 1] : undefined);
 	if (argv.some((a) => /^--takeover/.test(a))) {
 		console.error('cleanup: takeover is not a flag. The machine owner sets DF_TAKEOVER=1 in <state>/.env.local (or the shell that starts a run)');
 		process.exit(1);
+	}
+	if (argv.includes('--merged') || argv.includes('--disk')) {
+		// the repository is the one the command runs in (or --repo), its worktree folder the configured one
+		const repo = path.resolve(val('repo') ?? process.cwd());
+		let root;
+		try {
+			root = worktreeRoot(repo);
+		} catch (e) {
+			console.error(`cleanup: ${e.message}`);
+			process.exit(1);
+		}
+		const r = argv.includes('--disk') ? diskCheck({ repo, root }) : mergedCleanup({ repo, root, dryRun: argv.includes('--dry-run') });
+		console.log(JSON.stringify(r, null, 2));
+		process.exit(0);
 	}
 	if (argv.includes('--restore')) {
 		console.log(JSON.stringify(restore({ dryRun: argv.includes('--dry-run') }), null, 2));
