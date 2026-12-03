@@ -42,9 +42,10 @@
 //   every command also accepts --worktree DIR; an agent run by a pass always passes it (several agents can be bound at once). Without it the cwd's run.json, then the one worktree a factory agent is bound to, then the git root decides which tree is read; with agents bound to two or more worktrees it stops and asks for --worktree
 //
 // Exit codes: 0 ok, 1 refused or failed, 2 needs_own_case (no case authored for the ticket).
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as debugLib from '../scripts/debug-lib.mjs';
@@ -943,7 +944,26 @@ export function reviewSkip({ root, axis, head, reason, base = baseFor(root) }) {
 // hashed into a ledger in the state folder, which the guard keeps every agent's shell and edits away from, and verify checks each record it
 // relies on against it. This raises the bar; a program that writes the ledger as well is not stopped by it (a key kept in the same folder
 // would be just as reachable, so there is no signature).
-export const ledgerFile = (env = process.env) => path.join(machineStateDir(env), 'review-ledger.jsonl');
+// The ledger is the repository's own state folder, the one a scheduled pass exports as DF_STATE_DIR (scripts/tick.sh), so a review a
+// pass recorded and a verify typed in a terminal (DF_STATE_DIR unset) read one ledger. A pin to the machine folder is dropped, as tick.sh
+// drops it; any other DF_STATE_DIR is the pass's own and is used as it is. The folder is computed by runtime.sh df_state_dir, from the
+// worktree's main repository, so a linked worktree shares it.
+export function ledgerFile(env = process.env, root = null) {
+	const machine = path.resolve(env.HOME || os.homedir(), '.dev-factory');
+	const pinned = env.DF_STATE_DIR && path.resolve(env.DF_STATE_DIR) !== machine ? env.DF_STATE_DIR : null;
+	let dir = pinned;
+	if (!dir && root) {
+		const { DF_STATE_DIR: _drop, ...rest } = env;
+		const runtime = fileURLToPath(new URL('../scripts/runtime.sh', import.meta.url));
+		const r = spawnSync('bash', ['-c', `DIR="$1"; . "$1/scripts/runtime.sh"; df_state_dir`, 'bash', path.dirname(path.dirname(runtime))], {
+			cwd: root,
+			encoding: 'utf8',
+			env: rest,
+		});
+		if (r.status === 0 && r.stdout.trim()) dir = r.stdout.trim();
+	}
+	return path.join(dir || machineStateDir(env), 'review-ledger.jsonl');
+}
 const realRoot = (root) => {
 	try {
 		return fs.realpathSync(root);
@@ -953,8 +973,8 @@ const realRoot = (root) => {
 };
 
 // One line per write, appended in a single call (O_APPEND), so two reviewers in different worktrees writing at once each leave a whole line.
-function appendLedger(line, env = process.env) {
-	const file = ledgerFile(env);
+function appendLedger(line, root, env = process.env) {
+	const file = ledgerFile(env, root);
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.appendFileSync(file, JSON.stringify(line) + '\n');
 }
@@ -963,23 +983,26 @@ function appendLedger(line, env = process.env) {
 function writeRecord(root, file, record) {
 	const text = JSON.stringify(record, null, 2) + '\n';
 	try {
-		appendLedger({
-			worktree: realRoot(root),
-			file: path.relative(root, file).split(path.sep).join('/'),
-			sha256: createHash('sha256').update(text).digest('hex'),
-			at: new Date().toISOString(),
-		});
+		appendLedger(
+			{
+				worktree: realRoot(root),
+				file: path.relative(root, file).split(path.sep).join('/'),
+				sha256: createHash('sha256').update(text).digest('hex'),
+				at: new Date().toISOString(),
+			},
+			root,
+		);
 	} catch (e) {
-		throw new QaError(`the review ledger ${ledgerFile()} cannot be written (${e.message}); the record was not made`);
+		throw new QaError(`the review ledger ${ledgerFile(process.env, root)} cannot be written (${e.message}); the record was not made`);
 	}
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.writeFileSync(file, text);
 }
 
-function readLedger(env = process.env) {
+function readLedger(root, env = process.env) {
 	let text;
 	try {
-		text = fs.readFileSync(ledgerFile(env), 'utf8');
+		text = fs.readFileSync(ledgerFile(env, root), 'utf8');
 	} catch {
 		return [];
 	}
@@ -995,12 +1018,12 @@ function readLedger(env = process.env) {
 
 // When the ledger began: its earliest line. A machine with no ledger yet starts it now, with a line of its own, so the moment is fixed from
 // the first verify or record made by this version on.
-function ledgerSince(lines, env = process.env) {
+function ledgerSince(lines, root, env = process.env) {
 	const times = lines.map((l) => Date.parse(l.since ?? l.at)).filter(Number.isFinite);
 	if (times.length) return Math.min(...times);
 	const now = new Date().toISOString();
 	try {
-		appendLedger({ since: now, at: now }, env);
+		appendLedger({ since: now, at: now }, root, env);
 	} catch {
 		/* the start is still now for this check */
 	}
@@ -1029,11 +1052,11 @@ export function ledgerProblem(root, file, record = null, env = process.env) {
 		return `${rel} cannot be read`;
 	}
 	const hash = createHash('sha256').update(text).digest('hex');
-	const lines = readLedger(env);
+	const lines = readLedger(root, env);
 	if (lines.some((l) => l.file === rel && l.sha256 === hash)) return null;
 	const wt = realRoot(root);
 	if (lines.some((l) => l.file === rel && l.worktree === wt)) return `${rel} changed since it was recorded; run the review again`;
-	const since = ledgerSince(lines, env);
+	const since = ledgerSince(lines, root, env);
 	const at = Date.parse(record?.at);
 	const committed = record?.head ? commitTime(root, record.head) : null;
 	if (Number.isFinite(at) && at < since && committed !== null && (committed + 1) * 1000 <= since) return null;

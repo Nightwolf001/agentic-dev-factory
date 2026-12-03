@@ -2665,3 +2665,37 @@ test('a resumed ticket starts its QA again: only runs started after run.json qaS
 	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', qaSince: 'soon' }));
 	assert.throws(() => start({ root, key: 'APP-1', profile: 'web' }), /QA failure repeats: login failed the same way in [0-9]+ runs/);
 });
+
+test('the ledger is the repository folder a scheduled pass uses, whether DF_STATE_DIR is unset, the machine folder or that folder', () => {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ledger-home-'));
+	const root = makeRepo();
+	const { DF_STATE_DIR, ...rest } = process.env;
+	void DF_STATE_DIR;
+	const unset = ledgerFile({ ...rest, HOME: home, DF_REPO: '' }, root);
+	assert.equal(path.dirname(path.dirname(unset)), path.join(home, '.dev-factory'), 'a folder of the repository under the machine folder');
+	assert.match(path.basename(path.dirname(unset)), new RegExp(`^${path.basename(root).replace(/[^A-Za-z0-9]/g, '-')}-[0-9]{1,6}$`));
+	assert.equal(
+		ledgerFile({ ...rest, HOME: home, DF_REPO: '', DF_STATE_DIR: path.join(home, '.dev-factory') }, root),
+		unset,
+		'the machine folder pin is dropped, as tick.sh does',
+	);
+	assert.equal(ledgerFile({ ...rest, HOME: home, DF_REPO: '', DF_STATE_DIR: path.dirname(unset) }, root), unset, 'the folder tick.sh exports');
+	// a linked worktree of the repository has the same ledger
+	const linked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-linked-')), 'wt');
+	g(root, 'worktree', 'add', '-q', '-b', 'task/APP-2-x', linked);
+	assert.equal(ledgerFile({ ...rest, HOME: home, DF_REPO: '' }, linked), unset);
+	// a review recorded in one and verified in the other environment agrees
+	process.env.DF_STATE_DIR = path.dirname(unset);
+	const run = passedRun(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: head(root), summary: SUMMARY, findings: '[]' });
+	const saved = { ...process.env };
+	try {
+		delete process.env.DF_STATE_DIR;
+		process.env.HOME = home;
+		process.env.DF_REPO = '';
+		assert.equal(verify({ root, head: head(root), run, requireReview: true }).ok, true);
+	} finally {
+		for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+		Object.assign(process.env, saved);
+	}
+});
