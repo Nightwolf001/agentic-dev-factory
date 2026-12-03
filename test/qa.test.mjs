@@ -2284,3 +2284,158 @@ test('the CLI records a peer review only in the recheck stage and passes the pee
 	const on = spawnSync('node', [QA, 'review', 'status', '--worktree', root], { encoding: 'utf8', env, cwd: root });
 	assert.equal(JSON.parse(on.stdout).axes.peer.by, 'reviewer');
 });
+
+// ---- the review ledger ----
+import { ledgerFile, ledgerProblem } from '../bin/qa.mjs';
+
+// a state folder of its own, so the ledger starts empty for the test
+function freshLedger() {
+	process.env.DF_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ledger-'));
+	return ledgerFile();
+}
+function reviewedRun() {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	return { root, run, h, file: (axis) => path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`) };
+}
+const ledgerLines = () =>
+	fs
+		.readFileSync(ledgerFile(), 'utf8')
+		.trim()
+		.split('\n')
+		.map((l) => JSON.parse(l));
+
+test('verify passes for records written by review record, and each write leaves a ledger line in the state folder', () => {
+	const ledger = freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	assert.equal(ledger, path.join(process.env.DF_STATE_DIR, 'review-ledger.jsonl'));
+	const lines = ledgerLines();
+	assert.deepEqual(
+		lines.map((l) => l.file),
+		[`.dev-factory/review/${h}-spec.json`, `.dev-factory/review/${h}-standards.json`],
+	);
+	assert.equal(lines[0].worktree, fs.realpathSync(root));
+	assert.match(lines[0].sha256, /^[0-9a-f]{64}$/);
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	assert.equal(ledgerProblem(root, file('spec')), null);
+});
+
+test('verify fails naming the file when a record is edited after recording', () => {
+	freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	const rec = JSON.parse(fs.readFileSync(file('standards'), 'utf8'));
+	fs.writeFileSync(file('standards'), JSON.stringify({ ...rec, summary: `${rec.summary}, and nothing else` }, null, 2) + '\n');
+	refused(
+		() => verify({ root, head: h, run, requireReview: true }),
+		new RegExp(`review step standards: \\.dev-factory/review/${h}-standards\\.json changed since it was recorded`),
+	);
+	// recording again at the same commit is how it is put right
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+});
+
+test('a record copied in by hand with no ledger line fails with "predates the review ledger", and a skip written by hand too', () => {
+	freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	const forged = JSON.parse(fs.readFileSync(file('spec'), 'utf8'));
+	fs.writeFileSync(file('spec'), JSON.stringify({ ...forged, at: new Date().toISOString() }, null, 2));
+	fs.writeFileSync(
+		ledgerFile(),
+		fs
+			.readFileSync(ledgerFile(), 'utf8')
+			.split('\n')
+			.filter((l) => !l.includes('-spec.json'))
+			.join('\n'),
+	);
+	refused(
+		() => verify({ root, head: h, run, requireReview: true }),
+		/review step spec: [^;]*-spec\.json is not in the review ledger[^;]*predates the review ledger or was written by hand/,
+	);
+	// even with an old time written into it: its commit was made after the ledger began
+	fs.writeFileSync(file('spec'), JSON.stringify({ ...forged, at: '2020-01-01T00:00:00.000Z' }, null, 2));
+	refused(() => verify({ root, head: h, run, requireReview: true }), /predates the review ledger/);
+});
+
+test('migration: a record made before the ledger began, at a commit made before it, is accepted; one made after is not', async () => {
+	const ledger = freshLedger();
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	// as an older version wrote them: no ledger line, a time before the upgrade
+	const old = new Date(Date.now() - 1000).toISOString();
+	for (const axis of ['spec', 'standards']) {
+		const file = path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+		fs.writeFileSync(file, JSON.stringify({ axis, head: h, by: 'reviewer', summary: SUMMARY, counts, findings: [], at: old }, null, 2));
+	}
+	// the ledger begins after the commit's second has passed (the upgrade)
+	fs.writeFileSync(ledger, JSON.stringify({ since: new Date(Date.now() + 2000).toISOString() }) + '\n');
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	// once the ledger began before the commit, the same records are refused
+	fs.writeFileSync(ledger, JSON.stringify({ since: '2020-01-01T00:00:00.000Z' }) + '\n');
+	refused(() => verify({ root, head: h, run, requireReview: true }), /review step spec: [^;]*predates the review ledger/);
+	// a machine with no ledger yet starts it at the first check, which then fixes the moment (after the commit's second has passed)
+	await new Promise((r) => setTimeout(r, 1100));
+	fs.rmSync(ledger);
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	assert.ok(ledgerLines()[0].since);
+});
+
+test('two records appended from two worktrees at once leave two whole lines', async () => {
+	const ledger = freshLedger();
+	const roots = [peerRepo('verify'), peerRepo('verify')];
+	for (const root of roots)
+		fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', role: 'reviewer', axis: 'spec' }));
+	const long = 'x'.repeat(3000);
+	const one = (root) =>
+		new Promise((resolve) => {
+			const p = spawn(
+				'node',
+				[
+					QA,
+					'review',
+					'record',
+					'--worktree',
+					root,
+					'--axis',
+					'spec',
+					'--head',
+					head(root),
+					'--summary',
+					`${SUMMARY} ${long}`,
+					'--findings',
+					'[]',
+				],
+				{
+					env: { ...process.env },
+				},
+			);
+			p.on('close', resolve);
+		});
+	const codes = await Promise.all([...roots, ...roots].map(one));
+	assert.deepEqual(codes, [0, 0, 0, 0]);
+	const lines = fs.readFileSync(ledger, 'utf8').trim().split('\n');
+	assert.equal(lines.length, 4);
+	for (const l of lines) assert.equal(JSON.parse(l).file.endsWith('-spec.json'), true);
+	assert.deepEqual(new Set(lines.map((l) => JSON.parse(l).worktree)), new Set(roots.map((r) => fs.realpathSync(r))));
+});
+
+test('a carried record (made before a base merge) is checked under its own file name', () => {
+	freshLedger();
+	const root = branchWithWork();
+	passedRun(root);
+	const before = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: before, summary: SUMMARY, findings: '[]' });
+	mergeBaseIn(root);
+	const after = head(root);
+	const out = verify({ root, head: after, key: 'APP-1', requireReview: true });
+	assert.equal(out.carriedFrom, before);
+	fs.appendFileSync(path.join(root, '.dev-factory', 'review', `${before}-standards.json`), ' ');
+	refused(
+		() => verify({ root, head: after, key: 'APP-1', requireReview: true }),
+		new RegExp(`${before}-standards\\.json changed since it was recorded`),
+	);
+});

@@ -60,6 +60,7 @@ import { normaliseRef, parseBlockedBy } from '../scripts/sources/common.mjs';
 import { parseBase, validName } from '../scripts/worktree.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
 import { workRoot } from '../scripts/run-context.mjs';
+import { stateDir as machineStateDir } from '../scripts/state-env.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
 
 export const MIN_ASSERTION_CHARS = 8;
@@ -782,7 +783,7 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, s
 		findings: list,
 		at: new Date().toISOString(),
 	};
-	writeJson(reviewFile(root, full, axis), record);
+	writeRecord(root, reviewFile(root, full, axis), record);
 	return record;
 }
 
@@ -834,8 +835,110 @@ export function reviewSkip({ root, axis, head, reason, base = baseFor(root) }) {
 		findings: [],
 		at: new Date().toISOString(),
 	};
-	writeJson(reviewFile(root, full, axis), record);
+	writeRecord(root, reviewFile(root, full, axis), record);
 	return record;
+}
+
+// ---- The review ledger ------------------------------------------------------------------------
+// Review records are plain files in the worktree: a committed script or a test run could write one. Every record qa.mjs writes is also
+// hashed into a ledger in the state folder, which the guard keeps every agent's shell and edits away from, and verify checks each record it
+// relies on against it. This raises the bar; a program that writes the ledger as well is not stopped by it (a key kept in the same folder
+// would be just as reachable, so there is no signature).
+export const ledgerFile = (env = process.env) => path.join(machineStateDir(env), 'review-ledger.jsonl');
+const realRoot = (root) => {
+	try {
+		return fs.realpathSync(root);
+	} catch {
+		return path.resolve(root);
+	}
+};
+
+// One line per write, appended in a single call (O_APPEND), so two reviewers in different worktrees writing at once each leave a whole line.
+function appendLedger(line, env = process.env) {
+	const file = ledgerFile(env);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.appendFileSync(file, JSON.stringify(line) + '\n');
+}
+
+// The ledger line goes first, then the file: a record on disk always has its line, and a line whose file was never written matches nothing.
+function writeRecord(root, file, record) {
+	const text = JSON.stringify(record, null, 2) + '\n';
+	try {
+		appendLedger({
+			worktree: realRoot(root),
+			file: path.relative(root, file).split(path.sep).join('/'),
+			sha256: createHash('sha256').update(text).digest('hex'),
+			at: new Date().toISOString(),
+		});
+	} catch (e) {
+		throw new QaError(`the review ledger ${ledgerFile()} cannot be written (${e.message}); the record was not made`);
+	}
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, text);
+}
+
+function readLedger(env = process.env) {
+	let text;
+	try {
+		text = fs.readFileSync(ledgerFile(env), 'utf8');
+	} catch {
+		return [];
+	}
+	const out = [];
+	for (const l of text.split('\n'))
+		try {
+			if (l.trim()) out.push(JSON.parse(l));
+		} catch {
+			/* a torn or foreign line is no evidence of anything */
+		}
+	return out;
+}
+
+// When the ledger began: its earliest line. A machine with no ledger yet starts it now, with a line of its own, so the moment is fixed from
+// the first verify or record made by this version on.
+function ledgerSince(lines, env = process.env) {
+	const times = lines.map((l) => Date.parse(l.since ?? l.at)).filter(Number.isFinite);
+	if (times.length) return Math.min(...times);
+	const now = new Date().toISOString();
+	try {
+		appendLedger({ since: now, at: now }, env);
+	} catch {
+		/* the start is still now for this check */
+	}
+	return Date.parse(now);
+}
+
+// Seconds since the epoch at which `head` was committed, or null.
+function commitTime(root, head) {
+	try {
+		return Number(git(root, 'show', '-s', '--format=%ct', head)) || null;
+	} catch {
+		return null;
+	}
+}
+
+// Why a review record verify relies on cannot be trusted, or null. A line with the file's name and hash (any worktree: a moved worktree keeps
+// its records) clears it. A line for this worktree and file with another hash means the file was changed after it was recorded. With no line,
+// the migration rule: a record made by a version before the ledger is accepted when both its time and its commit's time fall before the
+// ledger began (a review recorded before the upgrade of a task still in flight); anything else was not written by qa.mjs and is refused.
+export function ledgerProblem(root, file, record = null, env = process.env) {
+	const rel = path.relative(root, file).split(path.sep).join('/');
+	let text;
+	try {
+		text = fs.readFileSync(file);
+	} catch {
+		return `${rel} cannot be read`;
+	}
+	const hash = createHash('sha256').update(text).digest('hex');
+	const lines = readLedger(env);
+	if (lines.some((l) => l.file === rel && l.sha256 === hash)) return null;
+	const wt = realRoot(root);
+	if (lines.some((l) => l.file === rel && l.worktree === wt)) return `${rel} changed since it was recorded; run the review again`;
+	const since = ledgerSince(lines, env);
+	const at = Date.parse(record?.at);
+	const committed = record?.head ? commitTime(root, record.head) : null;
+	if (Number.isFinite(at) && at < since && committed !== null && (committed + 1) * 1000 <= since) return null;
+	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand; run the review again`;
 }
 
 // The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch
@@ -1241,6 +1344,11 @@ export function verify({
 				else peerSkipped = a.reason;
 			} else if (a.by !== 'reviewer') problems.push(`review step ${axis} was not recorded by a reviewer agent`);
 			else if (a.blocking > 0) problems.push(`review step ${axis} has ${a.blocking} open Critical or High finding(s)`);
+			if (a) {
+				const file = reviewFile(root, a.carriedFrom ?? st.head, axis);
+				const wrong = ledgerProblem(root, file, fs.existsSync(file) ? readJson(file) : null);
+				if (wrong) problems.push(`review step ${axis}: ${wrong}`);
+			}
 		}
 	}
 	if (noAttribution) problems.push(...attributionProblems(root, carriedFrom ? full : manifest.head, base));
