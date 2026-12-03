@@ -894,6 +894,11 @@ function peerFindings({ root, full, list, stage, specialistAxes, base }) {
 	if (stage !== 'recheck') throw new QaError(`a peer record is made only in the recheck stage (run.json stage ${stage ?? 'none'})`);
 	for (const s of PEER_STAGE_FILES)
 		if (!fs.existsSync(peerStageFile(root, full, s))) throw new QaError(`the peer ${s} stage has not been recorded at this commit`);
+	// the stage files and the run log are hashed into the ledger as qa.mjs writes them, like the records
+	for (const file of [...PEER_STAGE_FILES.map((s) => peerStageFile(root, full, s)), peerRunsFile(root, full)].filter((f) => fs.existsSync(f))) {
+		const wrong = ledgerProblem(root, file, null);
+		if (wrong) throw new QaError(`the peer step cannot be recorded: ${wrong}`);
+	}
 	for (const prior of [...AXES, ...triggeredAxes({ root, head: full, specialistAxes, base })]) {
 		const r = reviewAt(root, full, prior, base);
 		if (!r) throw new QaError(`the ${prior} step has not been recorded at this commit; the peer step comes after it`);
@@ -1172,13 +1177,8 @@ export function reviewStage({ root, stage, head, findings }) {
 		checkVerdicts(list);
 	}
 	const file = peerStageFile(root, full, stage);
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	try {
-		fs.writeFileSync(file, JSON.stringify({ stage, head: full, findings: list, at: new Date().toISOString() }, null, 2) + '\n', { flag: 'wx' });
-	} catch (e) {
-		if (e.code === 'EEXIST') throw new QaError(`the ${stage} stage is already recorded at this commit`);
-		throw e;
-	}
+	if (fs.existsSync(file)) throw new QaError(`the ${stage} stage is already recorded at this commit`);
+	writeRecord(root, file, { stage, head: full, findings: list, at: new Date().toISOString() });
 	return { stage, head: full, file: path.relative(root, file) };
 }
 
@@ -1242,7 +1242,7 @@ export async function reviewRun({ root, head, argv, timeoutMs = PEER_RUN_TIMEOUT
 		...(restored.length ? { restored } : {}),
 		at: new Date().toISOString(),
 	};
-	writeJson(peerRunsFile(root, full), { head: full, runs: [...peerRuns(root, full), entry] });
+	writeRecord(root, peerRunsFile(root, full), { head: full, runs: [...peerRuns(root, full), entry] });
 	return { id, exitCode: ran.exitCode, ms, file: rel, timedOut: ran.timedOut, restored };
 }
 

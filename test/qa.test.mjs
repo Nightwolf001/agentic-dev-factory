@@ -2087,7 +2087,7 @@ test('review run is refused in the find stage, and a non-reviewer or a reviewer 
 	const cli = (...args) =>
 		spawnSync('node', [QA, 'review', args[0], '--worktree', root, ...args.slice(1)], {
 			encoding: 'utf8',
-			env: { ...process.env, DF_STATE_DIR: path.join(root, 'state') },
+			env: { ...process.env, DF_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-state-')) },
 		});
 	const run = () => cli('run', '--head', h, '--', 'ls');
 	const stage = (s) => cli('stage', '--stage', s, '--head', h, '--findings', '[]');
@@ -2269,7 +2269,7 @@ test('the CLI records a peer review only in the recheck stage and passes the pee
 	const root = peerRepo('verify');
 	const h = await peerReady(root);
 	// the base the diff is read against: without one every configured specialist step would be required first
-	const env = { ...process.env, DF_STATE_DIR: path.join(root, 'state'), DF_BASE_REF: 'HEAD~1' };
+	const env = { ...process.env, DF_BASE_REF: 'HEAD~1' };
 	const cli = (...args) => spawnSync('node', [QA, 'review', ...args, '--worktree', root], { encoding: 'utf8', env });
 	const rec = () => cli('record', '--axis', 'peer', '--head', h, '--summary', PEER_SUMMARY, '--findings', '[]');
 	assert.match(rec().stderr, /a peer record is made only in the recheck stage \(run\.json stage verify\)/);
@@ -2764,4 +2764,26 @@ test('what a claim run leaves in the tree is put back, so the next run and the r
 	} finally {
 		if (saved !== undefined) process.env.NODE_TEST_CONTEXT = saved;
 	}
+});
+
+test('a peer stage file or run log written past qa.mjs is not trusted by the recheck record', async () => {
+	freshLedger();
+	const root = peerRepo('find');
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]', base: 'HEAD~1' });
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	peerStage(root, 'verify');
+	const ran = await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(CLAIM.map((f) => ({ ...f, confirmed: true, runs: [ran.id] }))) });
+	peerStage(root, 'recheck');
+	// the run log rewritten by hand, adding a run that never happened
+	const runs = peerFile(root, `${h}-runs.json`);
+	const log = JSON.parse(fs.readFileSync(runs, 'utf8'));
+	fs.writeFileSync(runs, JSON.stringify({ ...log, runs: [...log.runs, { ...log.runs[0], id: 2 }] }, null, 2));
+	assert.throws(
+		() => reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }),
+		(e) => e instanceof QaError && new RegExp(`${h}-runs\\.json changed since it was recorded`).test(e.message),
+	);
+	fs.writeFileSync(runs, JSON.stringify(log, null, 2) + '\n');
+	assert.equal(reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }).axis, 'peer');
 });
