@@ -11,11 +11,16 @@
 //   qa-accounts.mjs setting KEY            one setting (a string or number), read as the scripts of the accounts read them
 //   qa-accounts.mjs flow NAME              the absolute path of the account's own sign-in flow after its checks (exit 3 when it
 //                                          may not run), or nothing when the account uses the plugin's login flow
+//   qa-accounts.mjs context                {trusted, home, envFile, envFallback}: whether the caller is trusted less (below), and
+//                                          the state files the values are read from (names of files only; nothing is read)
+// Every command takes --caller DIR, the folder the script that runs it was called from.
 //
-// Inside a worktree that holds a run the settings are read as the owner keeps them: DF_CONFIG is ignored, and DF_STATE_DIR is
-// kept only when it is the machine folder (~/.dev-factory) or a repository's own folder in it (install --isolate). Both are the
-// caller's to set, and a file the run wrote could otherwise declare an account over another account's variables, or a seed
-// command of its own.
+// Whom to trust is decided from the disk, never from the caller, because an agent runs code as this same user and can set any
+// variable or folder: the scripts are "in a run" when DF_ACTIVE is 1, when the folder they work in or were called from holds a run
+// (.dev-factory/run.json at it or above), or when any worktree of that repository holds a run of an agent (a registered worktree or
+// one under its worktree root, whatever role but the scheduler's). Then the settings are the shipped defaults and the repository's
+// own .devfactory/config.json only (no DF_CONFIG, no user layer), the home is the one the password database gives (not HOME), the
+// state folder is the machine folder or a folder in it, no ci account is offered, and git runs without the caller's GIT_*.
 //
 // Accounts of the older form, `environments.<ENV>.remote.accounts` with the variables DF_REMOTE_<ENV>_<ACCOUNT>_USER and
 // _PASSWORD, are read for one release as accounts named <ENV>-<ACCOUNT>.
@@ -23,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { load } from './config.mjs';
+import { layers, load, merge } from './config.mjs';
 import { isMain } from './is-main.mjs';
 
 export const ACCOUNT_ENVS = ['local', 'staging', 'production', 'ci'];
@@ -113,24 +118,69 @@ export function inRunTree(cwd = process.cwd()) {
 	}
 }
 
-// The environment the settings are read with: inside a run, without the caller's DF_CONFIG, and with the machine folder as the
-// state folder unless DF_STATE_DIR is that folder or one of its own. The machine folder is found from HOME, as everywhere else
-// (a test points HOME at a folder of its own); a run cannot move HOME for these scripts, because the shell guard refuses setting it
-// in a command that reaches one.
-export function trustedEnv(env = process.env, cwd = process.cwd()) {
-	if (!inRunTree(cwd)) return env;
-	const machine = path.join(env.HOME || os.homedir(), '.dev-factory');
-	const given = env.DF_STATE_DIR ? path.resolve(env.DF_STATE_DIR) : null;
-	const kept = given && (given === machine || path.dirname(given) === machine) ? given : machine;
-	const { DF_CONFIG, ...rest } = env;
-	return { ...rest, DF_STATE_DIR: kept };
+// git as these scripts run it: none of the caller's GIT_* (GIT_DIR, GIT_INDEX_FILE, GIT_CEILING_DIRECTORIES...) can point it elsewhere
+const cleanGitEnv = (env = process.env) => Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('GIT_')));
+const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: cleanGitEnv() });
+
+// The user's home from the password database: HOME is the caller's to set.
+export const realHome = () => os.userInfo().homedir;
+
+// The settings in a run: the shipped defaults and the nearest .devfactory/config.json (or the older file) at or above `from`. The
+// user layer is left out (its folder would be the caller's to choose), and so is DF_CONFIG.
+export function ownerConfig(from) {
+	const none = path.join(path.sep, 'nonexistent', 'df-no-user-layer');
+	return layers({ from, env: { HOME: none, DF_STATE_DIR: none } })
+		.filter((l) => l.name !== 'user')
+		.reduce((acc, l) => merge(acc, l.data), {});
 }
 
-export const ciAllowed = (env = process.env, cwd = process.cwd()) =>
-	!!env.CI && !['0', 'false'].includes(String(env.CI).toLowerCase()) && env.DF_ACTIVE !== '1' && !inRunTree(cwd);
+const runOfAgent = (dir) => {
+	try {
+		const run = JSON.parse(fs.readFileSync(path.join(dir, '.dev-factory', 'run.json'), 'utf8'));
+		return !!run && run.role !== 'scheduler';
+	} catch {
+		return false;
+	}
+};
 
-export function offered(config, env = process.env, cwd = process.cwd()) {
-	return allAccounts(config).filter((a) => a.env !== 'ci' || ciAllowed(env, cwd));
+// Whether any worktree of the repository `dir` is in holds an agent's run: the worktrees git has registered and the folders under
+// the repository's worktree root.
+export function repoHasRuns(dir) {
+	const common = git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+	if (common.status !== 0) return false;
+	const main = path.dirname(common.stdout.trim());
+	const dirs = new Set(
+		git(main, 'worktree', 'list', '--porcelain')
+			.stdout.split('\n')
+			.filter((l) => l.startsWith('worktree '))
+			.map((l) => l.slice(9)),
+	);
+	const configured = String(ownerConfig(main)?.git?.worktreeRoot || '../.worktrees/{repo}');
+	const root = path.resolve(main, configured.replaceAll('{repo}', path.basename(main)));
+	try {
+		for (const e of fs.readdirSync(root, { withFileTypes: true })) if (e.isDirectory()) dirs.add(path.join(root, e.name));
+	} catch {
+		// no worktree root yet
+	}
+	return [...dirs].some(runOfAgent);
+}
+
+// -> {trusted, home, stateDir, envFile, envFallback} for a script working in `cwd`, called from `caller`
+export function trustContext({ env = process.env, cwd = process.cwd(), caller = cwd } = {}) {
+	const dirs = [...new Set([cwd, caller].filter(Boolean).map((d) => path.resolve(d)))];
+	const trusted = env.DF_ACTIVE === '1' || dirs.some((d) => inRunTree(d) || repoHasRuns(d));
+	const home = trusted ? realHome() : env.HOME || os.homedir();
+	const machine = path.join(home, '.dev-factory');
+	const given = env.DF_STATE_DIR ? path.resolve(env.DF_STATE_DIR) : null;
+	const state = trusted ? (given && (given === machine || path.dirname(given) === machine) ? given : machine) : given || machine;
+	return { trusted, home, stateDir: state, envFile: path.join(state, '.env.local'), envFallback: path.join(machine, '.env.local') };
+}
+
+export const ciAllowed = (env = process.env, cwd = process.cwd(), trusted = false) =>
+	!trusted && !!env.CI && !['0', 'false'].includes(String(env.CI).toLowerCase()) && env.DF_ACTIVE !== '1' && !inRunTree(cwd);
+
+export function offered(config, env = process.env, cwd = process.cwd(), trusted = false) {
+	return allAccounts(config).filter((a) => a.env !== 'ci' || ciAllowed(env, cwd, trusted));
 }
 
 export class AccountError extends Error {
@@ -140,10 +190,10 @@ export class AccountError extends Error {
 	}
 }
 
-export function account(config, name, env = process.env, cwd = process.cwd()) {
+export function account(config, name, env = process.env, cwd = process.cwd(), trusted = false) {
 	const a = allAccounts(config).find((x) => x.name === name);
 	if (!a) throw new AccountError(`no QA account called ${name} (qa.accounts; list them with qa-env.sh list)`);
-	if (a.env === 'ci' && !ciAllowed(env, cwd))
+	if (a.env === 'ci' && !ciAllowed(env, cwd, trusted))
 		throw new AccountError(
 			`${name} is a ci account: it is used only by the CI server's own jobs (CI set, outside a factory run and its worktree)`,
 			3,
@@ -171,13 +221,13 @@ export function remoteVars(config, envName, name = '') {
 	return { userVar: legacyVar(envName, acct, 'USER'), passwordVar: legacyVar(envName, acct, 'PASSWORD'), account: acct };
 }
 
-const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
-
 // The account's own sign-in flow, as a file no run can have changed, or null for the plugin's login flow. A flow under
-// .devfactory/ is the owner's folder beside the main checkout, never in git and never written by a run. Any other is a file the
-// repository tracks, and the flow, the files beside it and the folders under it must be as HEAD has them and as the default branch
-// has them: Maestro runs it with the account's values, so a flow a run had written could send them anywhere. A flow that names a
-// file outside its folder (a ../ or an absolute path) is refused for the same reason.
+// .devfactory/ is the owner's folder beside the main checkout, never in git and never written by a run. Any other must be, with every
+// file in its folder and the folders under it, exactly the blobs the default branch has on the remote now: the default branch is
+// asked of the remote (ls-remote) and fetched into a private ref, and each working file is hashed (git hash-object), so no local ref,
+// index flag (skip-worktree, assume-unchanged) or commit of the run counts. Maestro runs it with the account's values, so a flow a
+// run had written could send them anywhere; for the same reason a flow that names a file outside its folder (a path that climbs out
+// however it is written, or an absolute one) is refused.
 export function signInFlow(a, worktree) {
 	const rel = a?.maestroSignInFlow;
 	if (!rel) return null;
@@ -188,21 +238,33 @@ export function signInFlow(a, worktree) {
 	const refuse = (why) => {
 		throw new AccountError(`${a.name}: the sign-in flow ${rel} ${why}; it is not run`, 3);
 	};
+	const dir = path.posix.dirname(rel);
 	let base = root;
 	if (rel.split('/')[0] === '.devfactory') {
-		const common = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.trim();
-		base = path.dirname(common);
+		base = path.dirname(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.trim());
 	} else {
-		if (git(root, 'ls-files', '--error-unmatch', '--', rel).status !== 0) refuse('is not tracked by the repository');
-		const dir = path.posix.dirname(rel);
-		if (git(root, 'status', '--porcelain', '--ignored', '--untracked-files=all', '--', dir).stdout.trim())
-			refuse(`or a file in its folder (${dir}) is changed in the worktree`);
-		const ref = ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master'].find(
-			(r) => git(root, 'rev-parse', '--verify', '-q', r).status === 0,
-		);
-		if (!ref) refuse('cannot be compared with the default branch (no origin/HEAD, origin/main or origin/master)');
-		if (git(root, 'diff', '--quiet', ref, 'HEAD', '--', dir).status !== 0)
-			refuse(`or a file in its folder (${dir}) is not as the default branch has it`);
+		const head = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(git(root, 'ls-remote', '--symref', 'origin', 'HEAD').stdout)?.[1];
+		if (!head) refuse('cannot be compared with the default branch: the remote origin does not answer with one');
+		const ref = 'refs/dev-factory/sign-in-check';
+		if (git(root, 'fetch', '-q', '--no-tags', 'origin', `+refs/heads/${head}:${ref}`).status !== 0)
+			refuse(`cannot be compared with the default branch: ${head} could not be fetched from origin`);
+		const blobs = new Map();
+		for (const line of git(root, 'ls-tree', '-r', ref, '--', dir).stdout.split('\n')) {
+			const m = /^\d+ blob ([0-9a-f]+)\t(.+)$/.exec(line);
+			if (m) blobs.set(m[2], m[1]);
+		}
+		if (!blobs.has(rel)) refuse(`is not on the default branch (${head}) of the remote`);
+		const working = [];
+		const walk = (d) => {
+			for (const e of fs.readdirSync(path.join(root, d), { withFileTypes: true })) {
+				const p = path.posix.join(d, e.name);
+				if (e.isDirectory()) walk(p);
+				else working.push(p);
+			}
+		};
+		walk(dir);
+		const differs = working.length !== blobs.size || working.some((p) => blobs.get(p) !== git(root, 'hash-object', '--', p).stdout.trim());
+		if (differs) refuse(`or a file in its folder (${dir}) is not as the default branch (${head}) has it on the remote`);
 	}
 	const file = path.join(base, rel);
 	let real;
@@ -213,7 +275,12 @@ export function signInFlow(a, worktree) {
 	}
 	if (!real.startsWith(`${fs.realpathSync(base)}/`)) refuse('leads outside the repository');
 	const text = fs.readFileSync(real, 'utf8');
-	if (/(^|[\s'"])\.\.[\\/]/.test(text) || /^\s*-?\s*(runFlow|runScript|file)\s*:\s*['"]?\//m.test(text)) refuse('names a file outside its folder');
+	for (const m of text.matchAll(/(?:^|[\s{,-])(?:runFlow|runScript|file)\s*:\s*['"]?([^'"\s#{},]+)/gm)) {
+		const target = m[1];
+		const resolved = path.posix.normalize(path.posix.join(dir, target));
+		const inside = dir === '.' ? resolved !== '..' && !resolved.startsWith('../') : resolved.startsWith(`${dir}/`);
+		if (target.startsWith('/') || target.startsWith('~') || !inside) refuse(`names a file outside its folder (${target})`);
+	}
 	return real;
 }
 
@@ -221,29 +288,40 @@ export function signInFlow(a, worktree) {
 export const accountVars = (config) => [...new Set(allAccounts(config).flatMap((a) => [a.userVar, a.passwordVar]))];
 
 if (isMain(import.meta.url)) {
-	const [cmd, ...rest] = process.argv.slice(2);
+	const argv = process.argv.slice(2);
+	const at = argv.indexOf('--caller');
+	const caller = at > -1 ? argv[at + 1] : process.cwd();
+	if (at > -1) argv.splice(at, 2);
+	const [cmd, ...rest] = argv;
 	try {
-		const config = load(undefined, { env: trustedEnv(), from: process.cwd() });
+		const ctx = trustContext({ caller });
+		const config = ctx.trusted ? ownerConfig(process.cwd()) : load(undefined, { from: process.cwd() });
 		if (cmd === 'list') {
-			const list = offered(config);
+			const list = offered(config, process.env, process.cwd(), ctx.trusted);
 			if (rest.includes('--json')) console.log(JSON.stringify(list.map(({ remote, ...a }) => a)));
 			else for (const a of list) console.log([a.name, a.env, a.role ?? '-', a.legacy ? '(older form)' : ''].join('\t').trimEnd());
 		} else if (cmd === 'get' && rest[0]) {
-			const { remote, ...a } = account(config, rest[0]);
+			const { remote, ...a } = account(config, rest[0], process.env, process.cwd(), ctx.trusted);
 			console.log(JSON.stringify(a));
 		} else if (cmd === 'remote-vars' && rest[0]) {
 			const r = remoteVars(config, rest[0], rest[1] ?? '');
 			if (r) console.log(`${r.userVar} ${r.passwordVar} ${r.account}`);
 		} else if (cmd === 'vars') {
-			for (const v of accountVars(config)) console.log(v);
+			// what the pass drops from its environment: the accounts as a run reads them and as the person's own settings declare them
+			const all = new Set([...accountVars(ownerConfig(process.cwd())), ...accountVars(load(undefined, { from: process.cwd() }))]);
+			for (const v of all) console.log(v);
 		} else if (cmd === 'setting' && rest[0]) {
 			const v = rest[0].split('.').reduce((o, k) => (o == null ? undefined : o[k]), config);
 			if (typeof v === 'string' || typeof v === 'number') console.log(String(v));
 		} else if (cmd === 'flow' && rest[0]) {
-			const f = signInFlow(account(config, rest[0]), process.cwd());
+			const f = signInFlow(account(config, rest[0], process.env, process.cwd(), ctx.trusted), process.cwd());
 			if (f) console.log(f);
+		} else if (cmd === 'context') {
+			console.log(JSON.stringify({ trusted: ctx.trusted, home: ctx.home, envFile: ctx.envFile, envFallback: ctx.envFallback }));
 		} else {
-			console.error('usage: qa-accounts.mjs list [--json] | get NAME | remote-vars ENV [NAME] | vars | setting KEY | flow NAME');
+			console.error(
+				'usage: qa-accounts.mjs [--caller DIR] list [--json] | get NAME | remote-vars ENV [NAME] | vars | setting KEY | flow NAME | context',
+			);
 			process.exit(2);
 		}
 	} catch (e) {

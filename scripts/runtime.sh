@@ -109,6 +109,17 @@ df_load_env() {
   [ -f "$f" ] && { set -a; . "$f"; set +a; }
   return 0
 }
+# The QA account values stay out of the session: an agent runs code as this user, so a value in its environment could be printed by
+# any test it writes. Every variable a qa.accounts entry names, the older DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD pairs, and
+# whatever the older remote accounts name, are removed before Claude starts; qa-env.sh, qa-login.sh and e2e-env.sh read the two
+# values they need from the state folder's .env.local when they use them. Run it in the repository, after df_load_env.
+df_strip_account_env() {
+  local v
+  for v in $(node "$DIR/scripts/qa-accounts.mjs" vars 2>/dev/null) $(compgen -e | grep -E '^DF_REMOTE_[A-Za-z0-9_]+_(USER|PASSWORD)$'); do
+    case "$v" in [A-Za-z_]*) unset "$v" 2>/dev/null ;; esac
+  done
+  return 0
+}
 df_mcp_args() {
   # The Claude arguments for the MCP servers of a pass, into the array DF_MCP_ARGS: whatever `mcp.mjs write-config` prints, one per line
   # (the strict flag only when nothing wanted is outside the generated file). Its note goes to LOG. If it fails the pass goes on with

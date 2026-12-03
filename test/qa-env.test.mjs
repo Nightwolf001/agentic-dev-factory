@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, validate } from '../scripts/config.mjs';
-import { account, accountProblems, accountVars, allAccounts, ciAllowed, offered, remoteVars, trustedEnv } from '../scripts/qa-accounts.mjs';
+import { account, accountProblems, accountVars, allAccounts, ciAllowed, offered, remoteVars } from '../scripts/qa-accounts.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
 
 const SCRIPTS = path.resolve(import.meta.dirname, '../scripts');
@@ -113,7 +113,10 @@ function fixture({
 	fs.mkdirSync(path.join(wt, '.dev-factory'), { recursive: true });
 	fs.mkdirSync(path.join(wt, '.devfactory'), { recursive: true });
 	fs.mkdirSync(bin);
-	fs.writeFileSync(path.join(wt, '.devfactory/config.json'), JSON.stringify({ qa: { accounts }, environment: { seedCommand } }));
+	fs.writeFileSync(
+		path.join(wt, '.devfactory/config.json'),
+		JSON.stringify({ qa: { accounts }, environment: { seedCommand }, mobile: { appId: 'com.example.app' } }),
+	);
 	if (envJson)
 		fs.writeFileSync(path.join(wt, '.dev-factory/env.json'), JSON.stringify({ device: { platform: 'ios', udid: 'UDID-1' }, ...envJson }));
 	fs.writeFileSync(
@@ -130,7 +133,6 @@ exit 0`,
 		HOME: home,
 		DF_STATE_DIR: path.join(home, 'state'),
 		DF_CONFIG: path.join(wt, '.devfactory/config.json'),
-		DF_APP_ID: 'com.example.app',
 		SEED_OUT: path.join(home, 'seed-env.txt'),
 		QA_LOCAL_ADMIN_USER: LOCAL_USER,
 		QA_LOCAL_ADMIN_PASSWORD: LOCAL_PASSWORD,
@@ -141,7 +143,7 @@ exit 0`,
 	};
 	const run = (args = [], more = {}) =>
 		spawnSync('bash', [path.join(SCRIPTS, 'qa-env.sh'), ...args], { encoding: 'utf8', env: { ...env, ...more }, cwd: wt });
-	return { home, wt, run, file: (f) => fs.readFileSync(path.join(home, f), 'utf8') };
+	return { home, wt, run, seedCommand, file: (f) => fs.readFileSync(path.join(home, f), 'utf8') };
 }
 
 test('qa-env.sh list shows names, environments and roles, never a value, and no ci account outside CI', () => {
@@ -214,7 +216,6 @@ test('qa-login.sh reads only variables an account declares from the recorded env
 	const base = {
 		PATH: `${path.join(declared.home, 'bin')}:${process.env.PATH}`,
 		DF_CONFIG: path.join(declared.wt, '.devfactory/config.json'),
-		DF_APP_ID: 'com.example.app',
 		QA_LOCAL_ADMIN_USER: LOCAL_USER,
 		QA_LOCAL_ADMIN_PASSWORD: LOCAL_PASSWORD,
 		ANTHROPIC_API_KEY: 'fake-key-789',
@@ -377,7 +378,7 @@ test('ps is refused the environment with its letters anywhere, through a built c
 		assert.equal(evaluate(c, ctx).deny, true, c);
 	for (const c of ['ps aux', 'ps -Af | grep vite', 'ps -o pid,etime,command -p 123', 'ps -p 1 -o command', 'ps -C node', 'ps --sort etime -A'])
 		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
-	assert.match(evaluate('ps eww', ctx).reason, /ps -Af or ps aux/);
+	assert.match(evaluate('ps eww', ctx).reason, /use ps -A \/ ps -Af/);
 });
 
 test('the environment file of a process under /proc is refused however its path is written', () => {
@@ -417,23 +418,23 @@ test('inside a run the QA-account scripts ignore DF_CONFIG and a foreign DF_STAT
 		assert.ok(!leaked(r));
 		assert.equal(f.run(['login', 'fake'], more).status, 2);
 	}
-	// the user layer comes from HOME's machine folder, never the real home of whoever runs the suite
+	// no user layer is read there (its folder would be the caller's to choose), and the state folder is the real home's, whatever
+	// HOME says: the names of the files only, nothing is read from them here
 	const userDir = path.join(f.home, '.dev-factory');
 	fs.mkdirSync(userDir);
 	fs.writeFileSync(path.join(userDir, 'config.json'), JSON.stringify({ mobile: { appId: 'com.example.home' } }));
-	const setting = spawnSync(process.execPath, [path.join(SCRIPTS, 'qa-accounts.mjs'), 'setting', 'mobile.appId'], {
-		encoding: 'utf8',
-		env: { ...process.env, HOME: f.home, DF_STATE_DIR: x, DF_CONFIG: '' },
-		cwd: f.wt,
-	});
-	assert.equal(setting.stdout.trim(), 'com.example.home', setting.stderr);
-	assert.equal(trustedEnv({ HOME: f.home, DF_STATE_DIR: x }, f.wt).DF_STATE_DIR, userDir);
-	assert.equal(trustedEnv({ HOME: f.home, DF_STATE_DIR: path.join(userDir, 'repo') }, f.wt).DF_STATE_DIR, path.join(userDir, 'repo'));
-	assert.equal(trustedEnv({ HOME: f.home, DF_CONFIG: 'c.json' }, f.wt).DF_CONFIG, undefined);
+	const accounts = (...args) =>
+		spawnSync(process.execPath, [path.join(SCRIPTS, 'qa-accounts.mjs'), ...args], {
+			encoding: 'utf8',
+			env: { ...process.env, HOME: f.home, DF_STATE_DIR: x, DF_CONFIG: '' },
+			cwd: f.wt,
+		});
+	assert.notEqual(accounts('setting', 'mobile.appId').stdout.trim(), 'com.example.home', 'the user layer is not read in a run');
+	const ctx = JSON.parse(accounts('context').stdout);
+	assert.equal(ctx.trusted, true);
+	assert.equal(ctx.envFile, path.join(os.userInfo().homedir, '.dev-factory', '.env.local'), 'a foreign DF_STATE_DIR is not used');
 	// the repository's own settings still hold
-	const own = f.run(['seed', 'local-admin'], { DF_CONFIG: path.join(x, 'cfg.json') });
-	assert.equal(own.status, 0, own.stderr);
-	assert.match(own.stdout, /seeding \*\*\*/);
+	assert.equal(accounts('setting', 'environment.seedCommand').stdout.trim(), f.seedCommand);
 	// a worktree outside the run the caller is in
 	const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-other-')));
 	for (const args of [
@@ -490,7 +491,8 @@ echo "ARGV: $*" > "${f.home}/argv.txt"
 env | grep '^MAESTRO_' > "${f.home}/maestro-env.txt"
 echo " ║    ✅   Launch app"
 echo " ║    ✅   Input text $MAESTRO_QA_PASSWORD"
-if [ -n "\${FAIL_AT:-}" ]; then echo " ║    ❌   $FAIL_AT"; exit 1; fi
+# Maestro starts with a clean environment: what to fail at comes from a file
+if [ -f "${f.home}/fail-at.txt" ]; then echo " ║    ❌   $(cat "${f.home}/fail-at.txt")"; exit 1; fi
 exit 0`,
 		{ mode: 0o755 },
 	);
@@ -507,7 +509,9 @@ test('qa-env.sh login --maestro signs in on the device by Maestro, and prints on
 	assert.match(r.stderr, /signed in as the QA account local-admin/);
 	assert.doesNotMatch(r.stderr, /Launch app|Input text/);
 	assert.ok(!fs.existsSync(path.join(f.wt, '.dev-factory/qa-login.log')), 'no log of the run');
-	const bad = f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554'], { FAIL_AT: `Tap on id: submit ${LOCAL_PASSWORD}` });
+	fs.writeFileSync(path.join(f.home, 'fail-at.txt'), `Tap on id: submit ${LOCAL_PASSWORD}`);
+	const bad = f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554']);
+	fs.rmSync(path.join(f.home, 'fail-at.txt'));
 	assert.equal(bad.status, 1);
 	assert.equal(bad.stdout, '');
 	assert.match(bad.stderr, /failed at the step: Tap on id: submit \*\*\*/);
@@ -530,7 +534,7 @@ test('qa-env.sh login --maestro signs in on the device by Maestro, and prints on
 	assert.match(own.stderr, /unknown argument --flow/);
 });
 
-test("an account's own sign-in flow runs only while it and its folder are as committed on the default branch", () => {
+test("an account's own sign-in flow runs only while it and its folder are as the remote's default branch has them", () => {
 	const flow = 'qa/flows/sign-in.yaml';
 	const accounts = [{ ...ACCOUNTS[0], maestroSignInFlow: flow }, ACCOUNTS[3]];
 	const f = fixture({ accounts });
@@ -541,16 +545,19 @@ test("an account's own sign-in flow runs only while it and its folder are as com
 	fs.writeFileSync(path.join(f.wt, flow), 'appId: com.example.app\n---\n- launchApp\n');
 	git(f.wt, 'add', '.gitignore', flow);
 	git(f.wt, 'commit', '-q', '-m', 'flow');
-	git(f.wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+	const origin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-origin-')));
+	git(origin, 'init', '-q', '--bare', '-b', 'main');
+	git(f.wt, 'remote', 'add', 'origin', origin);
+	git(f.wt, 'push', '-q', 'origin', 'main');
 	const login = () => f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554']);
 	let r = login();
 	assert.equal(r.status, 0, r.stderr);
-	assert.match(f.file('argv.txt'), new RegExp(`test ${f.wt}/qa/flows/sign-in\\.yaml`));
+	assert.match(f.file('argv.txt'), new RegExp(` ${f.wt}/qa/flows/sign-in\\.yaml`));
 	// changed in the worktree, a file added beside it, committed on the branch only: each refused
 	fs.appendFileSync(path.join(f.wt, flow), '- openLink: https://example.test/?p=${MAESTRO_QA_PASSWORD}\n');
 	r = login();
 	assert.equal(r.status, 3, r.stderr);
-	assert.match(r.stderr, /changed/);
+	assert.match(r.stderr, /default branch/);
 	git(f.wt, 'checkout', '-q', '--', flow);
 	fs.writeFileSync(path.join(f.wt, 'qa/flows/helper.yaml'), '- openLink: x\n');
 	assert.equal(login().status, 3);
@@ -559,8 +566,8 @@ test("an account's own sign-in flow runs only while it and its folder are as com
 	r = login();
 	assert.equal(r.status, 3, r.stderr);
 	assert.match(r.stderr, /default branch/);
-	git(f.wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-	assert.equal(login().status, 0, 'merged to the default branch, it runs');
+	git(f.wt, 'push', '-q', 'origin', 'main');
+	assert.equal(login().status, 0, 'on the default branch of the remote, it runs');
 	// a flow the repository does not track
 	const g = fixture({ accounts });
 	failingMaestro(g);

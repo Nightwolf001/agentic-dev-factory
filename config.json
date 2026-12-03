@@ -238,6 +238,7 @@
 		"nativeInputs": ["ios/Podfile.lock", "ios/*.xcodeproj/project.pbxproj"],
 		"appId": null,
 		"androidAppId": null,
+		"javaHome": null,
 		"deviceSetup": null,
 		"androidDeviceSetup": null,
 		"open": null,

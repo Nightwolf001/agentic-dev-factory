@@ -705,6 +705,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"mobile.javaHome": {
+			"group": "Mobile lane",
+			"title": "Java home for the Maestro sign-in",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"mobile.clientLogs": {
 			"group": "Mobile lane",
 			"title": "Metro client logs",

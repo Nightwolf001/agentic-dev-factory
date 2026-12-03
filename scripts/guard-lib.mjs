@@ -865,7 +865,37 @@ function psShowsEnv(args) {
 }
 
 const PS_WHY =
-	'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets; list processes with ps -Af or ps aux';
+	'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets: on macOS -e shows environments; use ps -A / ps -Af';
+
+// Attaching to a running process reads its memory: a JVM's (Maestro's, during a sign-in) through jcmd, jmap or jinfo, any process's
+// through a debugger given a pid. The QA account values are in the memory of the sign-in while it runs, so a run attaches to nothing.
+// `adb logcat` stays allowed: it reads the device's log, and what the app under test writes there is the app's own (see the residual
+// risks in docs/reference.md).
+const ATTACH_WHY =
+	'attaching to a running process (jcmd, jmap, jinfo, lldb -p, gdb -p) reads its memory, which holds the QA account values during a sign-in; a run attaches to nothing';
+function denyAttach(inv) {
+	const { cmd, args } = inv;
+	if (['jcmd', 'jmap', 'jinfo', 'jhsdb', 'jstack'].includes(cmd)) return ATTACH_WHY;
+	if (cmd === 'lldb' || cmd === 'gdb')
+		if (args.some((a) => /^(-p\d*|--pid(=.*)?|--attach-pid(=.*)?|--attach-name(=.*)?|-n|--waitfor|-w)$/.test(a) || /^-p\d+$/.test(a)))
+			return ATTACH_WHY;
+	return null;
+}
+
+// Maestro keeps each run's logs, commands and screenshots under ~/.maestro (tests/), which can show what a flow typed: a run reads
+// nothing there, however the path is written.
+const MAESTRO_WHY =
+	"Maestro's folder (~/.maestro) keeps each run's logs and screenshots, which can show what a sign-in typed; a run reads nothing there";
+// (a repository's own .maestro/ folder of flows is not it: only the one in the home folder)
+const readsMaestroFolder = (text, home) => {
+	const flat = String(text)
+		.replace(/["'\\]/g, '')
+		.replace(/\/+/g, '/');
+	const homes = ['~', '$HOME', '${HOME}', ...(home ? [home.replace(/\/+$/, '')] : [])].map((h) => h.replace(/[$.*+?^{}()|[\]\\]/g, '\\$&'));
+	// and any user's home by its usual place (/Users/NAME, /home/NAME, /root)
+	homes.push('/Users/[^/\\s]+', '/home/[^/\\s]+', '/root', '/var/root');
+	return new RegExp(`(^|[\\s=:(<>|;&])(${homes.join('|')})/\\.maestro(/|\\s|$|\\*)`).test(flat);
+};
 
 // A shell glob (*, ?, [...]) matched against one name, as the shell would match a file name. A pattern that cannot be read is
 // taken to match: the callers refuse on a match.
@@ -1832,10 +1862,11 @@ function judge(command, ctx) {
 				deny: true,
 				reason: 'dev-factory guard: DF_CONFIG and DF_STATE_DIR choose the settings and the state folder; a run uses the ones it was started with',
 			};
-		if (accountScript && (touches('PATH') || touches('HOME')))
+		const startup = ['BASH_ENV', 'ENV', 'NODE_OPTIONS', 'NODE_PATH', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PROMPT_COMMAND', 'CDPATH'];
+		if (accountScript && (touches('PATH') || touches('HOME') || startup.some(touches) || /BASH_FUNC_/.test(command)))
 			return {
 				deny: true,
-				reason: 'dev-factory guard: a QA-account script runs its programs with the values in their environment, so a run does not change PATH or HOME for it',
+				reason: 'dev-factory guard: a QA-account script runs its programs with the values in their environment, so a run does not change PATH, HOME or what a shell or node loads at start (BASH_ENV, NODE_OPTIONS, an exported function) for it',
 			};
 		if (readsProcEnviron(command))
 			return {
@@ -1884,6 +1915,9 @@ function judge(command, ctx) {
 		);
 		if (common) return deny(common);
 		if (FACTORY_ROLES.has(ctx.role)) {
+			const attach = denyAttach(inv);
+			if (attach) return deny(attach);
+			if (readsMaestroFolder(seg, st.vars.HOME)) return deny(MAESTRO_WHY);
 			const account = denyAccountScript(inv, ctx, psVars);
 			if (account) return deny(account);
 			const config = denyFactoryWrite(inv, st);

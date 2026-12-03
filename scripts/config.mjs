@@ -898,6 +898,9 @@ export function validate(config, { env = process.env } = {}) {
 	const rev = dig(config, 'mobile.androidReversePorts');
 	if (rev !== undefined && !(Array.isArray(rev) && rev.every((p) => Number.isInteger(p) && p > 0 && p < 65536)))
 		problems.push('mobile.androidReversePorts must be a list of port numbers');
+	const javaHome = dig(config, 'mobile.javaHome');
+	if (javaHome != null && !(typeof javaHome === 'string' && path.isAbsolute(javaHome)))
+		problems.push('mobile.javaHome must be an absolute path or null');
 	const login = dig(config, 'mobile.login');
 	if (login !== undefined && !(login && typeof login === 'object' && Object.values(login).every((v) => typeof v === 'string' && v)))
 		problems.push('mobile.login must map userField, passwordField, submit and success to element ids');

@@ -529,8 +529,15 @@ do_up_remote() {
   picked="$(node "$SELF_DIR/qa-accounts.mjs" remote-vars "$REMOTE" "$ACCOUNT" 2>&1)" || die "${picked#qa-accounts: }"
   if [ -n "$picked" ]; then
     userVar="${picked%% *}"; picked="${picked#* }"; passVar="${picked%% *}"; account="${picked#* }"
-    # names only in the message: the values never appear in output
-    [ -n "${!userVar:-}" ] && [ -n "${!passVar:-}" ] || die "the QA account $account for $REMOTE has no credentials here: set $userVar and $passVar in the state folder's .env.local"
+    # names only in the message: the values never appear in output. They are read from the state folder's .env.local (a scheduled
+    # pass keeps them out of its environment) only to see that both are there, and dropped at once
+    . "$SELF_DIR/account-values.sh"
+    df_account_context "$(pwd -P)" "$WORKTREE" || die "could not read the QA accounts settings"
+    local have=1 v
+    df_account_value "$userVar" v || have=""
+    df_account_value "$passVar" v || have=""
+    v=""
+    [ -n "$have" ] || die "the QA account $account for $REMOTE has no credentials here: set $userVar and $passVar in the state folder's .env.local"
   fi
   remote_answers "$url" || die "the remote environment $REMOTE does not answer at its address (environments.$REMOTE.remote.url)"
   host="$(node -e 'console.log(new URL(process.argv[1]).host)' "$url")"

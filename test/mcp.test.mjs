@@ -263,7 +263,8 @@ test('the scheduled pass may write the state folder and runs e2e-env.sh outside 
 		'the state folder and the worktrees',
 	);
 	assert.ok(out.sandbox.filesystem.denyRead.includes('~/.ssh'), 'the base denials stay');
-	for (const c of ['bash *e2e-env.sh*', 'dev-factory env*', 'node *open-prs.mjs*']) assert.ok(out.sandbox.excludedCommands.includes(c), c);
+	const e2e = `bash ${path.resolve(import.meta.dirname, '../scripts')}/e2e-env.sh *`;
+	for (const c of [e2e, 'dev-factory env*', 'node *open-prs.mjs*']) assert.ok(out.sandbox.excludedCommands.includes(c), c);
 	// open-prs.mjs runs gh and reads the task source: inside the sandbox gh cannot read its token and the count would always be unknown
 	assert.match(fs.readFileSync(new URL('../commands/tick.md', import.meta.url), 'utf8'), /scripts\/open-prs\.mjs/);
 	const env = build({ cfg: load(), mcpFile: file, want: [], env: { DF_STATE_DIR: '/custom/state' }, worktreeFolders: [] });

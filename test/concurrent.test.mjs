@@ -272,7 +272,10 @@ test('every script the sandbox lets out is let out by its quoted path too, the f
 	const { load } = await import('../scripts/config.mjs');
 	const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-sb-')), '.mcp.json');
 	const ex = build({ cfg: load(), mcpFile: file, want: [] }).sandbox.excludedCommands;
-	for (const p of ['node "*open-prs.mjs"', 'node "*automerge.mjs" *', 'bash "*e2e-env.sh" *']) assert.ok(ex.includes(p), p);
+	for (const p of ['node "*open-prs.mjs"', 'node "*automerge.mjs" *']) assert.ok(ex.includes(p), p);
+	// e2e-env.sh reads a QA account's values, so only the plugin's own file is let out, by its exact path, bare and quoted
+	const scripts = path.resolve(import.meta.dirname, '../scripts');
+	for (const p of [`bash ${scripts}/e2e-env.sh *`, `bash "${scripts}/e2e-env.sh" *`]) assert.ok(ex.includes(p), p);
 });
 
 test("the pass may write in its tasks' worktrees, which live outside the repository", async () => {

@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { load } from './config.mjs';
 import { evaluateMcp, redactMaestroOutput } from './mcp-guard-lib.mjs';
-import { accountVars as qaAccountVars } from './qa-accounts.mjs';
+import { accountVars as qaAccountVars, trustContext } from './qa-accounts.mjs';
+import { parseEnvText } from './state-env.mjs';
 import { FACTORY_AGENT, judgedRole, resolveRun, unboundReason } from './run-context.mjs';
 
 const refuse = (reason) => {
@@ -27,8 +28,9 @@ function judge(evt, factory) {
 	const { run } = resolved;
 	const inRun = process.env.DF_ACTIVE === '1' || !!run;
 	const role = factory && run ? judgedRole(run) : run?.role;
-	// the QA accounts' variables and the values this process holds for them (a scheduled pass loads .env.local): what a Maestro run
-	// tool may not carry. The values only ever reach the comparison, never a message.
+	// the QA accounts' variables and their values, from this process's environment and from the state folder's .env.local (a scheduled
+	// pass keeps them out of the session's environment): what a Maestro run tool may not carry. The values only ever reach the
+	// comparison, never a message.
 	let accountVars = [];
 	try {
 		accountVars = qaAccountVars(config);
@@ -42,7 +44,18 @@ function judge(evt, factory) {
 	} catch {
 		/* no environment recorded */
 	}
-	const secrets = [...accountVars, ...secretEnv].map((n) => process.env[n]).filter((v) => typeof v === 'string' && v.length >= 3);
+	let fromFile = {};
+	try {
+		const ctx = trustContext({ cwd: resolved.root ?? evt.cwd ?? process.cwd() });
+		for (const f of [ctx.envFallback, ctx.envFile])
+			if (fs.existsSync(f)) for (const [k, v] of parseEnvText(fs.readFileSync(f, 'utf8'))) fromFile[k] = v;
+	} catch {
+		/* no state file readable: the environment's values only */
+	}
+	const names = [...accountVars, ...secretEnv];
+	const secrets = [...new Set([...names.map((n) => process.env[n]), ...names.map((n) => fromFile[n])])].filter(
+		(v) => typeof v === 'string' && v.length >= 3,
+	);
 	// after a Maestro tool ran: what Claude sees of its output is redacted of the account values (PostToolUse, updatedMCPToolOutput)
 	if (evt.hook_event_name === 'PostToolUse') {
 		const out = /^mcp__(?:plugin_dev-factory_)?maestro__/i.test(evt.tool_name ?? '') ? redactMaestroOutput(evt.tool_response, secrets) : null;
