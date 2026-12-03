@@ -128,9 +128,16 @@ STREAM="$STATE/passes/$STARTED.jsonl"
 df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
 # the builder's auto-compact window (models.builderContextWindow): Claude Code sets one per session or per fixed agent definition,
 # never per Agent-tool call, so it is the pass session's window and every agent the pass dispatches inherits it. null: Claude Code's own.
+# The flag is asked about once per pass: an older claude without it would refuse the whole session, so the pass then goes on
+# without it. CLAUDE_CODE_AUTO_COMPACT_WINDOW, when set, wins over the flag (Claude Code's own precedence), and the log says so.
 WINDOW_ARGS=()
 WINDOW="$(df_setting models.builderContextWindow "")"
-[ -n "$WINDOW" ] && WINDOW_ARGS=(--autocompact "$WINDOW")
+if [ -n "$WINDOW" ]; then
+  if df_autocompact_supported; then WINDOW_ARGS=(--autocompact "$WINDOW")
+  else echo "$(date -u +%FT%TZ) this claude has no --autocompact: models.builderContextWindow $WINDOW is not applied (update Claude Code)" >> "$LOG"; fi
+  [ -n "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" ] &&
+    echo "$(date -u +%FT%TZ) CLAUDE_CODE_AUTO_COMPACT_WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW is set and overrides models.builderContextWindow" >> "$LOG"
+fi
 claude -p "/dev-factory:tick" \
   --plugin-dir "$DIR" \
   ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \

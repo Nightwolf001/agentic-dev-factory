@@ -465,7 +465,7 @@ case "$1 $2" in
   "plugin list") echo "superpowers@claude-plugins-official frontend-design@claude-plugins-official code-simplifier@claude-plugins-official dev-factory@dev-factory"; exit 0 ;;
   "plugin marketplace") exit 0 ;;
 esac
-case "$1" in --version) echo "9.9.9"; exit 0 ;; esac
+case "$1" in --version) echo "9.9.9"; exit 0 ;; --help) echo help >> "$HOME/help-calls"; cat "$HOME/claude-help" 2>/dev/null || echo "  --autocompact <auto|tokens>"; exit 0 ;; esac
 for a in "$@"; do
   if [ "$a" = "--input-format" ]; then
     read -r line
@@ -802,6 +802,18 @@ for (const script of ['tick', 'improve']) {
 			write({ builderContextWindow: null });
 			({ args, log } = runPass(f, 'tick'));
 			assert.equal(args.includes('--autocompact'), false, 'null leaves the window to Claude Code');
+			// an older claude without the flag: the pass still starts, without it, and the log says why
+			write({});
+			fs.writeFileSync(path.join(f.home, 'claude-help'), '  --model <model>\n');
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args.includes('-p'), true, log);
+			assert.equal(args.includes('--autocompact'), false);
+			assert.match(log, /this claude has no --autocompact: models\.builderContextWindow 400000 is not applied/);
+			// the variable overrides the flag: the pass says so
+			fs.rmSync(path.join(f.home, 'claude-help'));
+			f.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '200000';
+			({ args, log } = runPass(f, 'tick'));
+			assert.match(log, /CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 is set and overrides models\.builderContextWindow/);
 		});
 
 	test(`${script}.sh refuses to start claude on an invalid model or effort and logs why`, () => {

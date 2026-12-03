@@ -131,6 +131,8 @@ EOF
 }
 
 # ---- the usage of a pass ----
+# Whether this claude takes --autocompact (newer Claude Code): an older one would refuse the flag and fail the whole session.
+df_autocompact_supported() { claude --help 2>/dev/null | grep -q -- '--autocompact'; }
 df_setting() {
   local v; v="$(node "$DIR/scripts/config.mjs" get "$1" 2>/dev/null)" && [ -n "$v" ] && { printf '%s' "$v"; return 0; }
   printf '%s' "$2"

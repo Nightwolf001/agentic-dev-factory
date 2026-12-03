@@ -13,7 +13,7 @@ const OPTIONAL = JSON.parse(fs.readFileSync(path.join(PLUGIN, 'plugins.json'), '
 	.map((p) => p.id);
 
 // A machine for doctor.sh to look at: a repository, a home, and stand-ins for `claude` and `gh` that answer from files.
-function machine({ installed = [], ghFailures = 0, usage = null } = {}) {
+function machine({ installed = [], ghFailures = 0, usage = null, help = '' } = {}) {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-doctor-')));
 	const repo = path.join(root, 'repo');
 	const home = path.join(root, 'home');
@@ -38,7 +38,7 @@ function machine({ installed = [], ghFailures = 0, usage = null } = {}) {
 	const probe = usage ? `read -r _; cat "${usageFile}"` : 'exit 0';
 	stub(
 		'claude',
-		`case "$*" in "--version") echo "2.1.0 (Claude Code)" ;; "plugin list") cat "${plugins}" ;; *stream-json*) ${probe} ;; *) exit 0 ;; esac`,
+		`case "$*" in "--version") echo "2.1.0 (Claude Code)" ;; "--help") printf "%s\\n" ${JSON.stringify(help)} ;; "plugin list") cat "${plugins}" ;; *stream-json*) ${probe} ;; *) exit 0 ;; esac`,
 	);
 	const ghCalls = path.join(root, 'gh-calls');
 	stub('gh', `n=$(cat "${ghCalls}" 2>/dev/null || echo 0); echo $((n+1)) > "${ghCalls}"; [ "$n" -ge ${ghFailures} ]`);
@@ -319,4 +319,13 @@ test('doctor skips the usage probe when usage.enabled is false', () => {
 	const out = m.run().stdout;
 	assert.match(out, /ok {4}usage: scheduling is off \(usage\.enabled is false\)/);
 	assert.equal(fs.existsSync(path.join(m.env.DF_STATE_DIR, 'usage.json')), false, 'nothing was probed');
+});
+
+test('doctor says whether claude takes --autocompact for models.builderContextWindow, and warns when the variable overrides it', () => {
+	const old = machine({ help: '  --model <model>' });
+	assert.match(old.run().stdout, /warn {2}this claude has no --autocompact: models\.builderContextWindow is not applied/);
+	const current = machine({ help: '  --autocompact <auto|tokens>   Auto-compact window size' });
+	assert.match(current.run().stdout, /ok {4}claude takes --autocompact \(models\.builderContextWindow 400000\)/);
+	current.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '200000';
+	assert.match(current.run().stdout, /warn {2}CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 is set and overrides models\.builderContextWindow/);
 });
