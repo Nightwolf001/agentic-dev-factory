@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# The one entry point to the QA accounts (`qa.accounts`, see scripts/qa-accounts.mjs). Values never pass through it as arguments
+# and never appear in its output: each account names the variables that hold its user and password, set in the state folder's
+# .env.local (or the CI secrets), and this script hands them on only through the environment.
+#
+#   qa-env.sh list                                  names, environments and roles; never a value, and no ci account unless CI is
+#                                                   set outside a factory run
+#   qa-env.sh login NAME [--worktree DIR] [--app-id ID]   sign the account in on the device (scripts/qa-login.sh with --account)
+#   qa-env.sh seed NAME [--worktree DIR]            run environment.seedCommand in the worktree with the account's variables in its
+#                                                   environment; a local account on a local stack only (production is read-only)
+#
+# The seed command also gets DF_QA_ACCOUNT (the account's name), DF_QA_USER_VAR and DF_QA_PASSWORD_VAR (the variable NAMES), so
+# one command can serve every account. What it prints passes through a filter that replaces the values with ***.
+#
+# Exit codes: 0 ok, 1 the command failed, 2 not set up (unknown account, variable unset, no seed command), 3 refused.
+set -uo pipefail
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+NAME=""; WORKTREE="$(pwd)"; PASS=()
+case "$cmd" in login|seed) NAME="${1:-}"; [ $# -gt 0 ] && shift ;; esac
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --worktree) WORKTREE="$(cd "${2:-.}" && pwd)"; shift 2 ;;
+    --app-id) PASS+=(--app-id "${2:-}"); shift 2 ;;
+    *) echo "qa-env: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+setup() { echo "qa-env: $*" >&2; exit 2; }
+refuse() { echo "qa-env: $*" >&2; exit 3; }
+
+# account NAME -> JSON of its names (qa-accounts.mjs refuses a ci account outside CI with exit 3)
+account() {
+  local out rc
+  out="$(node "$SELF_DIR/qa-accounts.mjs" get "$1" 2>&1)"; rc=$?
+  case "$rc" in 0) printf '%s' "$out" ;; 3) refuse "${out#qa-accounts: }" ;; *) setup "${out#qa-accounts: }" ;; esac
+}
+field() { node -e 'process.stdout.write(String(JSON.parse(process.argv[1])[process.argv[2]] ?? ""))' "$1" "$2"; }
+
+case "$cmd" in
+  list)
+    node "$SELF_DIR/qa-accounts.mjs" list
+    ;;
+  login)
+    printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9_-]+$' || setup "login needs an account name (qa-env.sh list)"
+    account "$NAME" >/dev/null || exit $?
+    exec bash "$SELF_DIR/qa-login.sh" --worktree "$WORKTREE" --account "$NAME" ${PASS[@]+"${PASS[@]}"}
+    ;;
+  seed)
+    printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9_-]+$' || setup "seed needs an account name (qa-env.sh list)"
+    json="$(account "$NAME")" || exit $?
+    env="$(field "$json" env)"
+    [ "$env" = production ] && refuse "$NAME is a production account: production accounts are read-only and are never seeded"
+    [ "$env" = local ] || refuse "$NAME is a $env account: seed runs on a local stack only, and the factory never creates accounts on a deployed environment"
+    mode="$(node -e 'try{process.stdout.write(String(require(process.argv[1]).mode??""))}catch(e){}' "$WORKTREE/.dev-factory/env.json")"
+    [ "$mode" = remote ] && refuse "the worktree's environment is remote: seed runs on a local stack only"
+    SEED="$(node "$SELF_DIR/config.mjs" get environment.seedCommand 2>/dev/null || true)"
+    [ -n "$SEED" ] || setup "no seed command: set environment.seedCommand"
+    USER_VAR="$(field "$json" userVar)"; PASS_VAR="$(field "$json" passwordVar)"
+    [ -n "${!USER_VAR:-}" ] && [ -n "${!PASS_VAR:-}" ] || setup "$USER_VAR and $PASS_VAR are not both set in this environment (the state folder's .env.local)"
+    export DF_QA_ACCOUNT="$NAME" DF_QA_USER_VAR="$USER_VAR" DF_QA_PASSWORD_VAR="$PASS_VAR" "$USER_VAR" "$PASS_VAR"
+    # the filter reads the names from its arguments and the values from its own environment
+    mask() { node -e '
+      const secrets=process.argv.slice(1).map(n=>process.env[n]).filter(s=>s&&s.length>=3);
+      let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const s of secrets)t=t.split(s).join("***");process.stdout.write(t)})' "$USER_VAR" "$PASS_VAR"; }
+    OUT="$(cd "$WORKTREE" && bash -c "$SEED" 2>&1)"; rc=$?
+    printf '%s\n' "$OUT" | mask
+    [ "$rc" -eq 0 ] || { echo "qa-env: the seed command failed (exit $rc)" >&2; exit 1; }
+    echo "qa-env: seeded the QA account $NAME" >&2
+    ;;
+  *)
+    echo "usage: qa-env.sh list | login NAME [--worktree DIR] [--app-id ID] | seed NAME [--worktree DIR]" >&2
+    exit 2
+    ;;
+esac

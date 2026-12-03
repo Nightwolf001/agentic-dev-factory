@@ -596,6 +596,12 @@
 			"type": "map",
 			"scopeHint": "project"
 		},
+		"environment.seedCommand": {
+			"group": "Environment",
+			"title": "Command that seeds a local QA account",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"environment.submodules": {
 			"group": "Environment",
 			"title": "Submodules to populate",
@@ -805,6 +811,12 @@
 			"group": "Review and QA",
 			"title": "Largest evidence attachment (MB)",
 			"type": "number",
+			"scopeHint": "project"
+		},
+		"qa.accounts": {
+			"group": "Review and QA",
+			"title": "QA accounts (names of their variables)",
+			"type": "list",
 			"scopeHint": "project"
 		},
 		"report.publish": {

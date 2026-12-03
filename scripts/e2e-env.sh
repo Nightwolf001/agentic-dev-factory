@@ -522,13 +522,12 @@ do_up_remote() {
   [ -n "$url" ] || die "environments.$REMOTE.remote.url is not set: there is no remote environment called $REMOTE"
   # an address with a user or password in it would be logged, recorded in env.json and sent to every probe: credentials are variables
   node -e 'try{const u=new URL(process.argv[1]);process.exit(/^https?:$/.test(u.protocol)&&!u.username&&!u.password?0:1)}catch(e){process.exit(1)}' "$url" || die "environments.$REMOTE.remote.url must be an http(s) address with no user or password in it (the QA account is DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD)"
-  accounts="$(node "$SELF_DIR/config.mjs" get "environments.$REMOTE.remote.accounts" 2>/dev/null || true)"
-  account="$ACCOUNT"
-  [ -n "$account" ] || account="$(node "$SELF_DIR/config.mjs" get "environments.$REMOTE.remote.defaultAccount" 2>/dev/null || true)"
-  [ -n "$account" ] || account="$(node -e 'try{console.log(JSON.parse(process.argv[1])[0]||"")}catch(e){}' "${accounts:-[]}")"
-  if [ -n "$account" ]; then
-    node -e 'process.exit(JSON.parse(process.argv[1]||"[]").includes(process.argv[2])?0:1)' "${accounts:-[]}" "$account" || die "$account is not one of environments.$REMOTE.remote.accounts"
-    userVar="$(remote_var "$REMOTE" "$account" USER)"; passVar="$(remote_var "$REMOTE" "$account" PASSWORD)"
+  # the accounts model (scripts/qa-accounts.mjs): a qa.accounts entry of that name for a deployed environment, else the older
+  # environments.ENV.remote.accounts pair DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD; prints "<userVar> <passwordVar> <account>"
+  local picked
+  picked="$(node "$SELF_DIR/qa-accounts.mjs" remote-vars "$REMOTE" "$ACCOUNT" 2>&1)" || die "${picked#qa-accounts: }"
+  if [ -n "$picked" ]; then
+    userVar="${picked%% *}"; picked="${picked#* }"; passVar="${picked%% *}"; account="${picked#* }"
     # names only in the message: the values never appear in output
     [ -n "${!userVar:-}" ] && [ -n "${!passVar:-}" ] || die "the QA account $account for $REMOTE has no credentials here: set $userVar and $passVar in the state folder's .env.local"
   fi

@@ -840,7 +840,10 @@ function listsByEnv(tokens) {
 	return !t.slice(1).some((x) => !x.startsWith('-') && !/^\w+=/.test(x));
 }
 
-function denyCommon(seg, tokens, cmd, vars, ctxRole) {
+// \b around a variable name: a name inside a longer one (QA_USER in MY_QA_USER_2) is another variable
+const namesVar = (seg, name) => new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(seg);
+
+function denyCommon(seg, tokens, cmd, vars, ctxRole, accountVars = []) {
 	// by name as written, and by name as the shell would build it: quotes, case, globs such as .env.loca? and brace lists
 	// the words as written, quotes kept: a glob in quotes is text (sed's "1s/.*/x/" names no file), while ".env" in quotes still does
 	if (ENV_FILE.test(seg) || tokenize(seg).some((t) => namesEnvFile(t, vars)))
@@ -850,6 +853,9 @@ function denyCommon(seg, tokens, cmd, vars, ctxRole) {
 	if (FACTORY_ROLES.has(ctxRole)) {
 		if (/DF_REMOTE_\w*_(USER|PASSWORD)/i.test(seg) || /\/proc\/[\w$]+\/environ/.test(seg))
 			return 'the QA account variables (DF_REMOTE_*) are used by qa-login.sh and by cases through the environment; a command does not name or print them';
+		const named = accountVars.find((v) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && namesVar(seg, v));
+		if (named)
+			return `${named} holds a QA account (qa.accounts); qa-env.sh, qa-login.sh and the cases use it through the environment, and a command does not name or print it`;
 		if (
 			cmd === 'printenv' ||
 			listsByEnv(tokens) ||
@@ -1675,6 +1681,7 @@ function judge(command, ctx) {
 			cmd,
 			st.vars,
 			ctx.role,
+			ctx.accountVars,
 		);
 		if (common) return deny(common);
 		if (FACTORY_ROLES.has(ctx.role)) {

@@ -175,6 +175,7 @@
 		"directHost": "{service}.{project}.orb.local",
 		"directEnv": {},
 		"hosts": {},
+		"seedCommand": null,
 		"submodules": [],
 		"buildFiles": [],
 		"preCommit": null
@@ -214,6 +215,9 @@
 	},
 	"cleanup": {
 		"ports": []
+	},
+	"qa": {
+		"accounts": []
 	},
 	"mobile": {
 		"appDir": null,

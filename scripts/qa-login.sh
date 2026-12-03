@@ -2,10 +2,11 @@
 # Signs the QA account in on the device with the plugin's Maestro login flow, without the account's password reaching the
 # transcript of the agent that runs it.
 #
-#   qa-login.sh [--worktree DIR] [--app-id ID] [--flow FILE]
+#   qa-login.sh [--worktree DIR] [--account NAME] [--app-id ID] [--flow FILE]
 #
-# The NAMES of the variables that hold the account come from .dev-factory/env.json (remote.userVar and remote.passwordVar, written
-# by `e2e-env.sh up --remote ENV --account NAME`); the values are read from this process's environment and handed to Maestro
+# The NAMES of the variables that hold the account come from the accounts model: with --account (what `qa-env.sh login NAME` passes),
+# that account of qa.accounts (a ci account is refused outside CI); without it, .dev-factory/env.json (remote.userVar and
+# remote.passwordVar, written by `e2e-env.sh up --remote ENV --account NAME`), which must be names an account declares. The values are read from this process's environment and handed to Maestro
 # only through its environment (MAESTRO_QA_USER, MAESTRO_QA_PASSWORD), never as arguments, where `ps` would show them. Everything
 # Maestro prints passes through a filter that replaces the values with ***, and the masked log is kept in .dev-factory/qa-login.log.
 # The element ids are mobile.login in the settings; the app id is --app-id, DF_APP_ID or mobile.appId.
@@ -14,11 +15,12 @@
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIR="$(cd "$SELF_DIR/.." && pwd)"
-WORKTREE="$(pwd)"; APP_ID="${DF_APP_ID:-}"; FLOW="$DIR/qa/maestro/login.yaml"
+WORKTREE="$(pwd)"; APP_ID="${DF_APP_ID:-}"; FLOW="$DIR/qa/maestro/login.yaml"; ACCOUNT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --worktree) WORKTREE="$(cd "${2:-.}" && pwd)"; shift 2 ;;
     --app-id) APP_ID="${2:-}"; shift 2 ;;
+    --account) ACCOUNT="${2:-}"; shift 2 ;;
     --flow) FLOW="${2:-}"; shift 2 ;;
     *) echo "qa-login: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -29,11 +31,24 @@ setup() { echo "qa-login: $*" >&2; exit 2; }
 
 [ -f "$ENV_JSON" ] || setup "no environment recorded in $ENV_JSON"
 field() { node -e "try{const j=require('$ENV_JSON');process.stdout.write(String(('$1').split('.').reduce((o,k)=>o==null?undefined:o[k],j)??''))}catch(e){}"; }
-USER_VAR="$(field remote.userVar)"; PASS_VAR="$(field remote.passwordVar)"
-[ -n "$USER_VAR" ] && [ -n "$PASS_VAR" ] || setup "the recorded environment has no QA account (start it with e2e-env.sh up --remote ENV --account NAME)"
-# only names that look like names are used as variable names
-# only the QA account variables e2e-env.sh names: a forged record must not make this read some other secret of the environment
-printf '%s\n%s\n' "$USER_VAR" "$PASS_VAR" | grep -Eqv '^DF_REMOTE_[A-Z0-9_]+_(USER|PASSWORD)$' && setup "the recorded variable names are not DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD"
+if [ -n "$ACCOUNT" ]; then
+  printf '%s' "$ACCOUNT" | grep -Eq '^[A-Za-z0-9_-]+$' || setup "--account names a QA account (letters, digits, - and _)"
+  json="$(node "$SELF_DIR/qa-accounts.mjs" get "$ACCOUNT" 2>&1)" || setup "${json#qa-accounts: }"
+  pick() { node -e 'process.stdout.write(String(JSON.parse(process.argv[1])[process.argv[2]] ?? ""))' "$json" "$1"; }
+  USER_VAR="$(pick userVar)"; PASS_VAR="$(pick passwordVar)"
+else
+  USER_VAR="$(field remote.userVar)"; PASS_VAR="$(field remote.passwordVar)"
+  [ -n "$USER_VAR" ] && [ -n "$PASS_VAR" ] || setup "the recorded environment has no QA account (start it with e2e-env.sh up --remote ENV --account NAME, or pass --account NAME)"
+  # only the QA account variables an account declares (qa.accounts, or the older DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD): a
+  # forged record must not make this read some other secret of the environment
+  KNOWN="$(node "$SELF_DIR/qa-accounts.mjs" vars 2>/dev/null || true)"
+  for v in "$USER_VAR" "$PASS_VAR"; do
+    printf '%s\n' "$v" | grep -Eq '^DF_REMOTE_[A-Z0-9_]+_(USER|PASSWORD)$' && continue
+    printf '%s\n' "$KNOWN" | grep -qxF -- "$v" && continue
+    setup "the recorded variable names are not DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD, nor those of a qa.accounts entry"
+  done
+fi
+printf '%s\n%s\n' "$USER_VAR" "$PASS_VAR" | grep -Eqv '^[A-Za-z_][A-Za-z0-9_]*$' && setup "the account's variable names are not names"
 [ -n "${!USER_VAR:-}" ] && [ -n "${!PASS_VAR:-}" ] || setup "$USER_VAR and $PASS_VAR are not both set in this environment"
 [ -n "$APP_ID" ] || APP_ID="$(node "$SELF_DIR/config.mjs" get mobile.appId 2>/dev/null || true)"
 [ -n "$APP_ID" ] || setup "no app id: pass --app-id, set DF_APP_ID or mobile.appId"

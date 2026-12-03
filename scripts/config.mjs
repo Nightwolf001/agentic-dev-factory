@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { PROJECT_FILES, ensureProjectDir, projectRoot } from './project-dir.mjs';
 import { isPrivateAddress } from './probe-lib.mjs';
+import { accountProblems } from './qa-accounts.mjs';
 import { machineDir } from './state-env.mjs';
 
 const PLUGIN_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -740,6 +741,9 @@ export function validate(config, { env = process.env } = {}) {
 					);
 			}
 	}
+	const seed = dig(config, 'environment.seedCommand');
+	if (seed != null && (typeof seed !== 'string' || !seed)) problems.push('environment.seedCommand must be a command or null');
+	problems.push(...accountProblems(dig(config, 'qa.accounts')));
 	const buildFiles = dig(config, 'environment.buildFiles');
 	if (buildFiles !== undefined && !(Array.isArray(buildFiles) && buildFiles.every((g) => typeof g === 'string' && g)))
 		problems.push('environment.buildFiles must be a list of globs');
