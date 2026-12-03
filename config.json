@@ -254,7 +254,7 @@
 	"telemetry": {
 		"maxRows": 200,
 		"maxWindowDays": 14,
-		"allowedRoles": [],
+		"allowedRoles": ["debugger"],
 		"scrubPatterns": []
 	},
 	"debug": {

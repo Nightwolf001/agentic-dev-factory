@@ -675,12 +675,14 @@ A repository with several packages or test runs lists each report, or a glob suc
 
 #### Telemetry limits
 
-| Key                       | Default | What it does                                                                                                                                                     |
-| ------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `telemetry.maxRows`       | `200`   | Largest result a telemetry query may ask for.                                                                                                                    |
-| `telemetry.maxWindowDays` | `14`    | Longest time window a telemetry query may span.                                                                                                                  |
-| `telemetry.allowedRoles`  | `[]`    | Roles that may read telemetry inside a run (`builder`, `reviewer`, `debugger`, `researcher`, `improver`, `promoter`). Empty: every role the agent's tools allow. |
-| `telemetry.scrubPatterns` | `[]`    | Extra regular expressions the scrub check refuses in comments and PR bodies.                                                                                     |
+| Key                       | Default        | What it does                                                                                                                                                                                                                 |
+| ------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `telemetry.maxRows`       | `200`          | Largest result a telemetry query may ask for.                                                                                                                                                                                |
+| `telemetry.maxWindowDays` | `14`           | Longest time window a telemetry query may span.                                                                                                                                                                              |
+| `telemetry.allowedRoles`  | `["debugger"]` | Roles that may read telemetry inside a run (`builder`, `reviewer`, `debugger`, `researcher`, `improver`, `promoter`). Every agent lists the Sentry and Axiom tools, so this list alone decides who reads. Empty: every role. |
+| `telemetry.scrubPatterns` | `[]`           | Extra regular expressions the scrub check refuses in comments and PR bodies.                                                                                                                                                 |
+
+Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, and the default of `telemetry.allowedRoles` moved from `[]` to `["debugger"]`, so who reads telemetry does not widen without a choice. A repository or user layer that already sets the value keeps it; set `[]` to let every role read, or list the roles that should.
 
 #### Debug budget
 
@@ -1242,7 +1244,7 @@ A verdict is about the ticket's own change against its base, so it survives the 
 
 ## Telemetry (read-only)
 
-Sentry and Axiom are optional and reachable only by the debugger role. Rules are enforced by `scripts/mcp-guard.mjs` (PreToolUse), not by instruction: tools whose name is a write verb (`update`, `resolve`, `create`, `manage`, ...) are denied, an Axiom query naming a dataset outside `environments.*.axiomDatasets` is denied, and `limit`, `take` and time windows above `telemetry.maxRows` and `telemetry.maxWindowDays` are denied. The guard matches the server whether the plugin or your `.mcp.json` started it. It also matches the claude.ai Sentry and Axiom connectors, but only inside a factory run: in your own sessions a connector is yours and is not touched. The connector's `execute_sentry_tool` is judged by the tool it runs (a call that does not say which tool is refused), with the same row, window and dataset limits applied to that tool's arguments. `telemetry.allowedRoles` narrows who may read inside a run; a role not on the list is refused. Nothing raw is written to files, PR bodies or task comments: `qa.mjs scrub --file F` fails on emails, phone numbers, JWTs, bearer tokens, long hex identifiers and `telemetry.scrubPatterns`.
+Sentry and Axiom are optional. Every agent lists their tools, and `telemetry.allowedRoles` (default `["debugger"]`) decides which roles may call them inside a run. Rules are enforced by `scripts/mcp-guard.mjs` (PreToolUse), not by instruction: tools whose name is a write verb (`update`, `resolve`, `create`, `manage`, ...) are denied, an Axiom query naming a dataset outside `environments.*.axiomDatasets` is denied, and `limit`, `take` and time windows above `telemetry.maxRows` and `telemetry.maxWindowDays` are denied. The guard matches the server whether the plugin or your `.mcp.json` started it. It also matches the claude.ai Sentry and Axiom connectors, but only inside a factory run: in your own sessions a connector is yours and is not touched. The connector's `execute_sentry_tool` is judged by the tool it runs (a call that does not say which tool is refused), with the same row, window and dataset limits applied to that tool's arguments. `telemetry.allowedRoles` narrows who may read inside a run; a role not on the list is refused. Nothing raw is written to files, PR bodies or task comments: `qa.mjs scrub --file F` fails on emails, phone numbers, JWTs, bearer tokens, long hex identifiers and `telemetry.scrubPatterns`.
 
 ## Self-improvement
 

@@ -1,7 +1,7 @@
 ---
 name: factory-reviewer
 description: Reviews one commit of a ticket's branch on one axis (spec, then standards, then any triggered data, infra or security step) in a fresh context and records the result with qa.mjs. Read-only. Dispatched by the dev-factory tick, never by the builder.
-tools: Read, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_context7, mcp__context7
+tools: Read, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_context7, mcp__context7, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__sentry, mcp__axiom
 model: sonnet
 ---
 

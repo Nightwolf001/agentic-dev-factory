@@ -73,3 +73,14 @@ test('the researcher knows the criteria purpose and the criteria.md format, and 
 	assert.match(ship, /Assumed criterion:[^\n]*Decisions made without a person|Decisions made without a person[^\n]*Assumed criterion:/);
 	assert.match(ship, /tasks\.confirmLabel/);
 });
+
+// Every role can reach the telemetry tools; who may read inside a run is telemetry.allowedRoles (default ["debugger"]), enforced by
+// the MCP guard, so listing the tools widens nothing until a person adds a role.
+test('every factory agent lists the Sentry and Axiom tools, in the plugin and the project form', () => {
+	const names = ['mcp__plugin_dev-factory_sentry', 'mcp__plugin_dev-factory_axiom', 'mcp__sentry', 'mcp__axiom'];
+	for (const f of agents) {
+		const text = fs.readFileSync(new URL(f, dir), 'utf8');
+		const tools = (text.match(/^tools: (.*)$/m)?.[1] ?? '').split(',').map((t) => t.trim());
+		for (const n of names) assert.ok(tools.includes(n), `${f}: lists ${n}`);
+	}
+});
