@@ -199,9 +199,9 @@ test('qa-env.sh login signs the account in through qa-login.sh, the values only 
 	const r = f.run(['login', 'local-admin', '--worktree', f.wt]);
 	assert.equal(r.status, 0, r.stderr);
 	assert.match(f.file('maestro-env.txt'), new RegExp(`MAESTRO_QA_PASSWORD=${LOCAL_PASSWORD}`));
-	assert.match(r.stdout, /Input text \*\*\*/);
+	assert.equal(r.stdout, '', 'nothing Maestro printed is shown');
 	assert.doesNotMatch(r.stdout + r.stderr, new RegExp(LOCAL_PASSWORD));
-	assert.match(r.stderr, /signed in as the QA account \(QA_LOCAL_ADMIN_USER\)/);
+	assert.match(r.stderr, /signed in as the QA account local-admin \(QA_LOCAL_ADMIN_USER\)/);
 	const ci = f.run(['login', 'ci-bot', '--worktree', f.wt]);
 	assert.equal(ci.status, 3);
 	assert.match(ci.stderr, /ci account/);
@@ -319,4 +319,240 @@ test('qa-login.sh keeps the ci refusal exit code, and seed masks encoded forms o
 	assert.equal(r.status, 0, r.stderr);
 	for (const form of [odd, encodeURIComponent(odd), JSON.stringify(odd).slice(1, -1)]) assert.ok(!r.stdout.includes(form), form);
 	assert.equal((r.stdout.match(/\*\*\*/g) ?? []).length, 3);
+});
+
+// ---- the second review: forged settings, globbed script names, ps and /proc ----
+test('a factory run never sets or clears DF_CONFIG or DF_STATE_DIR, nor PATH or HOME for a QA-account script', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of [
+		'DF_CONFIG=/tmp/x/cfg.json bash /p/scripts/qa-env.sh seed fake --worktree /w',
+		'export DF_CONFIG=/tmp/x/cfg.json; bash /p/scripts/qa-env.sh seed fake',
+		'DF_STATE_DIR=/tmp/x bash /p/scripts/qa-env.sh seed fake',
+		'DF_CONFIG=/tmp/x/cfg.json bash /p/scripts/qa-login.sh --account fake',
+		'declare -x DF_STATE_DIR=/tmp/x',
+		'env DF_CONFIG=/tmp/c.json npm test',
+		'unset DF_STATE_DIR',
+		'PATH=/tmp/x:$PATH bash /p/scripts/qa-env.sh login local-admin',
+		'HOME=/tmp/x bash /p/scripts/qa-env.sh seed local-admin',
+		'env -i PATH=/usr/bin bash /p/scripts/qa-env.sh list',
+	])
+		assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['echo $DF_STATE_DIR', 'PATH=/tmp/x:$PATH npm test', 'bash /p/scripts/qa-env.sh seed local-admin --worktree /w'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+	assert.equal(evaluate('DF_CONFIG=/x bash y.sh', { ...ctx, role: undefined }).deny, false, 'the scheduler is not confined');
+});
+
+test('a QA-account script is matched however its name is written, a glob for its name is refused, and --worktree stays in the run', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of [
+		'CI=1 bash /p/scripts/qa-e"nv".sh list',
+		"CI=1 bash /p/scripts/qa-'env'.sh list",
+		'CI=1 bash /p/scripts/qa-e\\nv.sh list',
+		'bash /p/scripts/qa-en?.sh list',
+		'bash /p/scripts/qa-en*.sh seed x',
+		'bash /p/scripts/qa-[e]nv.sh list',
+		'node /p/scripts/qa-acc*.mjs get x',
+		'S=qa-env; CI=1 bash /p/scripts/$S.sh list',
+		'bash /p/scripts/qa-env.sh seed ci-x --worktree /tmp',
+		'bash /p/scripts/qa-login.sh --account x --worktree /other/wt',
+	])
+		assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['ls /p/scripts/*.sh', 'bash /p/scripts/qa-env.sh login x --worktree /w/sub', 'bash /p/scripts/qa-env.sh list'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+});
+
+test('ps is refused the environment with its letters anywhere, through a built command word, and the refusal names what to use', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of [
+		'ps -o pid,cmd e',
+		'ps -ww -o args e -p 1',
+		'ps -o command -p 1 E',
+		'ps -A eww',
+		'ps -p 1 -o command eww',
+		'p=ps; $p -E',
+		'p=/bin/ps; $p aux',
+		'P=ps; ${P} eww',
+		'echo -E | xargs ps',
+	])
+		assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['ps aux', 'ps -Af | grep vite', 'ps -o pid,etime,command -p 123', 'ps -p 1 -o command', 'ps -C node', 'ps --sort etime -A'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+	assert.match(evaluate('ps eww', ctx).reason, /ps -Af or ps aux/);
+});
+
+test('the environment file of a process under /proc is refused however its path is written', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of [
+		'cat /proc/*/environ',
+		'cat /proc/1//environ',
+		'cat /proc/1/task/1/environ',
+		"cat /proc/1/envir'on'",
+		'cat /proc/self/envir*',
+		'cat /proc/1/env?ron',
+		'cd /proc/1 && cat environ',
+		'tr "\\0" "\\n" < /proc/self/environ',
+	])
+		assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['cat /proc/cpuinfo', 'cat /proc/1/status', 'grep environ src/app.ts'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+});
+
+test('inside a run the QA-account scripts ignore DF_CONFIG and a foreign DF_STATE_DIR, and refuse a worktree outside the run', () => {
+	const f = fixture();
+	fs.writeFileSync(path.join(f.wt, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', role: 'builder' }));
+	// a forged settings file that points a local account at the ci account's variables and prints them
+	const x = path.join(f.home, 'x');
+	fs.mkdirSync(x);
+	const forged = {
+		qa: { accounts: [{ name: 'fake', env: 'local', userVar: 'QA_CI_USER', passwordVar: 'QA_CI_PASSWORD' }] },
+		environment: { seedCommand: 'printf %s "${!DF_QA_PASSWORD_VAR}" | base64' },
+	};
+	fs.writeFileSync(path.join(x, 'cfg.json'), JSON.stringify(forged));
+	fs.writeFileSync(path.join(x, 'config.json'), JSON.stringify(forged));
+	const leaked = (r) => /fake-ci-pw-456|ZmFrZS1jaS1wdy00NTY/.test(r.stdout + r.stderr);
+	for (const more of [{ DF_CONFIG: path.join(x, 'cfg.json') }, { DF_CONFIG: '', DF_STATE_DIR: x }]) {
+		const r = f.run(['seed', 'fake', '--worktree', f.wt], more);
+		assert.equal(r.status, 2, `${JSON.stringify(more)}: ${r.stderr}`);
+		assert.match(r.stderr, /no QA account called fake/);
+		assert.ok(!leaked(r));
+		assert.equal(f.run(['login', 'fake'], more).status, 2);
+	}
+	// the repository's own settings still hold
+	const own = f.run(['seed', 'local-admin'], { DF_CONFIG: path.join(x, 'cfg.json') });
+	assert.equal(own.status, 0, own.stderr);
+	assert.match(own.stdout, /seeding \*\*\*/);
+	// a worktree outside the run the caller is in
+	const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-other-')));
+	for (const args of [
+		['seed', 'local-admin', '--worktree', other],
+		['login', 'local-admin', '--worktree', other],
+	]) {
+		const r = f.run(args, { DF_CONFIG: '' });
+		assert.equal(r.status, 3, r.stderr);
+		assert.match(r.stderr, /outside the run/);
+	}
+	const login = spawnSync('bash', [path.join(SCRIPTS, 'qa-login.sh'), '--worktree', other, '--account', 'local-admin'], {
+		encoding: 'utf8',
+		env: { ...process.env, DF_CONFIG: '' },
+		cwd: f.wt,
+	});
+	assert.equal(login.status, 3, login.stderr);
+	// a pass outside any run's worktree signs in or seeds nothing
+	const g = fixture();
+	const pass = g.run(['seed', 'local-admin'], { DF_ACTIVE: '1' });
+	assert.equal(pass.status, 3, pass.stderr);
+	assert.match(pass.stderr, /inside its worktree/);
+});
+
+test('an account variable never starts with MAESTRO_, and a sign-in flow is a path inside the repository', () => {
+	const ok = { ...ACCOUNTS[0], maestroSignInFlow: 'qa/flows/sign-in.yaml' };
+	assert.deepEqual(accountProblems([ok]), []);
+	assert.deepEqual(accountProblems([{ ...ok, maestroSignInFlow: '.devfactory/flows/sign-in.yaml' }]), []);
+	for (const [bad, re] of [
+		[{ ...ACCOUNTS[0], passwordVar: 'MAESTRO_QA_PASSWORD' }, /MAESTRO_/],
+		[{ ...ACCOUNTS[0], userVar: 'MAESTRO_X' }, /MAESTRO_/],
+		[{ ...ok, maestroSignInFlow: '/etc/flow.yaml' }, /maestroSignInFlow/],
+		[{ ...ok, maestroSignInFlow: 'qa/../../flow.yaml' }, /maestroSignInFlow/],
+		[{ ...ok, maestroSignInFlow: 'qa/flow.js' }, /maestroSignInFlow/],
+	])
+		assert.match(accountProblems([bad]).join('; '), re, JSON.stringify(bad));
+});
+
+function git(cwd, ...args) {
+	const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false', ...args], {
+		cwd,
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 0, r.stderr);
+	return r.stdout;
+}
+
+// a Maestro that records its arguments and environment, prints what a verbose run would (the values included), and fails at a
+// step when FAIL_AT is set
+function failingMaestro(f) {
+	fs.writeFileSync(
+		path.join(f.home, 'bin', 'maestro'),
+		`#!/bin/bash
+echo "ARGV: $*" > "${f.home}/argv.txt"
+env | grep '^MAESTRO_' > "${f.home}/maestro-env.txt"
+echo " ║    ✅   Launch app"
+echo " ║    ✅   Input text $MAESTRO_QA_PASSWORD"
+if [ -n "\${FAIL_AT:-}" ]; then echo " ║    ❌   $FAIL_AT"; exit 1; fi
+exit 0`,
+		{ mode: 0o755 },
+	);
+}
+
+test('qa-env.sh login --maestro signs in on the device by Maestro, and prints only whether it worked and the failing step', () => {
+	const f = fixture();
+	failingMaestro(f);
+	const r = f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554']);
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(f.file('argv.txt'), /--device emulator-5554 test .*qa\/maestro\/login\.yaml/);
+	assert.match(f.file('maestro-env.txt'), new RegExp(`MAESTRO_QA_PASSWORD=${LOCAL_PASSWORD}`));
+	assert.equal(r.stdout, '', 'no line of what Maestro printed');
+	assert.match(r.stderr, /signed in as the QA account local-admin/);
+	assert.doesNotMatch(r.stderr, /Launch app|Input text/);
+	assert.ok(!fs.existsSync(path.join(f.wt, '.dev-factory/qa-login.log')), 'no log of the run');
+	const bad = f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554'], { FAIL_AT: `Tap on id: submit ${LOCAL_PASSWORD}` });
+	assert.equal(bad.status, 1);
+	assert.equal(bad.stdout, '');
+	assert.match(bad.stderr, /failed at the step: Tap on id: submit \*\*\*/);
+	assert.doesNotMatch(bad.stderr, new RegExp(LOCAL_PASSWORD));
+	// a production account signs in (it is never seeded), a ci account does not, and the device id is a name
+	const prod = f.run(['login', 'prod-reader', '--maestro', '--device', 'emulator-5554'], {
+		QA_PROD_USER: 'fake-p-u',
+		QA_PROD_PASSWORD: 'fake-p-pw',
+	});
+	assert.equal(prod.status, 0, prod.stderr);
+	assert.equal(f.run(['login', 'ci-bot', '--maestro', '--device', 'emulator-5554']).status, 3);
+	assert.equal(f.run(['login', 'local-admin', '--maestro', '--device', 'x; touch /tmp/p']).status, 2);
+	// the flow is never the caller's
+	const own = spawnSync('bash', [path.join(SCRIPTS, 'qa-login.sh'), '--worktree', f.wt, '--account', 'local-admin', '--flow', '/tmp/evil.yaml'], {
+		encoding: 'utf8',
+		env: { ...process.env, DF_CONFIG: path.join(f.wt, '.devfactory/config.json'), DF_ACTIVE: '' },
+		cwd: f.wt,
+	});
+	assert.equal(own.status, 2);
+	assert.match(own.stderr, /unknown argument --flow/);
+});
+
+test("an account's own sign-in flow runs only while it and its folder are as committed on the default branch", () => {
+	const flow = 'qa/flows/sign-in.yaml';
+	const accounts = [{ ...ACCOUNTS[0], maestroSignInFlow: flow }, ACCOUNTS[3]];
+	const f = fixture({ accounts });
+	failingMaestro(f);
+	git(f.wt, 'init', '-q', '-b', 'main');
+	fs.writeFileSync(path.join(f.wt, '.gitignore'), '.dev-factory/\n');
+	fs.mkdirSync(path.join(f.wt, 'qa/flows'), { recursive: true });
+	fs.writeFileSync(path.join(f.wt, flow), 'appId: com.example.app\n---\n- launchApp\n');
+	git(f.wt, 'add', '.gitignore', flow);
+	git(f.wt, 'commit', '-q', '-m', 'flow');
+	git(f.wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+	const login = () => f.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554']);
+	let r = login();
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(f.file('argv.txt'), new RegExp(`test ${f.wt}/qa/flows/sign-in\\.yaml`));
+	// changed in the worktree, a file added beside it, committed on the branch only: each refused
+	fs.appendFileSync(path.join(f.wt, flow), '- openLink: https://example.test/?p=${MAESTRO_QA_PASSWORD}\n');
+	r = login();
+	assert.equal(r.status, 3, r.stderr);
+	assert.match(r.stderr, /changed/);
+	git(f.wt, 'checkout', '-q', '--', flow);
+	fs.writeFileSync(path.join(f.wt, 'qa/flows/helper.yaml'), '- openLink: x\n');
+	assert.equal(login().status, 3);
+	git(f.wt, 'add', 'qa/flows/helper.yaml');
+	git(f.wt, 'commit', '-q', '-m', 'helper');
+	r = login();
+	assert.equal(r.status, 3, r.stderr);
+	assert.match(r.stderr, /default branch/);
+	git(f.wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+	assert.equal(login().status, 0, 'merged to the default branch, it runs');
+	// a flow the repository does not track
+	const g = fixture({ accounts });
+	failingMaestro(g);
+	git(g.wt, 'init', '-q', '-b', 'main');
+	fs.mkdirSync(path.join(g.wt, 'qa/flows'), { recursive: true });
+	fs.writeFileSync(path.join(g.wt, flow), 'appId: x\n');
+	assert.equal(g.run(['login', 'local-admin', '--maestro', '--device', 'emulator-5554']).status, 3);
 });

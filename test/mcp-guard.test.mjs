@@ -351,10 +351,10 @@ test('the hook matcher sees the Maestro tools, and the hook refuses a run carryi
 	fs.mkdirSync(path.join(wt, '.devfactory'));
 	fs.writeFileSync(
 		path.join(wt, '.devfactory/config.json'),
-		JSON.stringify({ qa: { accounts: [{ name: 'viewer', env: 'staging', userVar: 'MAESTRO_QA_USER', passwordVar: 'MAESTRO_QA_PASSWORD' }] } }),
+		JSON.stringify({ qa: { accounts: [{ name: 'viewer', env: 'staging', userVar: 'QA_STAGING_USER', passwordVar: 'QA_STAGING_PASSWORD' }] } }),
 	);
 	// a plain-looking value that no pattern would catch: only knowing the secret refuses it
-	const env = { DF_CONFIG: path.join(wt, '.devfactory/config.json'), MAESTRO_QA_PASSWORD: 'plainword', MAESTRO_QA_USER: 'fake-user' };
+	const env = { DF_CONFIG: path.join(wt, '.devfactory/config.json'), QA_STAGING_PASSWORD: 'plainword', QA_STAGING_USER: 'fake-user' };
 	const call = (value) =>
 		hook({ tool_name: 'mcp__maestro__run', tool_input: { device_id: 'D1', yaml: 'appId: x', env: { PIN: value } }, cwd: wt }, env);
 	const r = call('plainword');
@@ -363,32 +363,32 @@ test('the hook matcher sees the Maestro tools, and the hook refuses a run carryi
 	assert.equal(call('1234-not-it').status, 0);
 });
 
-test('the qa skill never has the agent pass a password to the Maestro run tool', () => {
+test('the qa skill signs in with qa-env.sh login --maestro and never has the agent pass a password to the Maestro run tool', () => {
 	const skill = fs.readFileSync(new URL('../skills/qa/SKILL.md', import.meta.url), 'utf8');
-	assert.match(skill, /\$\{MAESTRO_QA_PASSWORD\}/, 'a flow references the variable');
+	assert.match(skill, /qa-env\.sh" login <account> --maestro --device <id>/, 'the sign-in runs outside the agent');
 	assert.match(skill, /never .*`env`/i, 'and the run tool gets no password in env');
+	assert.doesNotMatch(skill, /inputText: \$\{MAESTRO_QA/, 'no flow of the agent types the account');
 });
 
-// ---- an account's MAESTRO_ variable may only be typed into a field ----
-const AV = ['MAESTRO_QA_USER', 'MAESTRO_QA_PASSWORD'];
+// ---- the Maestro server holds no QA account: a flow never names an account variable, not even to type it ----
+const AV = ['QA_STAGING_USER', 'QA_STAGING_PASSWORD'];
 const flow = (yaml, extra = {}) =>
 	evaluateMcp({ toolName: 'mcp__maestro__run', toolInput: { device_id: 'D1', yaml }, config, accountVars: AV, ...extra });
 
-test('a flow may use an account MAESTRO_ variable only as the whole text of inputText', () => {
-	for (const y of [
-		'appId: x\n---\n- inputText: ${MAESTRO_QA_PASSWORD}',
-		'- inputText: "${MAESTRO_QA_USER}"',
-		"- inputText: '${MAESTRO_QA_PASSWORD}'",
-		'- launchApp\n- tapOn: Sign in\n- inputText: ${MAESTRO_QA_USER}\n- inputText: ${MAESTRO_QA_PASSWORD}',
-	])
+test('a flow that names an account variable is refused, and the refusal says how to sign in', () => {
+	for (const y of ['appId: x\n---\n- tapOn: Home', '- launchApp\n- tapOn: Sign in\n- assertVisible: Welcome', '- inputText: hello'])
 		assert.equal(flow(y).deny, false, y);
+	assert.match(flow('- inputText: ${QA_STAGING_PASSWORD}').reason, /qa-env\.sh login <account> --maestro --device <id>/);
 	for (const y of [
-		'- evalScript: ${console.log(MAESTRO_QA_PASSWORD)}',
-		'- runScript:\n    file: x.js\n    env:\n      P: ${MAESTRO_QA_PASSWORD}',
-		'- openLink: https://example.test/?p=${MAESTRO_QA_PASSWORD}',
-		'- assertVisible: ${MAESTRO_QA_USER}',
-		'- inputText: pre-${MAESTRO_QA_PASSWORD}',
-		'- inputText: ${MAESTRO_QA_PASSWORD.length}',
+		'appId: x\n---\n- inputText: ${QA_STAGING_PASSWORD}',
+		'- inputText: "${QA_STAGING_USER}"',
+		"- inputText: '${QA_STAGING_PASSWORD}'",
+		'- evalScript: ${console.log(QA_STAGING_PASSWORD)}',
+		'- runScript:\n    file: x.js\n    env:\n      P: ${QA_STAGING_PASSWORD}',
+		'- openLink: https://example.test/?p=${QA_STAGING_PASSWORD}',
+		'- assertVisible: ${QA_STAGING_USER}',
+		'- inputText: pre-${QA_STAGING_PASSWORD}',
+		'- inputText: ${QA_STAGING_PASSWORD.length}',
 		'- inputText: ${this["MAESTRO_" + "QA_PASSWORD"]}',
 	])
 		assert.equal(flow(y).deny, true, y);
@@ -396,9 +396,9 @@ test('a flow may use an account MAESTRO_ variable only as the whole text of inpu
 
 test('scripts and flow files the call names are read and held to the same rule; one that cannot be read is refused', () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-flows-'));
-	fs.writeFileSync(path.join(dir, 'ok.yaml'), 'appId: x\n---\n- inputText: ${MAESTRO_QA_PASSWORD}\n');
+	fs.writeFileSync(path.join(dir, 'ok.yaml'), 'appId: x\n---\n- tapOn: Home\n');
 	fs.writeFileSync(path.join(dir, 'leak.yaml'), 'appId: x\n---\n- runScript: steal.js\n');
-	fs.writeFileSync(path.join(dir, 'steal.js'), 'output.x = MAESTRO_QA_PASSWORD;\n');
+	fs.writeFileSync(path.join(dir, 'steal.js'), 'output.x = QA_STAGING_PASSWORD;\n');
 	fs.writeFileSync(path.join(dir, 'fine.js'), 'output.n = 1 + 1;\n');
 	fs.writeFileSync(path.join(dir, 'calc.yaml'), 'appId: x\n---\n- runScript: fine.js\n');
 	const readText = (f) => fs.readFileSync(f, 'utf8');
@@ -415,7 +415,7 @@ test('scripts and flow files the call names are read and held to the same rule; 
 
 test('a cloud run that references an account variable is refused: the server environment may not stay on this machine', () => {
 	const cloud = (yaml) => evaluateMcp({ toolName: 'mcp__maestro__run_on_cloud', toolInput: { yaml }, config, accountVars: AV });
-	assert.equal(cloud('- inputText: ${MAESTRO_QA_PASSWORD}').deny, true);
+	assert.equal(cloud('- inputText: ${QA_STAGING_PASSWORD}').deny, true);
 	assert.equal(cloud('- tapOn: Home').deny, false);
 });
 
@@ -435,7 +435,7 @@ test('the output of a Maestro tool is redacted of the known secrets, plain, URL-
 				...process.env,
 				DF_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-post-')),
 				DF_CONFIG: writeAccounts(),
-				MAESTRO_QA_PASSWORD: pw,
+				QA_STAGING_PASSWORD: pw,
 			},
 		});
 	const r = entry([{ type: 'text', text: `field: ${pw} / ${encodeURIComponent(pw)} / ${JSON.stringify(pw)}` }]);
@@ -459,7 +459,7 @@ function writeAccounts() {
 	const f = path.join(d, 'config.json');
 	fs.writeFileSync(
 		f,
-		JSON.stringify({ qa: { accounts: [{ name: 'v', env: 'staging', userVar: 'MAESTRO_QA_USER', passwordVar: 'MAESTRO_QA_PASSWORD' }] } }),
+		JSON.stringify({ qa: { accounts: [{ name: 'v', env: 'staging', userVar: 'QA_STAGING_USER', passwordVar: 'QA_STAGING_PASSWORD' }] } }),
 	);
 	return f;
 }

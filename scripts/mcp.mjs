@@ -48,7 +48,6 @@ import {
 	userEnabled,
 	writePassConfig,
 } from './mcp-scope.mjs';
-import { maestroVars } from './qa-accounts.mjs';
 import { loadTrackerEnv, machineDir } from './state-env.mjs';
 
 // What callers have always imported from here, and the planning they now also get from here.
@@ -409,7 +408,6 @@ if (isMain(import.meta.url)) {
 			const settings = load(undefined, { from: root });
 			const out = writePassConfig({
 				want: desired(ls(), cat),
-				maestroVars: maestroVars(settings),
 				cat,
 				env: process.env,
 				listing: claudeListing(),

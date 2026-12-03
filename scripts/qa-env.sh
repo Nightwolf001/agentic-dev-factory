@@ -5,30 +5,50 @@
 #
 #   qa-env.sh list                                  names, environments and roles; never a value, and no ci account unless CI is
 #                                                   set outside a factory run
-#   qa-env.sh login NAME [--worktree DIR] [--app-id ID]   sign the account in on the device (scripts/qa-login.sh with --account)
+#   qa-env.sh login NAME [--maestro] [--device ID] [--worktree DIR] [--app-id ID]
+#                                                   sign the account in on the device with the Maestro CLI and a sign-in flow the
+#                                                   factory owns (scripts/qa-login.sh with --account); prints only whether it worked
+#                                                   and the failing step. Production accounts sign in; they are never seeded
 #   qa-env.sh seed NAME [--worktree DIR]            run environment.seedCommand in the worktree with the account's variables in its
 #                                                   environment; a local account on a local stack only (production is read-only)
 #
 # The seed command also gets DF_QA_ACCOUNT (the account's name), DF_QA_USER_VAR and DF_QA_PASSWORD_VAR (the variable NAMES), so
 # one command can serve every account. What it prints passes through a filter that replaces the values with ***.
 #
-# A ci account is refused inside a worktree that holds a run (.dev-factory/run.json), whatever CI and DF_ACTIVE say.
+# A ci account is refused inside a worktree that holds a run (.dev-factory/run.json), whatever CI and DF_ACTIVE say. Called from
+# inside such a worktree, login and seed work on that run only (--worktree inside it) and read the settings as the owner keeps them
+# (qa-accounts.mjs ignores DF_CONFIG there); in a scheduled pass (DF_ACTIVE=1) they run only from inside a run's worktree.
 #
 # Exit codes: 0 ok, 1 the command failed, 2 not set up (unknown account, variable unset, no seed command), 3 refused.
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 cmd="${1:-}"; [ $# -gt 0 ] && shift
-NAME=""; WORKTREE="$(pwd)"; PASS=()
+NAME=""; WORKTREE="$(pwd -P)"; PASS=()
 case "$cmd" in login|seed) NAME="${1:-}"; [ $# -gt 0 ] && shift ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
-    --worktree) WORKTREE="$(cd "${2:-.}" && pwd)"; shift 2 ;;
+    --worktree) WORKTREE="$(cd "${2:-.}" && pwd -P)" || exit 2; shift 2 ;;
     --app-id) PASS+=(--app-id "${2:-}"); shift 2 ;;
+    --device) PASS+=(--device "${2:-}"); shift 2 ;;
+    --maestro) shift ;;
     *) echo "qa-env: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 setup() { echo "qa-env: $*" >&2; exit 2; }
 refuse() { echo "qa-env: $*" >&2; exit 3; }
+
+# the run the caller works in: the nearest folder at or above its own directory that holds .dev-factory/run.json
+run_root() { local d="$1"; while :; do [ -f "$d/.dev-factory/run.json" ] && { printf '%s' "$d"; return 0; }; [ "$d" = / ] && return 1; d="$(dirname "$d")"; done; }
+case "$cmd" in
+  login|seed)
+    ROOT="$(run_root "$(pwd -P)" || true)"
+    if [ -n "$ROOT" ]; then
+      case "$WORKTREE/" in "$ROOT/"*) ;; *) refuse "the worktree $WORKTREE is outside the run this is called from ($ROOT)" ;; esac
+    elif [ "${DF_ACTIVE:-}" = 1 ]; then
+      refuse "a scheduled pass uses the QA accounts only from inside its worktree"
+    fi
+    ;;
+esac
 
 # account NAME -> JSON of its names (qa-accounts.mjs refuses a ci account outside CI with exit 3)
 account() {
@@ -55,7 +75,7 @@ case "$cmd" in
     [ "$env" = local ] || refuse "$NAME is a $env account: seed runs on a local stack only, and the factory never creates accounts on a deployed environment"
     mode="$(node -e 'try{process.stdout.write(String(require(process.argv[1]).mode??""))}catch(e){}' "$WORKTREE/.dev-factory/env.json")"
     [ "$mode" = remote ] && refuse "the worktree's environment is remote: seed runs on a local stack only"
-    SEED="$(node "$SELF_DIR/config.mjs" get environment.seedCommand 2>/dev/null || true)"
+    SEED="$(cd "$WORKTREE" && node "$SELF_DIR/qa-accounts.mjs" setting environment.seedCommand 2>/dev/null || true)"
     [ -n "$SEED" ] || setup "no seed command: set environment.seedCommand"
     USER_VAR="$(field "$json" userVar)"; PASS_VAR="$(field "$json" passwordVar)"
     [ -n "${!USER_VAR:-}" ] && [ -n "${!PASS_VAR:-}" ] || setup "$USER_VAR and $PASS_VAR are not both set in this environment (the state folder's .env.local)"
@@ -72,7 +92,7 @@ case "$cmd" in
     echo "qa-env: seeded the QA account $NAME" >&2
     ;;
   *)
-    echo "usage: qa-env.sh list | login NAME [--worktree DIR] [--app-id ID] | seed NAME [--worktree DIR]" >&2
+    echo "usage: qa-env.sh list | login NAME [--maestro] [--device ID] [--worktree DIR] [--app-id ID] | seed NAME [--worktree DIR]" >&2
     exit 2
     ;;
 esac

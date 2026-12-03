@@ -305,7 +305,6 @@ export function writePassConfig({
 	managed = readManaged(env),
 	repo,
 	source,
-	maestroVars = [],
 } = {}) {
 	const root = repo ?? projectRoot();
 	if (!file) {
@@ -331,11 +330,6 @@ export function writePassConfig({
 		if (mine.has(id)) mcpServers[id] = serverConfig(id, cat, env);
 		else external.push(id);
 	}
-	// The QA accounts a Maestro flow signs in with: their MAESTRO_ variables reach the server's own environment by reference (the
-	// pass loaded .env.local), so a flow reads ${MAESTRO_QA_PASSWORD} and the agent never passes a value. Maestro reads no other prefix.
-	const mvars = maestroVars.filter((v) => typeof v === 'string' && /^MAESTRO_[A-Z0-9_]+$/.test(v));
-	if (mcpServers.maestro && mvars.length)
-		mcpServers.maestro.env = { ...(mcpServers.maestro.env ?? {}), ...Object.fromEntries(mvars.map((v) => [v, `\${${v}:-}`])) };
 	const fromLegacy = legacy.filter((id) => !(id in mcpServers));
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.writeFileSync(file, `${JSON.stringify({ mcpServers }, null, '\t')}\n`);

@@ -841,13 +841,18 @@ function listsByEnv(tokens) {
 }
 
 // Whether ps is asked for the environment of the processes it lists: an e or E option, in the dash form (-E, -eww) or the BSD
-// form (eww, auxeww). The value of a dash option that takes one (-o command, -p 1) is not an option; BSD letters take none. -e (every process) is refused
-// with them: the letter means one thing or the other depending on the ps, so the refusal does not guess.
-const PS_VALUE = new Set(['o', 'O', 'p', 'U', 'u', 'G', 'g', 't', 'M', 'N', 'q']);
+// form (eww, auxeww), wherever it stands (ps -o pid,cmd e). The value of an option that takes one (-o command, -p 1, --sort etime)
+// is not an option; BSD letters take none. -e (every process) is refused with them: the letter means one thing or the other
+// depending on the ps, so the refusal does not guess.
+const PS_VALUE = new Set(['o', 'O', 'p', 'U', 'u', 'G', 'g', 't', 'M', 'N', 'q', 'C', 's']);
 function psShowsEnv(args) {
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
-		const letters = a.startsWith('--') ? '' : a.startsWith('-') ? a.slice(1) : i === 0 && /^[A-Za-z]+$/.test(a) ? a : '';
+		if (a.startsWith('--')) {
+			if (!a.includes('=') && a !== '--' && !(args[i + 1] ?? '-').startsWith('-')) i++;
+			continue;
+		}
+		const letters = a.startsWith('-') ? a.slice(1) : /^[A-Za-z]+$/.test(a) ? a : '';
 		for (let j = 0; j < letters.length; j++) {
 			if (letters[j] === 'e' || letters[j] === 'E') return true;
 			if (a.startsWith('-') && PS_VALUE.has(letters[j])) {
@@ -857,6 +862,96 @@ function psShowsEnv(args) {
 		}
 	}
 	return false;
+}
+
+const PS_WHY =
+	'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets; list processes with ps -Af or ps aux';
+
+// A shell glob (*, ?, [...]) matched against one name, as the shell would match a file name. A pattern that cannot be read is
+// taken to match: the callers refuse on a match.
+export function globMatches(pattern, name) {
+	if (!/[*?[]/.test(pattern)) return pattern === name;
+	let re = '';
+	for (let i = 0; i < pattern.length; i++) {
+		const c = pattern[i];
+		if (c === '*') re += '.*';
+		else if (c === '?') re += '.';
+		else if (c === '[') {
+			const end = pattern.indexOf(']', i + 2);
+			if (end < 0) {
+				re += '\\[';
+				continue;
+			}
+			let cls = pattern.slice(i + 1, end);
+			if (cls.startsWith('!')) cls = `^${cls.slice(1)}`;
+			re += `[${cls.replace(/\\/g, '\\\\')}]`;
+			i = end;
+		} else re += c.replace(/[.+^${}()|\\\]]/g, '\\$&');
+	}
+	try {
+		return new RegExp(`^${re}$`, 's').test(name);
+	} catch {
+		return true;
+	}
+}
+
+// A command as the shell would read its words: quotes and backslashes removed (qa-e"nv".sh is qa-env.sh) and runs of slashes
+// made one (/proc/1//environ).
+const flatWords = (command) =>
+	String(command)
+		.replace(/\\(.)/gs, '$1')
+		.replace(/["']/g, '')
+		.replace(/\/{2,}/g, '/')
+		.split(/[\s;&|()<>`]+/)
+		.filter(Boolean);
+
+// Whether a command reads the environment file of a process: /proc/<pid>/environ (or a task's), however the path is written,
+// globs included, or a bare environ in a command that also goes to /proc.
+function readsProcEnviron(command) {
+	const words = flatWords(command);
+	if (!words.some((w) => /(^|=)\/proc(\/|$)/.test(w))) return false;
+	return words.some((w) => w.split('/').some((c) => c && globMatches(c, 'environ')));
+}
+
+// The scripts that hand out a QA account. A command that reaches one may not change what decides which accounts it offers or
+// what runs with the values (CI, PATH, HOME, the settings), and names it exactly: a glob for its name is refused.
+const ACCOUNT_SCRIPTS = ['qa-env.sh', 'qa-accounts.mjs', 'qa-login.sh', 'e2e-env.sh'];
+const ACCOUNT_RUNNERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'node', 'nodejs', 'source', '.', 'exec']);
+function reachesAccountScript(command) {
+	const words = flatWords(command);
+	return words.some((w, i) => {
+		const name = w.split('/').pop();
+		if (ACCOUNT_SCRIPTS.some((s) => globMatches(name, s)))
+			return name !== 'e2e-env.sh' || words.slice(i + 1).some((a) => /^--remote(=|$)/.test(a));
+		// a script name built from a variable could be any of them
+		return /[$`]/.test(w) && i > 0 && ACCOUNT_RUNNERS.has(words[i - 1].split('/').pop());
+	});
+}
+
+// A segment that runs a QA-account script by a glob, sends one to a worktree outside the run (it reads the settings and the run
+// of the worktree it is given), or runs ps through a word built from a variable.
+function denyAccountScript(inv, ctx, psVars) {
+	const { cmd, args, head } = inv;
+	if (/[$`]/.test(head)) {
+		const name = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(head)?.[1];
+		if ((name && psVars.has(name)) || psShowsEnv(args)) return PS_WHY;
+	}
+	// xargs hands ps options read from its input, which the guard cannot see
+	if (cmd === 'ps' && inv.tokens.some((t) => base(t) === 'xargs')) return PS_WHY;
+	const script = ACCOUNT_RUNNERS.has(cmd) || ['bun', 'deno', 'tsx'].includes(cmd) ? args.find((a) => !a.startsWith('-')) ?? '' : head;
+	const name = script.split('/').pop();
+	if (!ACCOUNT_SCRIPTS.some((s) => globMatches(name, s))) return null;
+	// e2e-env.sh hands out an account only for a remote environment; its other uses have their own rules
+	if (name === 'e2e-env.sh' && !args.some((a) => /^--remote(=|$)/.test(a))) return null;
+	if (/[*?[]/.test(name)) return `name the QA-account scripts exactly (${ACCOUNT_SCRIPTS.join(', ')}): a glob for one is not run`;
+	const at = args.indexOf('--worktree');
+	const wt = at > -1 ? args[at + 1] ?? '' : (args.find((a) => a.startsWith('--worktree=')) ?? '').slice(11);
+	if (wt && ctx.root && !/[$`]/.test(wt)) {
+		const abs = path.posix.resolve(ctx.cwd || ctx.root, wt);
+		if (abs !== ctx.root && !abs.startsWith(`${ctx.root}/`))
+			return `--worktree ${wt} is outside the run's worktree (${ctx.root}): a QA-account script works on its own run`;
+	}
+	return null;
 }
 
 // \b around a variable name: a name inside a longer one (QA_USER in MY_QA_USER_2) is another variable
@@ -870,8 +965,7 @@ function denyCommon(seg, tokens, cmd, vars, ctxRole, accountVars = []) {
 	if (cmd === 'eval') return 'eval is not allowed';
 	// the QA account of a remote environment is in the pass's environment so that qa-login.sh and the cases can use it; a run does not print it
 	if (FACTORY_ROLES.has(ctxRole)) {
-		if (cmd === 'ps' && psShowsEnv(tokens.slice(tokens.findIndex((t) => base(t) === 'ps') + 1)))
-			return 'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets';
+		if (cmd === 'ps' && psShowsEnv(tokens.slice(tokens.findIndex((t) => base(t) === 'ps') + 1))) return PS_WHY;
 		if (/DF_REMOTE_\w*_(USER|PASSWORD)/i.test(seg) || /\/proc\/[\w$]+\/environ/.test(seg))
 			return 'the QA account variables (DF_REMOTE_*) are used by qa-login.sh and by cases through the environment; a command does not name or print them';
 		const named = accountVars.find((v) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && namesVar(seg, v));
@@ -1675,11 +1769,28 @@ function judge(command, ctx) {
 			assigned.some((v) => v.name === name) ||
 			new RegExp(`(^|[\\s;&|(\`])unset\\s[^;&|\\n]*\\b${name}\\b`).test(command) ||
 			new RegExp(`(^|[\\s;&|(\`])env\\s[^;&|\\n]*(-u\\s*|--unset[=\\s])${name}\\b`).test(command);
-		const accountScript = /qa-env\.sh|qa-accounts\.mjs|qa-login\.sh|e2e-env\.sh[^;&|\n]*--remote/.test(command);
-		if (touches('DF_ACTIVE') || (accountScript && touches('CI')))
+		const accountScript = reachesAccountScript(command);
+		const clearsAll = /(^|[\s;&|(`])env\s+(-\w*i\b|--ignore-environment\b|-(\s|$))/.test(command);
+		if (touches('DF_ACTIVE') || (accountScript && (touches('CI') || clearsAll)))
 			return {
 				deny: true,
 				reason: 'dev-factory guard: DF_ACTIVE marks a scheduled pass, and CI decides whether a ci QA account is offered; a run does not set or clear DF_ACTIVE, nor CI for a QA-account script',
+			};
+		// the settings the QA-account scripts read (which accounts exist, what seeding runs) are the owner's, wherever they are found
+		if (touches('DF_CONFIG') || touches('DF_STATE_DIR'))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: DF_CONFIG and DF_STATE_DIR choose the settings and the state folder; a run uses the ones it was started with',
+			};
+		if (accountScript && (touches('PATH') || touches('HOME')))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: a QA-account script runs its programs with the values in their environment, so a run does not change PATH or HOME for it',
+			};
+		if (readsProcEnviron(command))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: the environment of a process (/proc/<pid>/environ) holds the pass secrets; a run does not read it',
 			};
 	}
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
@@ -1689,6 +1800,8 @@ function judge(command, ctx) {
 		for (const { name, value } of assigned)
 			if (name === 'COMPOSE_PROJECT_NAME' && (value === null || /[$`]/.test(value) || value.toLowerCase() !== ownProject(ctx.key)))
 				return { deny: true, reason: `dev-factory guard: ${otherProjectWhy(`COMPOSE_PROJECT_NAME=${value ?? '<read>'}`)}` };
+	// variables this command makes hold ps: `$p -E` runs it all the same
+	const psVars = new Set(assigned.filter((v) => v.value && base(shellUnquote(String(v.value))) === 'ps').map((v) => v.name));
 	// the command's own segments come first (found.own of them), then those nested in substitutions and `sh -c` strings
 	const found = {};
 	const segs = segments(command, 0, found);
@@ -1721,6 +1834,8 @@ function judge(command, ctx) {
 		);
 		if (common) return deny(common);
 		if (FACTORY_ROLES.has(ctx.role)) {
+			const account = denyAccountScript(inv, ctx, psVars);
+			if (account) return deny(account);
 			const config = denyFactoryWrite(inv, st);
 			if (config) return deny(config);
 			const scheduler = denySchedulerTools(inv, st, ctx);

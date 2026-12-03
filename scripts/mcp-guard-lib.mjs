@@ -56,17 +56,20 @@ export function datasetsIn(input) {
 	return [...out];
 }
 
-// Maestro, whoever started it. A flow signs in with `${MAESTRO_QA_PASSWORD}`: the value reaches the server's own environment from
-// .env.local when the factory starts it (Maestro reads MAESTRO_-prefixed variables from its environment), never through the run
-// tool's `env`, which the agent writes and the transcript keeps. So a run (or a cloud run) is refused when an `env` entry holds a
-// known secret (a QA account's value, `secrets`), names an account's variable at all (`accountVars`), or is something the scrub
-// rules find (a password under a password key, a token), and when an inline flow holds a known secret written out.
+// Maestro, whoever started it. The Maestro server holds no QA account: a flow the agent writes runs where any value in the server's
+// environment would be reachable (a script, a link, an expression, a copied text), so the account is signed in before the walk by
+// `qa-env.sh login <account> --maestro --device <id>`, which runs the Maestro CLI on a sign-in flow the factory owns with the values in
+// that one process, and the agent drives the app that is then signed in. What stays here is defence in depth: a run (or a cloud run)
+// is refused when an `env` entry holds a known secret (a QA account's value, `secrets`), names an account's variable at all
+// (`accountVars`), or is something the scrub rules find (a password under a password key, a token), and when an inline flow holds a
+// known secret written out.
 const MAESTRO_RUN = /^mcp__(?:plugin_dev-factory_)?maestro__(run|run_on_cloud)$/i;
+const SIGN_IN =
+	'the Maestro server holds no QA account: sign in first with qa-env.sh login <account> --maestro --device <id>, then drive the signed-in app';
 
-// What a flow may do with an account's MAESTRO_ variable: type it into a field, `- inputText: ${MAESTRO_QA_PASSWORD}` and nothing more.
-// Anywhere else (a script, a link, an assertion, part of a longer text, an expression) the value could be printed, sent or shown, so
-// the flow is refused. A script a flow runs can read the variable without naming it in the flow, so every script is read too and
-// refused when it names a MAESTRO_ variable or reaches the globals by another way. Bounded: at most 200 files of 256 KB.
+// A flow never names an account's variable, not even to type it. A script a flow runs can read a variable without naming it in the
+// flow, so every script is read too and refused when it names one or reaches the globals by another way. Bounded: at most 200
+// files of 256 KB.
 const MAX_FLOW_FILES = 200;
 const MAX_FLOW_BYTES = 256 * 1024;
 const SNEAKY = /MAESTRO|globalThis|\bthis\s*\[|\beval\b|\bFunction\s*\(|\bimport\s*\(|\brequire\s*\(/;
@@ -102,16 +105,14 @@ function flowsOf(input, { cwd, readText, listDir }) {
 	return out;
 }
 
-// -> the reason a flow misuses an account variable, or null. `names` are the accounts' MAESTRO_ variables.
+// -> the reason a flow misuses an account variable, or null. `names` are the accounts' variables.
 function flowMisuse(flow, names, read) {
 	const nameRe = new RegExp(`\\b(${names.join('|')})\\b`);
 	if (flow.script) return SNEAKY.test(flow.text) || nameRe.test(flow.text) ? `${flow.name} is a script that can read a QA account variable` : null;
 	for (const line of flow.text.split('\n')) {
-		const typed = /^\s*-?\s*inputText:\s*(["']?)\$\{([A-Z0-9_]+)\}\1\s*$/.exec(line);
-		if (!(typed && names.includes(typed[2])) && nameRe.test(line))
-			return `${flow.name} uses a QA account variable outside "- inputText: \${NAME}"`;
+		if (nameRe.test(line)) return `${flow.name} names a QA account variable`;
 		for (const m of line.matchAll(/\$\{([^}]*)\}/g))
-			if (!(typed && names.includes(m[1])) && SNEAKY.test(m[1])) return `${flow.name} has an expression that can reach a QA account variable`;
+			if (SNEAKY.test(m[1])) return `${flow.name} has an expression that can reach a QA account variable`;
 		// a script the flow runs, by file: read it, relative to the flow
 		const script = /^\s*-?\s*(?:runScript|file):\s*["']?([^"'\s]+\.js)["']?\s*$/.exec(line);
 		if (script) {
@@ -137,14 +138,11 @@ function maestroRun(tool, input, secrets, accountVars, { cwd = process.cwd(), re
 		const value = String(raw ?? '');
 		const account = accountVars.includes(name);
 		if (account || known.some((s) => value.includes(s)) || scrubFindings(`${name}=${value}`).length)
-			return deny(
-				`env ${name} ${account ? 'is a QA account variable' : 'holds a secret'}; a flow reads the account as \${MAESTRO_...} from the server's own environment, never from the run tool's env`,
-			);
+			return deny(`env ${name} ${account ? 'is a QA account variable' : 'holds a secret'}; ${SIGN_IN}`);
 	}
 	for (const k of ['yaml', 'flow', 'flows'])
-		if (typeof input?.[k] === 'string' && known.some((s) => input[k].includes(s)))
-			return deny(`the inline flow holds a secret; reference the account's MAESTRO_ variable instead`);
-	const names = accountVars.filter((v) => /^MAESTRO_[A-Z0-9_]+$/.test(v));
+		if (typeof input?.[k] === 'string' && known.some((s) => input[k].includes(s))) return deny(`the inline flow holds a secret; ${SIGN_IN}`);
+	const names = accountVars.filter((v) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v));
 	if (!names.length) return { deny: false };
 	let flows;
 	try {
@@ -158,7 +156,7 @@ function maestroRun(tool, input, secrets, accountVars, { cwd = process.cwd(), re
 		return deny('a cloud run cannot use a QA account variable: it would leave this machine; sign in on a local device');
 	for (const f of flows) {
 		const why = flowMisuse(f, names, readText);
-		if (why) return deny(`${why}; a flow only types the account into a field, as - inputText: \${${names[0]}}`);
+		if (why) return deny(`${why}; ${SIGN_IN}`);
 	}
 	return { deny: false };
 }
