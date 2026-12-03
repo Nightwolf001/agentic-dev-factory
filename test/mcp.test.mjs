@@ -396,7 +396,7 @@ const L = (user = {}, project = {}) => [
 const servers = (map) => ({ mcp: { servers: map } });
 const brief = (list) => list.map((w) => `${w.id}@${w.scope}`).sort();
 const state = () => fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-state-'));
-const noManaged = () => ({ mcp: { user: [], local: {} }, plugins: { user: [], local: {} } });
+const noManaged = () => ({ mcp: { user: [], local: {}, records: { user: {}, local: {} } }, plugins: { user: [], local: {} } });
 
 // A stand-in for `claude`: logs its arguments (and where it ran), and exits 1 for a server named in DF_FAKE_FAIL.
 function fakeClaude() {
@@ -585,6 +585,118 @@ test('applySync records only commands that succeeded, runs local-scope commands 
 	applySync({ add: [], remove: [{ id: 'context7', scope: 'user' }], skip: [] }, { repo, env });
 	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.user, []);
 	assert.equal(managedFile({ DF_STATE_DIR: stateDirectory }), path.join(stateDirectory, 'managed.json'));
+});
+
+// ---- managed.json keeps each added server's entry, as a record and a hash ----
+
+// A Claude config folder of the test's own: user-scope servers in .mcpServers, local ones under .projects[<repo>].mcpServers.
+function claudeConfig({ user = {}, local = {} } = {}) {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-claude-config-'));
+	const projects = Object.fromEntries(Object.entries(local).map(([repo, mcpServers]) => [repo, { mcpServers }]));
+	fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ mcpServers: user, projects }));
+	return dir;
+}
+// What Claude holds after `claude mcp add-json`: the entry with its type and an empty env filled in.
+const asClaudeHolds = (config) => (config.url ? { type: 'http', ...config } : { type: 'stdio', env: {}, ...config });
+
+test('applySync records each server it adds as id, scope, command, args, variable names and a hash, never a value', () => {
+	const fake = fakeClaude();
+	const env = { ...fake.env, DF_STATE_DIR: state(), CLAUDE_CONFIG_DIR: claudeConfig() };
+	applySync({ add: [{ id: 'context7', scope: 'user' }], remove: [], skip: [] }, { repo: os.tmpdir(), env });
+	const disk = JSON.parse(fs.readFileSync(managedFile(env), 'utf8'));
+	const rec = disk.mcp.user[0];
+	assert.deepEqual(Object.keys(rec).sort(), ['args', 'command', 'envNames', 'hash', 'id', 'scope']);
+	assert.equal(rec.id, 'context7');
+	assert.equal(rec.scope, 'user');
+	assert.equal(rec.command, 'npx');
+	assert.deepEqual(rec.args, catalog().context7.config.args);
+	assert.deepEqual(rec.envNames, ['CONTEXT7_API_KEY']);
+	assert.match(rec.hash, /^[0-9a-f]{64}$/);
+	assert.doesNotMatch(JSON.stringify(disk), /\$\{/, 'no variable value or reference is copied into the record');
+	assert.deepEqual(readManaged(env).mcp.user, ['context7'], 'readers still see the ids');
+});
+
+test('applySync removes an added server only while its entry is as the factory wrote it', () => {
+	const fake = fakeClaude();
+	const cfg = catalog().context7.config;
+	const stateDirectory = state();
+	const remove = { add: [], remove: [{ id: 'context7', scope: 'user' }], skip: [] };
+	const add = { add: [{ id: 'context7', scope: 'user' }], remove: [], skip: [] };
+	// unchanged (Claude's own type and empty env do not count as a change): removed
+	let env = { ...fake.env, DF_STATE_DIR: stateDirectory, CLAUDE_CONFIG_DIR: claudeConfig({ user: { context7: asClaudeHolds(cfg) } }) };
+	applySync(add, { repo: os.tmpdir(), env });
+	let r = applySync(remove, { repo: os.tmpdir(), env });
+	assert.deepEqual(r.done, [{ id: 'context7', scope: 'user', action: 'remove' }]);
+	assert.deepEqual(fake.calls().at(-1).args, ['mcp', 'remove', '-s', 'user', 'context7']);
+	// a person changed its arguments: not removed, what changed is named (never a value), and how to remove it by hand
+	applySync(add, { repo: os.tmpdir(), env });
+	env = {
+		...env,
+		CLAUDE_CONFIG_DIR: claudeConfig({ user: { context7: asClaudeHolds({ ...cfg, args: [...cfg.args, '--port', '9'], env: { X: 'secret' } }) } }),
+	};
+	const before = fake.calls().length;
+	r = applySync(remove, { repo: os.tmpdir(), env });
+	assert.equal(fake.calls().length, before, 'claude mcp remove was not run');
+	assert.deepEqual(r.done, []);
+	assert.equal(r.kept.length, 1);
+	assert.deepEqual(r.kept[0].changed, ['args', 'env']);
+	assert.equal(r.kept[0].how, 'claude mcp remove -s user context7');
+	assert.doesNotMatch(JSON.stringify(r), /secret/);
+	assert.deepEqual(readManaged(env).mcp.user, [], 'a server a person changed is theirs from now on');
+	// gone already: the removal goes ahead and the record is dropped
+	applySync(add, { repo: os.tmpdir(), env });
+	env = { ...env, CLAUDE_CONFIG_DIR: claudeConfig() };
+	r = applySync(remove, { repo: os.tmpdir(), env });
+	assert.equal(r.done.length, 1);
+	assert.deepEqual(readManaged(env).mcp.user, []);
+});
+
+test('an id list from an older managed.json is read as records with no hash, removed only while it matches the catalog', () => {
+	const fake = fakeClaude();
+	const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-repo-')));
+	const stateDirectory = state();
+	fs.writeFileSync(
+		path.join(stateDirectory, 'managed.json'),
+		JSON.stringify({ mcp: { user: ['context7', 'playwright'], local: { [repo]: ['21st'] } }, plugins: { user: [], local: {} } }),
+	);
+	const cat = catalog();
+	const env = {
+		...fake.env,
+		DF_STATE_DIR: stateDirectory,
+		CLAUDE_CONFIG_DIR: claudeConfig({
+			user: { context7: asClaudeHolds(cat.context7.config), playwright: asClaudeHolds({ ...cat.playwright.config, args: ['-y', 'my-own'] }) },
+			local: { [repo]: { '21st': asClaudeHolds(cat['21st'].config) } },
+		}),
+	};
+	const m = readManaged(env);
+	assert.deepEqual(m.mcp.user, ['context7', 'playwright']);
+	assert.deepEqual(m.mcp.local[repo], ['21st']);
+	const r = applySync(
+		{
+			add: [],
+			remove: [
+				{ id: 'context7', scope: 'user' },
+				{ id: 'playwright', scope: 'user' },
+				{ id: '21st', scope: 'project' },
+			],
+			skip: [],
+		},
+		{ repo, env },
+	);
+	assert.deepEqual(
+		r.done.map((d) => d.id),
+		['context7', '21st'],
+	);
+	assert.deepEqual(
+		r.kept.map((k) => [k.id, k.changed]),
+		[['playwright', ['args']]],
+	);
+	assert.match(r.kept[0].why, /not the catalog's entry/);
+	// the next write is in the new shape
+	const disk = JSON.parse(fs.readFileSync(managedFile(env), 'utf8'));
+	assert.deepEqual(disk.mcp, { user: [], local: { [repo]: [] } });
+	applySync({ add: [{ id: 'context7', scope: 'user' }], remove: [], skip: [] }, { repo, env });
+	assert.equal(typeof JSON.parse(fs.readFileSync(managedFile(env), 'utf8')).mcp.user[0], 'object');
 });
 
 test('applySync refuses the jira server until the launcher exists, and gives Claude the absolute launcher path', () => {
@@ -926,16 +1038,16 @@ test('CLI: enable records the server in the layer of its scope, removes it from 
 		.map((c) => c.args.slice(2, 5).join(' '));
 	assert.ok(added.includes('-s local sentry') && added.includes('-s user context7'), added.join('|'));
 	assert.ok(added.includes('-s user playwright'), 'the required server is applied too');
-	assert.deepEqual(read(path.join(stateDirectory, 'managed.json')).mcp.user.sort(), ['context7', 'playwright']);
+	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.user.sort(), ['context7', 'playwright']);
 	// moving a server changes layers: the other layer loses the key
 	assert.equal(run('enable', 'sentry', '--user').status, 0);
 	assert.deepEqual(read(path.join(stateDirectory, 'config.json')).mcp.servers, { context7: true, sentry: true });
 	assert.equal(read(path.join(repo, '.devfactory', 'config.json')).mcp?.servers?.sentry, undefined);
-	const managed = read(path.join(stateDirectory, 'managed.json')).mcp;
+	const managed = readManaged({ DF_STATE_DIR: stateDirectory }).mcp;
 	assert.ok(managed.user.includes('sentry') && !(managed.local[repo] ?? []).includes('sentry'));
 	// disabling turns it off in Claude too, but only what the factory added
 	assert.equal(run('disable', 'sentry').status, 0);
-	assert.ok(!read(path.join(stateDirectory, 'managed.json')).mcp.user.includes('sentry'));
+	assert.ok(!readManaged({ DF_STATE_DIR: stateDirectory }).mcp.user.includes('sentry'));
 	assert.ok(
 		fake.calls().some((c) => c.args.join(' ') === 'mcp remove -s user sentry'),
 		'removed from Claude',
@@ -1094,7 +1206,7 @@ test('CLI: from a linked worktree the local scope is the main checkout’s', () 
 	const local = fake.calls().find((c) => c.args.join(' ').startsWith('mcp add-json -s local sentry'));
 	assert.ok(local, 'sentry was added at local scope');
 	assert.equal(fs.realpathSync(local.cwd), repo, 'claude ran in the main checkout');
-	assert.deepEqual(read(path.join(stateDirectory, 'managed.json')).mcp.local[repo], ['sentry']);
+	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.local[repo], ['sentry']);
 	assert.equal(run('sync', '--dry-run').status, 0);
 });
 
@@ -1128,7 +1240,7 @@ test('CLI: from a linked worktree the settings are read from the main checkout, 
 		[],
 		'nothing was removed',
 	);
-	assert.deepEqual(read(path.join(stateDirectory, 'managed.json')).mcp.local[repo], ['sentry']);
+	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.local[repo], ['sentry']);
 	// the pass config is wanted from the same settings
 	const out = fromWorktree('write-config');
 	assert.equal(out.status, 0, out.stderr);

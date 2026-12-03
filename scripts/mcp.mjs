@@ -343,7 +343,12 @@ export function runSync({ dry = false, root } = {}) {
 	for (const s of plan.add) console.log(`add     ${s.id.padEnd(20)} (${WHERE[s.scope]})`);
 	for (const s of plan.skip) console.log(`skip    ${s.id.padEnd(20)} ${s.reason}`);
 	if (dry) return;
-	const { failed } = applySync(plan, { repo, env: process.env, cat });
+	const { failed, kept } = applySync(plan, { repo, env: process.env, cat });
+	// a server a person changed after the factory added it is theirs now: left in place, with what changed and how to remove it
+	for (const k of kept)
+		console.log(
+			`kept    ${k.id.padEnd(20)} (${WHERE[k.scope]}): ${k.why}${k.changed.length ? `; changed: ${k.changed.join(', ')}` : ''}. To remove it yourself: ${k.how}`,
+		);
 	for (const f of failed) console.error(`FAILED ${f.action} ${f.id} (${WHERE[f.scope]}): ${f.error}`);
 	if (failed.length) process.exitCode = 1;
 }

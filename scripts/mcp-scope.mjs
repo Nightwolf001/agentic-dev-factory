@@ -10,9 +10,11 @@
 //   planLegacyMigration     which entries of an old .mcp.json are the catalog's own
 //
 // Ownership: managed.json records the servers the factory added, per scope (and per repository for the local scope). Only
-// those are ever removed. A server Claude has from elsewhere (a hand-made user entry, a claude.ai connector) is used as it is.
+// those are ever removed, and only while Claude still holds them as the factory wrote them (the record's hash). A server Claude has from elsewhere (a hand-made user entry, a claude.ai connector) is used as it is.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -109,6 +111,87 @@ export const managedFile = (env = process.env) => path.join(machineDir(env), 'ma
 
 const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
 
+// ---- the record of an added MCP server: { id, scope, command, args, envNames, hash } (url in place of command for a remote one) ----
+// The record keeps what the factory wrote, never a value: variable names only. The hash is a sha256 of the canonical entry, so a
+// later change by a person is seen before a removal. An older managed.json listed ids only: such an entry is read as { id, scope }.
+
+// The entry as Claude holds it, with the defaults Claude fills in (type, an empty env or headers), keys sorted, so the entry the
+// factory wrote and the one Claude stored compare equal.
+export function canonicalEntry(config) {
+	if (!isObject(config)) return null;
+	const out = { ...config };
+	out.type ??= out.url ? 'http' : 'stdio';
+	if (out.command !== undefined) {
+		out.args ??= [];
+		out.env ??= {};
+	}
+	if (out.url !== undefined) out.headers ??= {};
+	const sort = (v) =>
+		Array.isArray(v)
+			? v.map(sort)
+			: isObject(v)
+				? Object.fromEntries(
+						Object.keys(v)
+							.sort()
+							.map((k) => [k, sort(v[k])]),
+					)
+				: v;
+	return sort(out);
+}
+
+export const entryHash = (config) =>
+	createHash('sha256')
+		.update(JSON.stringify(canonicalEntry(config)))
+		.digest('hex');
+
+export function serverRecord(id, scope, config) {
+	const rec = { id, scope };
+	if (config.url !== undefined) rec.url = config.url;
+	if (config.command !== undefined) {
+		rec.command = config.command;
+		rec.args = Array.isArray(config.args) ? [...config.args] : [];
+	}
+	rec.envNames = Object.keys(isObject(config.env) ? config.env : {});
+	rec.hash = entryHash(config);
+	return rec;
+}
+
+// The top-level fields in which two entries differ, by name only: a value can be a secret.
+export function changedFields(a, b) {
+	const x = canonicalEntry(a) ?? {};
+	const y = canonicalEntry(b) ?? {};
+	return [...new Set([...Object.keys(x), ...Object.keys(y)])].filter((k) => !isDeepStrictEqual(x[k], y[k])).sort();
+}
+
+// Claude's own config file (read, never written): $CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json.
+export const claudeConfigFile = (env = process.env) =>
+	env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(env.HOME || os.homedir(), '.claude.json');
+
+// The entry Claude holds for `id` at `scope` ('user', or 'project' for the local scope of `repo`): the object, null when Claude has
+// none there, undefined when the file cannot be read.
+export function claudeEntry(id, scope, repo, env = process.env) {
+	let doc;
+	try {
+		doc = JSON.parse(fs.readFileSync(claudeConfigFile(env), 'utf8'));
+	} catch {
+		return undefined;
+	}
+	if (scope === 'user') return doc?.mcpServers?.[id] ?? null;
+	for (const key of [repoKey(repo), repo && path.resolve(repo)]) {
+		const e = key ? doc?.projects?.[key]?.mcpServers?.[id] : undefined;
+		if (e) return e;
+	}
+	return null;
+}
+
+const recordOf = (item, scope) => {
+	if (typeof item === 'string') return { id: item, scope };
+	if (!isObject(item) || typeof item.id !== 'string') return null;
+	const rec = { ...item, scope };
+	if (typeof rec.hash !== 'string' || !/^[0-9a-f]{64}$/.test(rec.hash)) delete rec.hash;
+	return rec;
+};
+
 // A missing file claims nothing. One that is not JSON claims nothing either, but it is kept as managed.json.bad and said so,
 // because the next write would replace the record of what the factory added.
 export function readManaged(env = process.env) {
@@ -138,7 +221,22 @@ export function readManaged(env = process.env) {
 	for (const kind of ['mcp', 'plugins']) {
 		const part = isObject(raw?.[kind]) ? raw[kind] : {};
 		const local = isObject(part.local) ? part.local : {};
-		out[kind] = { user: names(part.user), local: Object.fromEntries(Object.entries(local).map(([repo, ids]) => [repo, names(ids)])) };
+		if (kind === 'plugins') {
+			out[kind] = { user: names(part.user), local: Object.fromEntries(Object.entries(local).map(([repo, ids]) => [repo, names(ids)])) };
+			continue;
+		}
+		// the ids, as every reader uses them, and beside them the records (an id from an older file is a record with no hash)
+		const recs = (list, scope) => (Array.isArray(list) ? list.map((x) => recordOf(x, scope)).filter(Boolean) : []);
+		const user = recs(part.user, 'user');
+		const locals = Object.entries(local).map(([repo, list]) => [repo, recs(list, 'project')]);
+		out.mcp = {
+			user: user.map((r) => r.id),
+			local: Object.fromEntries(locals.map(([repo, list]) => [repo, list.map((r) => r.id)])),
+			records: {
+				user: Object.fromEntries(user.map((r) => [r.id, r])),
+				local: Object.fromEntries(locals.map(([repo, list]) => [repo, Object.fromEntries(list.map((r) => [r.id, r]))])),
+			},
+		};
 	}
 	// plugins the factory disabled at a repository's local scope: { [repoRealPath]: [ids] }. Present only when something is recorded.
 	const disabled = isObject(raw?.plugins?.disabled) ? raw.plugins.disabled : {};
@@ -150,11 +248,22 @@ export function readManaged(env = process.env) {
 }
 
 // Written beside the file and renamed over it, so a reader never sees half of it.
+// The MCP part is written as records: each id in the lists with its record, or { id, scope } when it has none.
 export function writeManaged(env, data) {
 	const file = managedFile(env);
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, `${JSON.stringify(data, null, '\t')}\n`);
+	const mcp = data?.mcp ?? { user: [], local: {} };
+	const records = mcp.records ?? { user: {}, local: {} };
+	const asRecords = (ids, scope, known = {}) => names(ids).map((id) => recordOf(known[id] ?? id, scope));
+	const out = {
+		...data,
+		mcp: {
+			user: asRecords(mcp.user, 'user', records.user),
+			local: Object.fromEntries(Object.entries(mcp.local ?? {}).map(([repo, ids]) => [repo, asRecords(ids, 'project', records.local?.[repo])])),
+		},
+	};
+	fs.writeFileSync(tmp, `${JSON.stringify(out, null, '\t')}\n`);
 	fs.renameSync(tmp, file);
 }
 
@@ -240,7 +349,15 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 	const childEnv = { ...process.env, ...env };
 	const done = [];
 	const failed = [];
+	const kept = [];
 	const listOf = (scope) => (scope === 'user' ? managed.mcp.user : (managed.mcp.local[key] ??= []));
+	managed.mcp.records ??= { user: {}, local: {} };
+	const recordsOf = (scope) => (scope === 'user' ? managed.mcp.records.user : (managed.mcp.records.local[key] ??= {}));
+	const forget = (id, scope) => {
+		const list = listOf(scope);
+		list.splice(0, list.length, ...list.filter((x) => x !== id));
+		delete recordsOf(scope)[id];
+	};
 	const steps = [...plan.remove.map((s) => ({ ...s, action: 'remove' })), ...plan.add.map((s) => ({ ...s, action: 'add' }))];
 	for (const step of steps) {
 		const { id, scope, action } = step;
@@ -248,6 +365,32 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 		if (scope === 'project' && !key) {
 			fail('the project scope needs a repository');
 			continue;
+		}
+		if (action === 'remove') {
+			// only an entry still as the factory wrote it is removed: one a person changed is theirs from now on, and is left with a
+			// note. The comparison is with the recorded hash, or, for a record from an older file with none, with the catalog's entry.
+			// An entry Claude no longer has, or a config file that cannot be read, leaves the removal to `claude mcp remove`.
+			const current = claudeEntry(id, scope, repo, childEnv);
+			const rec = recordsOf(scope)[id];
+			if (current) {
+				let why = null;
+				let changed = [];
+				if (rec?.hash) {
+					if (entryHash(current) !== rec.hash) {
+						why = 'it was changed after dev-factory added it';
+						changed = cat[id]?.config ? changedFields(serverConfig(id, cat, env), current) : [];
+					}
+				} else {
+					const expected = cat[id]?.config ? serverConfig(id, cat, env) : null;
+					changed = expected ? changedFields(expected, current) : ['command'];
+					if (changed.length) why = "it is not the catalog's entry (recorded by an older dev-factory, without a hash)";
+				}
+				if (why) {
+					forget(id, scope);
+					kept.push({ id, scope, why, changed, how: `claude mcp remove -s ${claudeScope(scope)} ${id}` });
+					continue;
+				}
+			}
 		}
 		if (action === 'add' && cat[id]?.config && LAUNCHER_REF.test(String(cat[id].config.command)) && !fs.existsSync(launcherPath(env))) {
 			fail(`dev-factory install --apply first: the ${id} server runs through the launcher`);
@@ -273,12 +416,15 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 			}
 		}
 		const list = listOf(scope);
-		if (action === 'add' && !list.includes(id)) list.push(id);
-		if (action === 'remove') list.splice(0, list.length, ...list.filter((x) => x !== id));
+		if (action === 'add') {
+			if (!list.includes(id)) list.push(id);
+			recordsOf(scope)[id] = serverRecord(id, scope, serverConfig(id, cat, env));
+		}
+		if (action === 'remove') forget(id, scope);
 		done.push({ id, scope, action });
 	}
-	if (done.length) writeManaged(env, managed);
-	return { done, failed };
+	if (done.length || kept.length) writeManaged(env, managed);
+	return { done, failed, kept };
 }
 
 // ---- the scheduled pass ----

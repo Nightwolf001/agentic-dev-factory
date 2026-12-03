@@ -401,7 +401,12 @@ test('install --apply syncs the MCP servers after it writes the launcher, so a j
 	const jira = adds().find((l) => / -s user jira /.test(l));
 	assert.ok(jira, adds().join('\n'));
 	assert.ok(jira.includes(path.join(f.home, 'state/bin/dev-factory')), 'through the launcher install just wrote');
-	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home, 'state/managed.json'), 'utf8')).mcp.user.sort(), ['jira', 'playwright']);
+	assert.deepEqual(
+		JSON.parse(fs.readFileSync(path.join(f.home, 'state/managed.json'), 'utf8'))
+			.mcp.user.map((r) => r.id)
+			.sort(),
+		['jira', 'playwright'],
+	);
 });
 
 test('install outside a repository is a machine-only setup: launcher, env file and plugins, no scheduler', () => {
