@@ -317,6 +317,119 @@ test('notion: without a project the query has no Project clause, so a database w
 	assert.equal(JSON.stringify(filter).includes('Project'), false);
 });
 
+// a fake Notion API for one database: the pages it holds, each page's comments in pages of `per`, and a status per path to fail
+function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {} } = {}) {
+	const calls = [];
+	const fetchImpl = async (url, init = {}) => {
+		const u = new URL(url);
+		const body = init.body ? JSON.parse(init.body) : undefined;
+		calls.push({ method: init.method, path: u.pathname, search: u.search, body });
+		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j });
+		if (fail[u.pathname]) return respond({}, fail[u.pathname]);
+		if (u.pathname === '/v1/databases/db1') return respond({ properties: { Status: { type: 'status' } } });
+		if (u.pathname === '/v1/databases/db1/query') {
+			const n = body?.filter?.unique_id?.equals;
+			return respond({ results: n === undefined ? pages : pages.filter((p) => p.properties.ID.unique_id.number === n) });
+		}
+		if (u.pathname.startsWith('/v1/users/')) {
+			const who = users[u.pathname.slice('/v1/users/'.length)];
+			return who ? respond(who) : respond({}, 404);
+		}
+		if (u.pathname === '/v1/comments') {
+			const all = comments[u.searchParams.get('block_id')] ?? [];
+			const start = Number(u.searchParams.get('start_cursor') ?? 0);
+			const next = start + per < all.length ? String(start + per) : null;
+			return respond({ results: all.slice(start, start + per), has_more: next !== null, next_cursor: next });
+		}
+		throw new Error(`unexpected ${url}`);
+	};
+	return { fetchImpl, calls };
+}
+const notionPage = (id, n, extra = {}) => ({
+	id,
+	last_edited_time: '2026-10-15T10:00:00Z',
+	created_by: { object: 'user', id: 'u-creator' },
+	properties: {
+		Name: { title: [{ plain_text: `Task ${n}` }] },
+		Status: { status: { name: 'Ready' } },
+		Tags: { multi_select: [{ name: 'dev-factory' }] },
+		ID: { unique_id: { prefix: 'TASK', number: n } },
+		...extra,
+	},
+});
+const notionComment = (id, at, text, author = 'u-person') => ({
+	id,
+	created_time: at,
+	created_by: { object: 'user', id: author },
+	rich_text: [{ plain_text: text.slice(0, 3) }, { plain_text: text.slice(3) }],
+});
+const notionCfg = () => cfgFor({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1' } } });
+
+test('notion comments are read oldest first across pages', async () => {
+	const { fetchImpl, calls } = notionApi({
+		pages: [notionPage('p1', 1), notionPage('p7', 7)],
+		comments: {
+			p7: [
+				notionComment('c1', '2026-10-15T10:00:00.000Z', '[dev-factory] phase: claim started', 'u-bot'),
+				notionComment('c3', '2026-10-15T12:00:00.000Z', 'Use CSV'),
+				notionComment('c2', '2026-10-15T11:00:00.000Z', 'Which format?'),
+			],
+		},
+	});
+	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
+	const got = await src.comments('TASK-7');
+	assert.deepEqual(got, [
+		{ id: 'c1', author: 'u-bot', created: '2026-10-15T10:00:00.000Z', body: '[dev-factory] phase: claim started' },
+		{ id: 'c2', author: 'u-person', created: '2026-10-15T11:00:00.000Z', body: 'Which format?' },
+		{ id: 'c3', author: 'u-person', created: '2026-10-15T12:00:00.000Z', body: 'Use CSV' },
+	]);
+	const query = calls.find((c) => c.path === '/v1/databases/db1/query');
+	assert.deepEqual(query.body.filter, { property: 'ID', unique_id: { equals: 7 } });
+	const reads = calls.filter((c) => c.path === '/v1/comments');
+	assert.equal(reads.length, 2, 'the second page is read through start_cursor');
+	assert.match(reads[0].search, /block_id=p7/);
+	assert.match(reads[1].search, /start_cursor=2/);
+});
+
+test("notion people returns the assignee and the page's creator", async () => {
+	const assigned = notionPage('p1', 1, {
+		Assignee: {
+			people: [
+				{ id: 'u-jane', name: 'Jane' },
+				{ id: 'u-omar', name: 'Omar' },
+			],
+		},
+	});
+	// a page's created_by carries an id only: the name is looked up, and kept null when the lookup fails
+	const api = notionApi({ pages: [assigned, notionPage('p2', 2)], users: { 'u-creator': { object: 'user', id: 'u-creator', name: 'Cora' } } });
+	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl: api.fetchImpl });
+	assert.deepEqual(await src.people('TASK-1'), { assignee: { id: 'u-jane', name: 'Jane' }, reporter: { id: 'u-creator', name: 'Cora' } });
+	assert.equal(api.calls.filter((c) => c.path.startsWith('/v1/users/')).length, 1, 'a person whose name the page gives is not looked up');
+	assert.deepEqual(await src.people('TASK-2'), { assignee: null, reporter: { id: 'u-creator', name: 'Cora' } }, 'no Assignee property');
+	const { fetchImpl } = notionApi({ pages: [notionPage('p2', 2)] });
+	const blind = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
+	assert.deepEqual(await blind.people('TASK-2'), { assignee: null, reporter: { id: 'u-creator', name: null } }, 'a lookup refused keeps the id');
+	assert.equal(load().sources.notion.properties.assignee, 'Assignee');
+});
+
+test('a key with no page throws', async () => {
+	const { fetchImpl } = notionApi({ pages: [notionPage('p1', 1)] });
+	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
+	await assert.rejects(src.comments('TASK-9'), /no Notion page for TASK-9/);
+	await assert.rejects(src.people('TASK-9'), /no Notion page for TASK-9/);
+	await assert.rejects(src.comments('not a key'), /no Notion page for not a key/);
+	await assert.rejects(src.comments('APP-1'), /no Notion page for APP-1/, 'the number matches but the ID prefix does not');
+	const bare = notionPage('p4', 4, { ID: { unique_id: { prefix: null, number: 4 } } });
+	const plain = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl: notionApi({ pages: [bare] }).fetchImpl });
+	assert.deepEqual(await plain.comments('TASK-4'), [], 'a unique ID without a prefix matches any key prefix');
+});
+
+test('a 403 on comments throws, which the frontier reads as no evidence', async () => {
+	const { fetchImpl } = notionApi({ pages: [notionPage('p1', 1)], fail: { '/v1/comments': 403 } });
+	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
+	await assert.rejects(src.comments('TASK-1'), /notion GET \/comments.* 403/);
+});
+
 // ---- choosing a source ----
 
 test('makeSource picks the configured source; tokens are required only where a script must call an API', () => {

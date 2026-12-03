@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { ENV_OVERRIDES } from '../scripts/config.mjs';
-import { optionCatalog } from '../scripts/settings-lib.mjs';
+import { editText, optionCatalog } from '../scripts/settings-lib.mjs';
 
 const read = (f) => fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8');
 const config = JSON.parse(read('config.json'));
@@ -136,4 +136,32 @@ test('autoMerge.allowDecisions is a project boolean in Git and pull requests, of
 	assert.equal(o.title, 'Auto-merge PRs that carry agent decisions');
 	assert.equal(o.scopeHint, 'project');
 	assert.equal(dig(config, 'autoMerge.allowDecisions'), false);
+});
+
+test('coverage.lcovPath is a list, and an older string value is still shown for editing', () => {
+	assert.equal(catalog.options['coverage.lcovPath'].type, 'list');
+	assert.deepEqual(dig(config, 'coverage.lcovPath'), ['coverage/lcov.info']);
+	assert.equal(editText({ id: 'coverage.lcovPath', type: 'list', value: 'coverage/lcov.info' }), 'coverage/lcov.info');
+	assert.equal(editText({ id: 'coverage.lcovPath', type: 'list', value: ['a/lcov.info', 'b/*.info'] }), 'a/lcov.info, b/*.info');
+});
+
+test('report.publish and report.command are project strings in Review and QA', () => {
+	for (const [key, title] of [
+		['report.publish', 'Where the QA report is published'],
+		['report.command', 'Report publish command'],
+	]) {
+		const o = catalog.options[key];
+		assert.ok(o, `${key} in settings/options.json`);
+		assert.equal(o.group, 'Review and QA');
+		assert.equal(o.type, 'string');
+		assert.equal(o.title, title);
+		assert.equal(o.scopeHint, 'project');
+	}
+	assert.equal(dig(config, 'report.publish'), 'pr-comment');
+	assert.equal(dig(config, 'report.command'), null);
+	const env = catalog.options['report.commandEnv'];
+	assert.equal(env?.type, 'list');
+	assert.equal(env.group, 'Review and QA');
+	assert.equal(env.scopeHint, 'project');
+	assert.deepEqual(dig(config, 'report.commandEnv'), []);
 });

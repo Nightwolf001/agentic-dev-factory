@@ -1,6 +1,6 @@
 // Writes the factory's comments for people, and reads replies back. See scripts/comment-lib.mjs for the shape.
 //
-//   comment.mjs compose --kind phase|question|factory|decision|summary|coverage|evidence --text TEXT [--detail TEXT]
+//   comment.mjs compose --kind phase|question|factory|decision|summary|coverage|evidence|report --text TEXT [--detail TEXT]
 //                       [--ask TEXT | --ask-file F] [--progress-file F]     a block's decision (a file keeps it away from any shell),
 //                                                                            and the lines under Done so far
 //                       [--assignee TAG] [--reporter TAG] [--format text]   prints the comment
@@ -12,6 +12,10 @@
 //                                                                    a decision an agent made, as Chose/Why/Follow-up lines; the file
 //                                                                    is JSON {option, why, followup}, so an agent's words stay out of
 //                                                                    any command line (also for compose --format html and compose-adf)
+//   comment.mjs compose --kind tldr --tldr-file F [--link URL] [--detail TEXT] [any compose option above]
+//                                                                    the run's TL;DR (scripts/report-lib.mjs wrote F as tldr.json:
+//                                                                    {verdict, bullets, numbers, link}); --link sets the report's URL,
+//                                                                    shown only when it is https (also for --format html and compose-adf)
 //   comment.mjs decisions --file COMMENTS.json [--count]             the decisions on the task, oldest first: [{option, why, followup, id}];
 //                                                                    --count prints how many decision markers there are (the cap's count)
 //   comment.mjs replies --file COMMENTS.json                         {question, replies, cancelled} from [{id, author, created, body}]
@@ -25,12 +29,38 @@
 //                                                                    tracker's own limit, default 30000) as posted. Comments need
 //                                                                    editId to be edited; with --self only that account's are. A
 //                                                                    section file the scrub rule refuses is an error
+//   comment.mjs tldr-posted --file COMMENTS.json --head SHA [--self ACCOUNT]
+//                                                                    true when the task already carries the TL;DR of the QA run at that
+//                                                                    head (marker `tldr: ... head=<sha7>`), only that account's with --self
 //   comment.mjs phases --file COMMENTS.json                          every phase on the task, oldest first: [{text, runId, commentId}]
 import fs from 'node:fs';
 import { get, load } from './config.mjs';
-import { compose, composeAdf, composeHtml, decisionCount, findFixRequest, findReplies, linkify, parseDecisions, renderHtml } from './comment-lib.mjs';
+import {
+	compose,
+	composeAdf,
+	composeHtml,
+	decisionCount,
+	findFixRequest,
+	findReplies,
+	linkify,
+	parseDecisions,
+	renderHtml,
+	tldrPosted,
+} from './comment-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { SECTIONS, phaseHistory, scrubSections, updateStatus } from './status-lib.mjs';
+
+// --kind tldr: the JSON file report.mjs wrote, with --link (the report's URL, known once it is published) over its link
+const readTldr = (kind, file, link) => {
+	if (kind !== 'tldr') {
+		if (typeof file === 'string') throw new Error('--tldr-file is for --kind tldr');
+		return null;
+	}
+	if (typeof file !== 'string') throw new Error('--kind tldr needs --tldr-file (the tldr.json report.mjs build wrote)');
+	const t = JSON.parse(fs.readFileSync(file, 'utf8'));
+	if (!t || typeof t !== 'object' || Array.isArray(t)) throw new Error('--tldr-file needs a JSON object {verdict, bullets, numbers, link}');
+	return typeof link === 'string' ? { ...t, link } : t;
+};
 
 // compose reads its options by name: a token that starts with -- at a name position is an option name, and the token after a known
 // name is its value, taken as it is whatever it looks like, so a reason that quotes a flag ("--format=html") is plain text. An unknown
@@ -49,6 +79,8 @@ const COMPOSE_OPTIONS = [
 	'format',
 	...ID_OPTIONS,
 	...DECISION_OPTIONS,
+	'tldr-file',
+	'link',
 ];
 
 // --progress-file: one line each, blank lines skipped (what progress-lib.mjs prints)
@@ -123,11 +155,12 @@ if (isMain(import.meta.url)) {
 			const detail = o.opts.detail ?? '';
 			const progress = readProgress(o.opts['progress-file']);
 			const decision = readDecision((n) => o.opts[n]);
+			const tldr = readTldr(kind, o.opts['tldr-file'], o.opts.link);
 			if (format === 'html') {
 				const people = ['assignee', 'reporter'].map((w) => ({ id: o.opts[`${w}-id`], name: o.opts[`${w}-name`] }));
-				console.log(composeHtml({ kind, text, ask, progress, detail, decision, people }));
+				console.log(composeHtml({ kind, text, ask, progress, detail, decision, tldr, people }));
 			} else {
-				console.log(compose({ kind, text, ask, progress, detail, decision, assignee: o.opts.assignee, reporter: o.opts.reporter }));
+				console.log(compose({ kind, text, ask, progress, detail, decision, tldr, assignee: o.opts.assignee, reporter: o.opts.reporter }));
 			}
 		} else if (cmd === 'compose-adf') {
 			const people = ['assignee', 'reporter'].map((w) => ({ id: val(`${w}-id`), name: val(`${w}-name`) }));
@@ -140,6 +173,7 @@ if (isMain(import.meta.url)) {
 						progress: readProgress(val('progress-file')),
 						detail: val('detail') ?? '',
 						decision: readDecision(val),
+						tldr: readTldr(val('kind'), val('tldr-file'), val('link')),
 						people,
 					}),
 				),
@@ -192,11 +226,14 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'decisions') {
 			const comments = JSON.parse(fs.readFileSync(val('file'), 'utf8'));
 			console.log(argv.includes('--count') ? String(decisionCount(comments)) : JSON.stringify(parseDecisions(comments), null, 2));
+		} else if (cmd === 'tldr-posted') {
+			const self = typeof val('self') === 'string' && !val('self').startsWith('--') ? val('self') : null;
+			console.log(String(tldrPosted(JSON.parse(fs.readFileSync(val('file'), 'utf8')), { head: val('head'), self })));
 		} else if (cmd === 'phases') {
 			console.log(JSON.stringify(phaseHistory(JSON.parse(fs.readFileSync(val('file'), 'utf8'))), null, 2));
 		} else
 			throw new Error(
-				'usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases|decisions (see the header of this file)',
+				'usage: comment.mjs compose [--format text|html]|compose-adf|replies|fix|status|phases|decisions|tldr-posted (see the header of this file)',
 			);
 	} catch (e) {
 		console.error(`comment: ${e.message}`);

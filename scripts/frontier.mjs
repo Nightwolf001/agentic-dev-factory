@@ -133,18 +133,41 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
 
+// What decide() reads, from a task source: its list, the PR state from GitHub, and its comments when the source can read them
+// (local, github, jira and notion can; without them a reply is seen only when a pass runs for another reason).
+export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined, o) } = {}) {
+	return {
+		list: (f) => source.list(f),
+		prState,
+		comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
+	};
+}
+
 // deps: { list({states, staleMinutes, label}) -> tasks[], prState(key) -> pr data for prNeedsAction, comments?(key) -> [{id, body}] }
 // state: { fingerprint, at } | null
 export async function decide({ cfg, deps, state, now = Date.now() }) {
 	const repeatMs = get('caps.frontierRepeatHours', { config: cfg }) * 3600_000;
 	const stall = get('caps.stallMinutes', { config: cfg });
 	const opts = actionOptions(cfg);
-	const readComments = async (key) => {
-		try {
-			return deps.comments ? await deps.comments(key) : [];
-		} catch {
-			return []; // comments that cannot be read are no evidence of anything: the pass does not start on a guess
-		}
+	// Each task's comments are read at most once a pass (a task in review can also wait on a question), since every read is a
+	// tracker call. Comments that cannot be read are no evidence of anything: the pass does not start on a guess, and the reason
+	// names them, outside the fingerprint, as it names an unreadable PR.
+	const commentsOf = new Map();
+	const noComments = [];
+	const readComments = (key) => {
+		if (!commentsOf.has(key))
+			commentsOf.set(
+				key,
+				(async () => {
+					try {
+						return deps.comments ? await deps.comments(key) : [];
+					} catch {
+						noComments.push(key);
+						return [];
+					}
+				})(),
+			);
+		return commentsOf.get(key);
 	};
 	// one PR that cannot be read (a gh hiccup, a PR deleted under the task) is skipped and named in the reason; it does not
 	// throw out of the preflight, which would start nothing for every other task. A failure of the check itself still does.
@@ -157,7 +180,12 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			return null;
 		}
 	};
-	const noted = (d) => (unreadable.length ? { ...d, reason: `${d.reason}; ${unreadable.length} PR unreadable (${unreadable.join(', ')})` } : d);
+	const noted = (d) => {
+		let reason = d.reason;
+		if (unreadable.length) reason += `; ${unreadable.length} PR unreadable (${unreadable.join(', ')})`;
+		if (noComments.length) reason += `; comments unreadable for ${noComments.length} task(s) (${noComments.join(', ')})`;
+		return { ...d, reason };
+	};
 	const strays = await deps.list({ states: ['inProgress'], staleMinutes: stall });
 	if (strays.length) return { run: true, reason: `${strays.length} orphaned in-progress task(s)` };
 	const fixes = [];
@@ -394,16 +422,7 @@ async function main() {
 	} catch {
 		/* first pass */
 	}
-	const source = makeSource(cfg);
-	const d = await decide({
-		cfg,
-		deps: {
-			list: (f) => source.list(f),
-			prState: (k, o) => prStateFor(k, undefined, o),
-			comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
-		},
-		state,
-	});
+	const d = await decide({ cfg, deps: sourceDeps(makeSource(cfg)), state });
 	if (d.run && d.fingerprint) savePending(dir, d.fingerprint);
 	console.log(`frontier: ${d.run ? 'run' : 'skip'}: ${d.reason}`);
 	process.exit(d.run ? 0 : SKIP);

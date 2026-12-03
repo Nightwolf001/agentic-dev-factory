@@ -699,6 +699,16 @@ test('tasks.mjs status, which writes or edits the run’s status comment, is ref
 	assert.equal(evaluate(status, { branch: 'task/APP-1-x' }).deny, false, 'the scheduler may');
 });
 
+test('report.mjs publish, which can run report.command, is the scheduler’s; report.mjs build is not refused', () => {
+	const publish = `node "${PLUGIN_ROOT}/scripts/report.mjs" publish --worktree /w --key APP-1 --comments-file /tmp/c.json`;
+	const build = `node "${PLUGIN_ROOT}/scripts/report.mjs" build --worktree /w --key APP-1`;
+	for (const role of ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'])
+		assert.equal(evaluate(publish, { role, branch: 'task/APP-1-x' }).deny, true, role);
+	assert.match(evaluate(publish, { role: 'builder', branch: 'task/APP-1-x' }).reason, /scheduler/);
+	assert.equal(evaluate(build, { role: 'builder', branch: 'task/APP-1-x' }).deny, false, 'a bound builder may build the report');
+	assert.equal(evaluate(publish, { branch: 'task/APP-1-x' }).deny, false, 'the scheduler may');
+});
+
 // the reviewer, debugger and researcher are read-only roles: the read-only allowlist refuses node of any script before the
 // auto-merge rule is reached, so for them only the refusal is asserted, for the others the rule's own reason as well
 const FACTORY_ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];

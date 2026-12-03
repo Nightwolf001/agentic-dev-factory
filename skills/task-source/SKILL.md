@@ -50,7 +50,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state ready            # L
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state inProgress --stale-minutes 90
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --label factory-blocked --updated-within-minutes 360
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state ready --not-label factory-question --not-state done   # exclude a label or a state
-node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" comments GH-12                # the comments, for `comment.mjs replies`
+node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" comments GH-12                # the comments, for `comment.mjs replies` (also jira and notion, with their token)
+node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" people GH-12                  # the assignee and reporter a question asks
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" unblock GH-12                  # remove the blocked and question labels
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" get GH-12                      # GET
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" set-state GH-12 inProgress     # SET

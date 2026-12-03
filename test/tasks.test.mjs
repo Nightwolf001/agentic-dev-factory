@@ -356,3 +356,57 @@ test('tasks status passes the source’s own account, so a person’s look-alike
 	assert.deepEqual(await run(['status', 'GH-1', '--run', '3', '--phase', 'build done'], { cfg, source }), { action: 'create', id: '10' });
 	assert.equal(calls[0][0], 'comment');
 });
+
+test('tasks comments works for notion with a token and exits 21 without one', async () => {
+	const cfg = merge(load(), { tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1' } } });
+	const page = {
+		id: 'p3',
+		created_by: { id: 'u-c' },
+		properties: { ID: { unique_id: { prefix: 'TASK', number: 3 } }, Assignee: { people: [{ id: 'u-a', name: 'Ann' }] } },
+	};
+	const fetchImpl = async (url) => {
+		const u = new URL(url);
+		const respond = (j) => ({ ok: true, status: 200, json: async () => j });
+		if (u.pathname === '/v1/databases/db1/query') return respond({ results: [page] });
+		if (u.pathname === '/v1/comments')
+			return respond({
+				results: [{ id: 'c1', created_time: '2026-10-15T10:00:00Z', created_by: { id: 'u-a' }, rich_text: [{ plain_text: 'hi' }] }],
+				has_more: false,
+			});
+		throw new Error(url);
+	};
+	const env = { NOTION_TOKEN: 's' };
+	assert.deepEqual(await run(['comments', 'TASK-3'], { cfg, env, fetchImpl }), [
+		{ id: 'c1', author: 'u-a', created: '2026-10-15T10:00:00Z', body: 'hi' },
+	]);
+	assert.deepEqual(await run(['people', 'TASK-3'], { cfg, env, fetchImpl }), {
+		assignee: { id: 'u-a', name: 'Ann' },
+		reporter: { id: 'u-c', name: null },
+	});
+	await assert.rejects(run(['comments', 'TASK-3'], { cfg, env: {}, fetchImpl }), (e) => e.code === 21 && /no Notion token/.test(e.message));
+	await assert.rejects(
+		run(['set-state', 'TASK-3', 'done'], { cfg, env, fetchImpl }),
+		(e) => e.code === 4,
+		'a write still goes through the MCP server',
+	);
+	// and from the command line, without a token
+	const r = repo({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'd' } } });
+	const out = spawnSync('node', [SCRIPT, 'comments', 'TASK-3'], {
+		cwd: r.root,
+		encoding: 'utf8',
+		env: { ...process.env, DF_STATE_DIR: r.root, NOTION_TOKEN: '' },
+	});
+	assert.equal(out.status, 21, out.stderr);
+	assert.match(out.stderr, /cannot read notion comments: no Notion token/);
+	assert.equal(out.stdout, '');
+});
+
+test('people on a source that cannot name them says so, not that an MCP server reads them', () => {
+	const { cli, file } = repo();
+	cli('init');
+	cli('create', '--title', 'A', '--file', file('b.md', '## Acceptance criteria\n- works\n'));
+	const r = cli('people', 'TASK-1');
+	assert.equal(r.status, 1, r.stderr);
+	assert.match(r.stderr, /people is not supported by the local source/);
+	assert.doesNotMatch(r.stderr, /MCP server/);
+});

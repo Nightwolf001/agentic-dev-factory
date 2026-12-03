@@ -625,6 +625,22 @@ export function validate(config, { env = process.env } = {}) {
 			problems.push('autoMerge.maxSize must name a pr.sizeLabels bucket');
 		else if (typeof buckets[autoMergeSize] !== 'number') problems.push(`autoMerge.maxSize ${autoMergeSize} needs a line bound in pr.sizeLabels`);
 	}
+	// where the QA report goes (scripts/report.mjs): a PR comment needs nothing more; an attachment and a page need the tracker that
+	// has them; a command needs the command
+	const reportPublish = dig(config, 'report.publish');
+	const REPORT_PUBLISH = ['pr-comment', 'attachment', 'notion-page', 'command'];
+	if (reportPublish !== undefined && !REPORT_PUBLISH.includes(reportPublish))
+		problems.push(`report.publish must be one of ${REPORT_PUBLISH.join(', ')}`);
+	if (reportPublish === 'attachment' && source !== 'jira') problems.push('report.publish attachment needs tasks.source jira');
+	if (reportPublish === 'notion-page' && source !== 'notion') problems.push('report.publish notion-page needs tasks.source notion');
+	const reportCommand = dig(config, 'report.command');
+	if (reportCommand != null && (typeof reportCommand !== 'string' || !reportCommand.trim()))
+		problems.push('report.command must be a command or null');
+	else if (reportPublish === 'command' && reportCommand == null) problems.push('report.command is required when report.publish is command');
+	// the command runs with PATH and HOME only, plus these: the scheduler's own tokens are never passed by default
+	const reportEnv = dig(config, 'report.commandEnv');
+	if (reportEnv !== undefined && !(Array.isArray(reportEnv) && reportEnv.every((n) => typeof n === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n))))
+		problems.push('report.commandEnv must be a list of environment variable names');
 	const bugbot = dig(config, 'review.bugbot');
 	if (bugbot !== undefined && typeof bugbot !== 'boolean') problems.push('review.bugbot must be true or false');
 	if (bugbot === true)
@@ -777,7 +793,10 @@ export function validate(config, { env = process.env } = {}) {
 	const cmd = dig(config, 'coverage.command');
 	if (cmd != null && (typeof cmd !== 'string' || !cmd)) problems.push('coverage.command must be a command or null');
 	const lcov = dig(config, 'coverage.lcovPath');
-	if (lcov !== undefined && (typeof lcov !== 'string' || !lcov)) problems.push('coverage.lcovPath must be a file path');
+	// a path or glob, or a list of them; a single string is what older settings hold, so it stays valid
+	const pathLike = (v) => typeof v === 'string' && v !== '';
+	if (lcov !== undefined && !(pathLike(lcov) || (Array.isArray(lcov) && lcov.length && lcov.every(pathLike))))
+		problems.push('coverage.lcovPath must be a path or a list of paths (globs allowed)');
 	for (const k of ['coverage.unitGlobs', 'coverage.functionalGlobs']) {
 		const v = dig(config, k);
 		if (v !== undefined && !(Array.isArray(v) && v.every((g) => typeof g === 'string' && g))) problems.push(`${k} must be a list of globs`);

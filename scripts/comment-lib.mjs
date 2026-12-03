@@ -17,10 +17,15 @@
 // `Why: <why>` and `Follow-up: <the option passed over>`, each cut like a paragraph, and its marker is
 // `[dev-factory] decision: <option, cut at 120>`. parseDecisions reads them back.
 //
+// A run's TL;DR (kind `tldr`, from scripts/report-lib.mjs) is the tag line, the verdict (a paragraph), 3 to 5 bullets of at most
+// 100 characters, the numbers line with `Report: <link>` under it (an https link only, else left out) and the marker
+// `[dev-factory] tldr: <detail>`. It is a factory comment like any other: a reply or fix request before it counts as taken up, and
+// it is not a phase, so resume counting does not see it.
+//
 // The marker line is how the factory finds its own comments again (a person's answer is a comment with no marker line after the
 // question's), so text that came from outside is defanged: a task title or a person's words cannot forge one.
 export const MARK = '[dev-factory]';
-export const KINDS = ['phase', 'question', 'factory', 'decision', 'summary', 'coverage', 'evidence'];
+export const KINDS = ['phase', 'question', 'factory', 'decision', 'summary', 'coverage', 'evidence', 'report', 'tldr'];
 export const MAX_PARAGRAPH = 280;
 
 // kind -> the words after `[dev-factory] ` on the marker line
@@ -32,6 +37,8 @@ const MARKER = {
 	summary: 'summary',
 	coverage: 'coverage',
 	evidence: 'evidence',
+	report: 'report', // the QA report's PR comment (scripts/report-lib.mjs), found again by this marker to be edited
+	tldr: 'tldr',
 };
 
 // Any spelling of the marker inside untrusted text becomes a look-alike that no parser reads
@@ -130,8 +137,35 @@ function decisionParts(kind, decision) {
 	return { lines, detail: decision.option };
 }
 
-export function compose({ kind, text, ask = '', progress = [], detail = '', decision = null, assignee = null, reporter = null }) {
+// A TL;DR's parts, each defanged and cut: { verdict, bullets, numbers, link }, or null for any other kind
+export const MAX_TLDR_BULLET = 100;
+export const MAX_TLDR_BULLETS = 5;
+const HTTPS_LINK = /^https:\/\/[^\s<>"'`)]+$/;
+function tldrParts(kind, tldr) {
+	if (kind !== 'tldr') return null;
+	const verdict = paragraph(tldr?.verdict);
+	if (!verdict) throw new Error('a TL;DR needs a verdict');
+	const bullets = (Array.isArray(tldr?.bullets) ? tldr.bullets : [])
+		.map((b) => paragraph(b, MAX_TLDR_BULLET))
+		.filter(Boolean)
+		.slice(0, MAX_TLDR_BULLETS);
+	const link = typeof tldr?.link === 'string' && HTTPS_LINK.test(tldr.link) ? tldr.link : null;
+	return { verdict, bullets, numbers: paragraph(tldr?.numbers), link };
+}
+
+export function compose({ kind, text, ask = '', progress = [], detail = '', decision = null, tldr = null, assignee = null, reporter = null }) {
 	const tags = tagLine(assignee, reporter);
+	const t = tldrParts(kind, tldr);
+	if (t)
+		return [
+			tags,
+			quietText(t.verdict),
+			t.bullets.map((b) => `- ${quietText(b)}`).join('\n'),
+			[quietText(t.numbers), t.link ? `Report: ${t.link}` : ''].filter(Boolean).join('\n'),
+			markerLine(kind, detail),
+		]
+			.filter(Boolean)
+			.join('\n\n');
 	const dec = decisionParts(kind, decision);
 	const body = dec ? dec.lines.map(([p, v]) => p + quietText(v)).join('\n') : paragraph(text);
 	if (!body) throw new Error('a comment needs some text');
@@ -152,10 +186,11 @@ export function compose({ kind, text, ask = '', progress = [], detail = '', deci
 // The same comment as an Atlassian Document Format document, with real mention nodes for the people tagged. A wiki token such as
 // [~accountid:abc] written into a comment through an MCP server can arrive as literal text; a mention node always notifies.
 // people: [{ id, name }]
-export function composeAdf({ kind, text, ask = '', progress = [], detail = '', decision = null, people = [] }) {
+export function composeAdf({ kind, text, ask = '', progress = [], detail = '', decision = null, tldr = null, people = [] }) {
+	const t = tldrParts(kind, tldr);
 	const dec = decisionParts(kind, decision);
-	const body = dec ? null : paragraph(text);
-	if (!dec && !body) throw new Error('a comment needs some text');
+	const body = dec || t ? null : paragraph(text);
+	if (!dec && !t && !body) throw new Error('a comment needs some text');
 	const seen = new Set();
 	const mentions = [];
 	for (const p of people) {
@@ -172,6 +207,26 @@ export function composeAdf({ kind, text, ask = '', progress = [], detail = '', d
 		else segs.unshift({ text: prefix, mention: false });
 		return segs.map((s) => (s.mention ? { type: 'text', text: s.text, marks: [{ type: 'code' }] } : { type: 'text', text: s.text }));
 	};
+	if (t) {
+		const content = [];
+		if (mentions.length) content.push({ type: 'paragraph', content: mentions });
+		content.push({ type: 'paragraph', content: quiet('', t.verdict) });
+		if (t.bullets.length)
+			content.push({ type: 'paragraph', content: t.bullets.flatMap((b, i) => [...(i ? [{ type: 'hardBreak' }] : []), ...quiet('- ', b)]) });
+		const numbers = [
+			...(t.numbers ? quiet('', t.numbers) : []),
+			...(t.link
+				? [
+						...(t.numbers ? [{ type: 'hardBreak' }] : []),
+						{ type: 'text', text: 'Report: ' },
+						{ type: 'text', text: t.link, marks: [{ type: 'link', attrs: { href: t.link } }] },
+					]
+				: []),
+		];
+		if (numbers.length) content.push({ type: 'paragraph', content: numbers });
+		content.push({ type: 'paragraph', content: [{ type: 'text', text: marker }] });
+		return { version: 1, type: 'doc', content };
+	}
 	const render = (a, items) => {
 		const content = [];
 		if (mentions.length) content.push({ type: 'paragraph', content: mentions });
@@ -205,10 +260,11 @@ const escapeHtml = (t) =>
 // text, the ask, the progress and the marker line go through the same steps as in compose, so they are defanged and limited, then
 // escaped: the marker line stays plain text and last.
 // people: [{ id, name }]
-export function composeHtml({ kind, text, ask = '', progress = [], detail = '', decision = null, people = [] }) {
+export function composeHtml({ kind, text, ask = '', progress = [], detail = '', decision = null, tldr = null, people = [] }) {
+	const t = tldrParts(kind, tldr);
 	const dec = decisionParts(kind, decision);
-	const body = dec ? null : paragraph(text);
-	if (!dec && !body) throw new Error('a comment needs some text');
+	const body = dec || t ? null : paragraph(text);
+	if (!dec && !t && !body) throw new Error('a comment needs some text');
 	const seen = new Set();
 	const mentions = [];
 	for (const p of people) {
@@ -221,6 +277,18 @@ export function composeHtml({ kind, text, ask = '', progress = [], detail = '', 
 		segments(t)
 			.map((s) => (s.mention ? `<code>${escapeHtml(s.text)}</code>` : escapeHtml(s.text)))
 			.join('');
+	if (t) {
+		const parts = [];
+		if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
+		parts.push(`<p>${quiet(t.verdict)}</p>`);
+		if (t.bullets.length) parts.push(`<p>${t.bullets.map((b) => `- ${quiet(b)}`).join('<br>')}</p>`);
+		const numbers = [t.numbers ? quiet(t.numbers) : '', t.link ? `Report: <a href="${escapeHtml(t.link)}">${escapeHtml(t.link)}</a>` : ''].filter(
+			Boolean,
+		);
+		if (numbers.length) parts.push(`<p>${numbers.join('<br>')}</p>`);
+		parts.push(`<p>${escapeHtml(marker)}</p>`);
+		return parts.join('');
+	}
 	const render = (a, items) => {
 		const parts = [];
 		if (mentions.length) parts.push(`<p>${mentions.join(' ')}</p>`);
@@ -452,6 +520,28 @@ export function findFixRequest(comments, { fixComment = 'dev-factory fix', prOpe
 		if (isFixLine(list[i].body, fixComment)) return list[i];
 	}
 	return null;
+}
+
+// Whether the task already carries the TL;DR of the QA run at this head: a comment whose marker line (its last line) is
+// `[dev-factory] tldr: ... head=<sha7>`. Keyed on the head, not the run number, which restarts when a worktree's QA folder is made
+// again. With self (the factory's account, when the source can say) only that account's comments count, so a person's look-alike
+// does not stop the TL;DR.
+export function tldrPosted(comments, { head, self = null } = {}) {
+	const h = String(head ?? '')
+		.trim()
+		.slice(0, 7)
+		.toLowerCase();
+	if (!/^[0-9a-f]{7}$/.test(h)) throw new Error('tldrPosted needs the QA head (at least seven hex characters)');
+	return (comments ?? []).some((c) => {
+		if (self != null && String(c?.author?.login ?? c?.author ?? '') !== String(self)) return false;
+		const last =
+			String(c?.body ?? '')
+				.trimEnd()
+				.split(/\r?\n/)
+				.at(-1) ?? '';
+		const m = /^\s*\[dev-factory\]/i.test(last) ? markerOf(last) : null;
+		return m?.name === 'tldr' && new RegExp(`(?:^|\\s)head=${h}(?:\\s|$)`, 'i').test(m.rest);
+	});
 }
 
 // The decisions on a task, oldest first: [{ option, why, followup, id }]. A decision comment is one whose marker is `decision`; its

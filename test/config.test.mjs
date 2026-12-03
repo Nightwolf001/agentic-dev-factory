@@ -1197,3 +1197,49 @@ test('a bad usage value in a layer names the layer', () => {
 		p.join(' | '),
 	);
 });
+
+test('coverage.lcovPath must be a path or a list of paths', () => {
+	const withLcov = (lcovPath) => validate(merge(load(), { coverage: { lcovPath } }), { env: {} });
+	assert.deepEqual(load().coverage.lcovPath, ['coverage/lcov.info']);
+	assert.deepEqual(withLcov('coverage/lcov.info'), [], 'a string is still read');
+	assert.deepEqual(withLcov(['coverage/lcov.info', 'packages/*/coverage/lcov.info']), []);
+	for (const bad of ['', [], [''], ['a', 3], 5, { a: 1 }])
+		assert.match(withLcov(bad).join('\n'), /coverage\.lcovPath must be a path or a list of paths/, JSON.stringify(bad));
+});
+
+const withReport = (report, tasks = {}) => validate(merge(load(), { report, tasks }), { env: {} });
+
+test('report.publish defaults to pr-comment and must be one of the four', () => {
+	assert.deepEqual(load().report, { publish: 'pr-comment', command: null, commandEnv: [] });
+	assert.deepEqual(withReport({}), []);
+	for (const bad of ['comment', '', null, 3, 'PR-comment'])
+		assert.match(
+			withReport({ publish: bad }).join('\n'),
+			/report\.publish must be one of pr-comment, attachment, notion-page, command/,
+			String(bad),
+		);
+});
+
+test('report.publish attachment needs the jira source and notion-page the notion source', () => {
+	assert.match(withReport({ publish: 'attachment' }).join('\n'), /report\.publish attachment needs tasks\.source jira/);
+	assert.match(withReport({ publish: 'notion-page' }).join('\n'), /report\.publish notion-page needs tasks\.source notion/);
+	assert.doesNotMatch(withReport({ publish: 'attachment' }, { source: 'jira' }).join('\n'), /report\./);
+	assert.doesNotMatch(withReport({ publish: 'notion-page' }, { source: 'notion' }).join('\n'), /report\./);
+});
+
+test('report.command is required for command, and is a command or null', () => {
+	assert.match(withReport({ publish: 'command' }).join('\n'), /report\.command is required when report\.publish is command/);
+	assert.deepEqual(withReport({ publish: 'command', command: 'bin/publish-report' }), []);
+	for (const bad of ['', 3, ['a']])
+		assert.match(withReport({ command: bad }).join('\n'), /report\.command must be a command or null/, JSON.stringify(bad));
+});
+
+test('report.commandEnv is a list of variable names, empty by default', () => {
+	assert.deepEqual(withReport({ commandEnv: ['REPORT_TOKEN', 'S3_BUCKET'] }), []);
+	for (const bad of ['REPORT_TOKEN', ['A=B'], ['1X'], [''], [3], null])
+		assert.match(
+			withReport({ commandEnv: bad }).join('\n'),
+			/report\.commandEnv must be a list of environment variable names/,
+			JSON.stringify(bad),
+		);
+});
