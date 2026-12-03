@@ -848,6 +848,83 @@ test('pushRebased pushes the rebased branch, and nothing when origin already has
 	assert.deepEqual(pushRebased({ repo: w, lease: sh(origin, 'rev-parse', 'task/b') }), { pushed: false, branch: 'task/b' });
 });
 
+test('a chain of three: once the middle blocker merges, only the top branch’s own commits are replayed', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('base.txt', 'one\nA1\nthree\n');
+	commit('a1');
+	write('base.txt', 'one\nA2\nthree\n');
+	const aHead = commit('a2') || sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b1\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', '-b', 'task/c');
+	write('c.txt', 'c1\n');
+	commit('c1');
+	sh(w, 'push', '-q', 'origin', 'task/c');
+	// A squash-merges; B is rebased off it and force-pushed; C merges the new B in (restack)
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'task/a');
+	commit('A squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const rb = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: sh(w, 'rev-parse', 'task/a'), branch: 'task/b' });
+	assert.equal(rb.status, 'rebased');
+	pushRebased({ repo: w, lease: rb.lease });
+	const bHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/c');
+	assert.equal(syncBranch({ repo: w, ref: 'origin/task/b' }).status, 'merged');
+	sh(w, 'push', '-q', 'origin', 'task/c');
+	// now B squash-merges too
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'origin/task/b');
+	commit('B squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/c');
+	void aHead;
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c' });
+	assert.equal(r.status, 'rebased', JSON.stringify(r));
+	assert.equal(sh(w, 'log', '--format=%s', 'origin/develop..HEAD'), 'c1');
+	assert.equal(sh(w, 'diff', '--name-only', 'origin/develop...HEAD'), 'c.txt');
+});
+
+test('a retry after a failed push, with the base moved on since, replays only the own commits again', () => {
+	const { w, write, commit, blockerHead } = squashed();
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'rebased');
+	// the push failed; meanwhile develop moves on, touching the same file the base commit made
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--ff-only', 'origin/develop');
+	write('a/one.txt', '1 changed\n');
+	commit('develop moves');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const again = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(again.status, 'rebased', JSON.stringify(again));
+	assert.equal(again.lease, r.lease);
+	assert.equal(sh(w, 'log', '--format=%s', 'origin/develop..HEAD'), 'b1');
+});
+
+test("rebaseBranch refuses when origin holds a person's merge commit the worktree never had", () => {
+	const f = squashed();
+	const other = path.join(f.dir, 'merger');
+	execFileSync('git', ['clone', '-q', '-b', 'task/b', f.origin, other], { stdio: 'ignore' });
+	configured(other);
+	sh(other, 'checkout', '-q', '-b', 'side');
+	fs.writeFileSync(path.join(other, 'side.txt'), 'side\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'side');
+	sh(other, 'checkout', '-q', 'task/b');
+	sh(other, 'merge', '-q', '--no-ff', '--no-edit', 'side');
+	sh(other, 'push', '-q', 'origin', 'task/b');
+	// the worktree already holds every non-merge commit: only the merge is new
+	sh(f.w, 'fetch', '-q', 'origin');
+	sh(f.w, 'cherry-pick', sh(f.w, 'rev-parse', 'origin/task/b^2'));
+	assert.throws(() => rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' }), /origin has commits/);
+});
+
 test('pushRebased refuses a protected branch and a missing lease', () => {
 	const { w } = fixture();
 	assert.throws(() => pushRebased({ repo: w, lease: 'abc' }), /protected/);

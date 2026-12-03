@@ -7,6 +7,9 @@
 // Vocabulary: the blocker is the task being built on; its PR is the stack base; the dependent is the task built on it.
 // A PR carries one line (stackNote) naming the PR it was stacked on, which is how every later pass finds the stack.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { get } from './config.mjs';
 import { normaliseRef, parseBlockedBy } from './sources/common.mjs';
 import { parseBase, validName } from './worktree.mjs';
@@ -215,25 +218,84 @@ const originTip = (repo, branch) => {
 	}
 };
 
-// Moves the dependent's own commits (those after `upstream`, the blocker's last head) onto `onto` (origin/<where the blocker
-// merged>), once the blocker's PR has merged and its branch is dead. A rebase, not a merge: merging the new base into a branch
-// that still carries the blocker's original commits would keep a dead branch's history in the PR. A conflict is never resolved:
-// the rebase is aborted, the branch is left as it was and the files are named. Before anything changes, origin's copy of `branch`
-// must be contained in HEAD, because the rebased branch replaces it: commits this worktree lacks would be lost.
+const lines = (s) => s.split('\n').filter(Boolean);
+
+// The patch ids of the non-merge commits in a rev-list range: { patchId -> commit }.
+function patchIds(repo, range) {
+	const log = execFileSync('git', ['-C', repo, 'log', '-p', '--no-merges', '--format=commit %H', ...range], {
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'pipe'],
+		maxBuffer: 256 * 1024 * 1024,
+	});
+	if (!log.trim()) return new Map();
+	const out = execFileSync('git', ['-C', repo, 'patch-id', '--stable'], { input: log, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+	return new Map(lines(out).map((l) => l.split(' ')));
+}
+
+// The dependent's own commits, oldest first: the non-merge commits of HEAD that are neither on the new base nor in the blocker's
+// last head, nor below an older copy of a blocker commit. That older copy is how a chain is read: when the blocker was itself
+// rebased (a stack of three, its own blocker merged first) and its new head merged in, HEAD still carries the blocker's original
+// commits and those of the blocker's blocker; a commit with the same patch as one of the blocker's own marks where they end.
+// Merge commits are left out: what they brought in is the blocker's or the base's.
+function ownCommits(repo, { onto, upstream }) {
+	const theirs = new Set(patchIds(repo, [upstream, `^${onto}`]).keys());
+	const marks = [...patchIds(repo, ['HEAD', `^${upstream}`, `^${onto}`])].filter(([pid]) => theirs.has(pid)).map(([, c]) => `^${c}`);
+	return lines(git(repo, 'rev-list', '--reverse', '--no-merges', 'HEAD', `^${upstream}`, `^${onto}`, ...marks));
+}
+
+// Whether origin's tip of the branch was in this worktree's hands: reachable from HEAD, or from an earlier tip of the branch (the
+// branch's reflog: a rebase whose push failed rewrote it on purpose). Anything else, a person's merge commit included, would be lost.
+function held(repo, branch, tip) {
+	if (isAncestor(repo, tip, 'HEAD')) return true;
+	let tips = [];
+	try {
+		tips = lines(git(repo, 'reflog', 'show', '--format=%H', '-n', '200', `refs/heads/${branch}`));
+	} catch {
+		/* no reflog */
+	}
+	return tips.some((t) => isAncestor(repo, tip, t));
+}
+
+// Moves the dependent's own commits (ownCommits) onto `onto` (origin/<where the blocker merged>), once the blocker's PR has merged
+// and its branch is dead. A rebase, not a merge: merging the new base into a branch that still carries the blocker's original
+// commits would keep a dead branch's history in the PR. A conflict is never resolved: the rebase is aborted, the branch is left
+// as it was and the files are named. Before anything changes, origin's copy of `branch` must have been in this worktree's hands
+// (held), because the rebased branch replaces it: commits this worktree never had would be lost. A retry after a failed push
+// works the same way, whether or not the base moved since: only the own commits are replayed.
 // Returns { status: 'current' | 'rebased' | 'conflict', files?, lease }, lease being origin's tip of the branch the rebase replaces
 // (the --force-with-lease value for pushRebased).
 export function rebaseBranch({ repo, onto, upstream, branch, fetch = true }) {
 	if (fetch) git(repo, 'fetch', '--quiet', 'origin');
 	git(repo, 'rev-parse', '--verify', '--quiet', `${upstream}^{commit}`);
 	const lease = originTip(repo, branch);
-	// contained: an ancestor, or (an earlier rebase whose push failed) every commit of its own has an equivalent in HEAD
-	const lacking = () =>
-		git(repo, 'rev-list', '--cherry-pick', '--right-only', '--no-merges', `HEAD...${lease}`, `^${upstream}`).split('\n').filter(Boolean);
-	if (lease && !isAncestor(repo, lease, 'HEAD') && lacking().length)
+	if (lease && !held(repo, branch, lease))
 		throw new Error(`origin has commits on ${branch} that this worktree lacks: nothing is rebased or pushed`);
-	if (isAncestor(repo, onto, 'HEAD') && !isAncestor(repo, upstream, 'HEAD')) return { status: 'current', lease };
+	const own = ownCommits(repo, { onto, upstream });
+	const between = lines(git(repo, 'rev-list', '--reverse', 'HEAD', `^${onto}`));
+	if (isAncestor(repo, onto, 'HEAD') && between.join() === own.join()) return { status: 'current', lease };
+	// the rebase replays exactly the own commits: its todo list is replaced by ours
+	const todo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-rebase-')), 'todo');
+	fs.writeFileSync(todo, own.length ? own.map((c) => `pick ${c}\n`).join('') : 'noop\n');
 	try {
-		git(repo, 'rebase', '--quiet', '--onto', onto, upstream);
+		execFileSync(
+			'git',
+			[
+				'-C',
+				repo,
+				'-c',
+				'rebase.autoSquash=false',
+				'-c',
+				'rebase.updateRefs=false',
+				'rebase',
+				'--quiet',
+				'-i',
+				'--empty=drop',
+				'--onto',
+				onto,
+				onto,
+			],
+			{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_SEQUENCE_EDITOR: `cp "${todo}"`, GIT_EDITOR: 'true' } },
+		);
 		return { status: 'rebased', lease };
 	} catch {
 		let files = [];
@@ -248,6 +310,8 @@ export function rebaseBranch({ repo, onto, upstream, branch, fetch = true }) {
 			/* nothing to abort */
 		}
 		return { status: 'conflict', files, lease };
+	} finally {
+		fs.rmSync(path.dirname(todo), { recursive: true, force: true });
 	}
 }
 
