@@ -86,7 +86,7 @@ test('git configuration and remotes, which decide what program git runs and wher
 		'git remote get-url origin',
 		'git config color.ui auto',
 		'NODE_OPTIONS=--max-old-space-size=4096 npm test',
-		'NODE_ENV=test npm test', // CI is not one: it decides whether a ci QA account is offered (qa-env.test.mjs)
+		'CI=1 npm test',
 	])
 		allowed(c);
 });

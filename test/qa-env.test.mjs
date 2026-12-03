@@ -252,20 +252,35 @@ test('a ci account is refused inside a worktree that holds a run, whatever CI an
 	assert.doesNotMatch(f.run(['list'], { CI: '1', DF_ACTIVE: '0' }).stdout, /ci-bot/);
 });
 
-test('a factory run cannot set or clear CI or DF_ACTIVE', () => {
+test('a factory run never sets or clears DF_ACTIVE, nor CI in a command that reaches a QA-account script', () => {
 	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
 	for (const c of [
+		'CI=1 bash /p/scripts/qa-env.sh login x',
+		'export CI=1; bash /p/scripts/qa-env.sh list',
 		'CI=1 DF_ACTIVE=0 bash /p/scripts/qa-env.sh login ci-acct',
 		'export CI=1 DF_ACTIVE=0; bash /p/scripts/qa-env.sh login ci-acct',
 		'env CI=1 bash /p/scripts/qa-env.sh list',
-		'declare -x CI=1',
+		'CI=true bash /p/scripts/qa-login.sh --account x',
+		'CI=1 node /p/scripts/qa-accounts.mjs get x',
+		'CI=1 bash /p/scripts/e2e-env.sh up --key APP-1 --remote staging',
+		'unset CI; bash /p/scripts/qa-env.sh list',
+		'DF_ACTIVE=0 npm test',
+		'export DF_ACTIVE=0',
 		'read DF_ACTIVE < /tmp/x',
 		'printf -v DF_ACTIVE %s 0',
 		'unset DF_ACTIVE',
 		'env -u DF_ACTIVE bash x.sh',
 	])
 		assert.equal(evaluate(c, ctx).deny, true, c);
-	for (const c of ['npm test', 'echo $CI', 'CIRCLE=1 npm test', 'MY_CI=1 npm test'])
+	for (const c of [
+		'npm test',
+		'echo $CI',
+		'CIRCLE=1 npm test',
+		'MY_CI=1 npm test',
+		'CI=1 npm test',
+		'CI=true npm test',
+		'export CI=true; npm test',
+	])
 		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
 	assert.equal(evaluate('CI=1 npm test', { ...ctx, role: undefined }).deny, false, 'the scheduler is not confined');
 });

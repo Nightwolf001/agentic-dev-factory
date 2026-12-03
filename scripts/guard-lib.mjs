@@ -1667,15 +1667,21 @@ function judge(command, ctx) {
 			deny: true,
 			reason: 'dev-factory guard: GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else; a run does not set them',
 		};
-	// CI and DF_ACTIVE say whose environment this is (a ci QA account is offered only on the CI server, outside a pass): a run neither
-	// sets nor clears them
-	if (
-		FACTORY_ROLES.has(ctx.role) &&
-		(assigned.some((v) => v.name === 'CI' || v.name === 'DF_ACTIVE') ||
-			/(^|[\s;&|(`])unset\s[^;&|\n]*\b(CI|DF_ACTIVE)\b/.test(command) ||
-			/(^|[\s;&|(`])env\s[^;&|\n]*(-u\s*|--unset[=\s])(CI|DF_ACTIVE)\b/.test(command))
-	)
-		return { deny: true, reason: 'dev-factory guard: CI and DF_ACTIVE say whose environment this is; a run does not set or clear them' };
+	// DF_ACTIVE marks a scheduled pass: a run never sets or clears it. CI decides whether a ci QA account is offered, but test runners
+	// read it too (CI=1 npm test), so it is refused only in a command that also reaches a QA-account script; the main barrier is
+	// qa-accounts.mjs, which refuses a ci account in any worktree that holds a run
+	if (FACTORY_ROLES.has(ctx.role)) {
+		const touches = (name) =>
+			assigned.some((v) => v.name === name) ||
+			new RegExp(`(^|[\\s;&|(\`])unset\\s[^;&|\\n]*\\b${name}\\b`).test(command) ||
+			new RegExp(`(^|[\\s;&|(\`])env\\s[^;&|\\n]*(-u\\s*|--unset[=\\s])${name}\\b`).test(command);
+		const accountScript = /qa-env\.sh|qa-accounts\.mjs|qa-login\.sh|e2e-env\.sh[^;&|\n]*--remote/.test(command);
+		if (touches('DF_ACTIVE') || (accountScript && touches('CI')))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: DF_ACTIVE marks a scheduled pass, and CI decides whether a ci QA account is offered; a run does not set or clear DF_ACTIVE, nor CI for a QA-account script',
+			};
+	}
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
 	// the compose project set for this or every later command
