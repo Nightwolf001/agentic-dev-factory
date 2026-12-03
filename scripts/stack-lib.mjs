@@ -161,10 +161,12 @@ export function syncBranch({ repo, ref, fetch = true }) {
 // The guard's protected branches (guard-lib.mjs) and trunk; `also` adds the repository's own (protectedFrom).
 const PROTECTED = new Set(['main', 'master', 'develop', 'preprod', 'trunk']);
 
-// The branches a repository's configuration treats as shared: its base branch and the branches a merge into marks a
-// task reviewed or done. None of them is a ticket branch, so the factory never pushes one.
+// The branches a repository's configuration treats as shared: its base branch, the branches a merge into marks a task reviewed
+// or done, and pr.sharedBranches (long-lived ones such as a QA branch). None of them is a ticket branch, so the factory never
+// pushes one, and auto-merge never calls one a dead base.
 export function protectedFrom(cfg) {
-	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto].filter((b) => typeof b === 'string' && b);
+	const shared = Array.isArray(cfg?.pr?.sharedBranches) ? cfg.pr.sharedBranches : [];
+	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto, ...shared].filter((b) => typeof b === 'string' && b);
 }
 
 // A trunk, release or configured shared branch (`also`, from protectedFrom): never a ticket branch.

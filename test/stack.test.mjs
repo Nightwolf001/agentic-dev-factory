@@ -508,6 +508,8 @@ test('protectedFrom names the configured base and merge-target branches', () => 
 	const cfg = { git: { baseBranch: 'staging' }, pr: { reviewedOnMergeInto: 'qa', doneOnMergeInto: 'prod' } };
 	assert.deepEqual(protectedFrom(cfg).sort(), ['prod', 'qa', 'staging']);
 	assert.deepEqual(protectedFrom({}), []);
+	// a long-lived shared branch (pr.sharedBranches) is never pushed by the factory either
+	assert.deepEqual(protectedFrom({ pr: { sharedBranches: ['qa-env', 'uat'] } }), ['qa-env', 'uat']);
 });
 
 test('pushBranch never force-pushes (a diverged origin makes it throw)', () => {

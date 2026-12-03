@@ -468,6 +468,13 @@ test('a PR whose base branch is gone is refused; one that is live merges; an unr
 	assert.deepEqual(w.result.reasons, ['base branch feat/shared state unknown']);
 });
 
+test('a base listed in pr.sharedBranches is never called dead, even when its tip is a merged PR head', async () => {
+	const config = withCfg({ pr: { ...cfg.pr, sharedBranches: ['qa'] } });
+	const h = harness({ pr: view({ baseRefName: 'qa' }), config, bases: { qa: { sha: 'f00d', merged: [{ number: 9, headRefOid: 'f00d' }] } } });
+	assert.equal((await run(h.args(), h.deps)).result.action, 'merged');
+	assert.ok(!h.ghCalls.some((a) => a[0] === 'api'));
+});
+
 test('a PR on a trunk or configured shared branch makes no base-branch call', async () => {
 	for (const baseRefName of ['main', 'develop', 'staging', undefined]) {
 		const h = harness({ pr: view({ baseRefName }), config: withCfg({ git: { baseBranch: 'staging' } }) });
