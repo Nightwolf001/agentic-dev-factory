@@ -2699,3 +2699,36 @@ test('the ledger is the repository folder a scheduled pass uses, whether DF_STAT
 		Object.assign(process.env, saved);
 	}
 });
+
+test('migration is open for 14 days after the ledger began: an old record with an old (or backdated) commit is refused after that', () => {
+	const ledger = freshLedger();
+	const root = makeRepo();
+	// a commit with a committer time long ago, as an old commit has or a backdated one claims
+	fs.writeFileSync(path.join(root, 'old.txt'), 'old\n');
+	g(root, 'add', '-A');
+	execFileSync('git', ['commit', '-qm', 'old'], {
+		cwd: root,
+		env: { ...process.env, GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z', GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z' },
+	});
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) {
+		const file = path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+		fs.writeFileSync(
+			file,
+			JSON.stringify({ axis, head: h, by: 'reviewer', summary: SUMMARY, counts, findings: [], at: '2020-01-02T00:00:00.000Z' }, null, 2),
+		);
+	}
+	const day = 24 * 3600 * 1000;
+	const startedAgo = (days) => fs.writeFileSync(ledger, JSON.stringify({ since: new Date(Date.now() - days * day).toISOString() }) + '\n');
+	startedAgo(5);
+	const ok = verify({ root, head: h, run, requireReview: true, key: 'APP-1' });
+	assert.equal(ok.ok, true);
+	startedAgo(15);
+	refused(
+		() => verify({ root, head: h, run, requireReview: true, key: 'APP-1' }),
+		/review step spec: [^;]*not in the review ledger[^;]*the 14 days in which records made before it are accepted have passed/,
+	);
+});

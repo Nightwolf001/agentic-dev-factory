@@ -1030,6 +1030,9 @@ function ledgerSince(lines, root, env = process.env) {
 	return Date.parse(now);
 }
 
+export const LEDGER_MIGRATION_DAYS = 14;
+const LEDGER_MIGRATION_MS = LEDGER_MIGRATION_DAYS * 24 * 3600 * 1000;
+
 // Seconds since the epoch at which `head` was committed, or null.
 function commitTime(root, head) {
 	try {
@@ -1059,8 +1062,11 @@ export function ledgerProblem(root, file, record = null, env = process.env) {
 	const since = ledgerSince(lines, root, env);
 	const at = Date.parse(record?.at);
 	const committed = record?.head ? commitTime(root, record.head) : null;
-	if (Number.isFinite(at) && at < since && committed !== null && (committed + 1) * 1000 <= since) return null;
-	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand; run the review again`;
+	// a committer time can be set by hand (git commit --date, rebase --committer-date-is-author-date), so the rule is open only for a
+	// while after the ledger began: long enough for the tasks in flight at the upgrade to finish
+	const open = Date.now() - since <= LEDGER_MIGRATION_MS;
+	if (open && Number.isFinite(at) && at < since && committed !== null && (committed + 1) * 1000 <= since) return null;
+	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand${open ? '' : `, and the ${LEDGER_MIGRATION_DAYS} days in which records made before it are accepted have passed`}; run the review again`;
 }
 
 // The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch
