@@ -87,3 +87,16 @@ test('the reviewer names the peer axis and its three stages, reads the stage pro
 	for (const stage of ['find', 'verify', 'recheck'])
 		assert.ok(fs.statSync(new URL(`../skills/review/peer/${stage}.md`, import.meta.url)).size > 200, stage);
 });
+
+test('the standards checklist rates a test that mocks the unit under test, or would pass with the change reverted, as High', () => {
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/review/SKILL.md', import.meta.url), 'utf8');
+	const section = skill.split(/^## /m).find((s) => s.startsWith('Test quality (standards step)')) ?? '';
+	assert.ok(section, 'skills/review/SKILL.md has a "Test quality (standards step)" section');
+	assert.match(section, /mocks the unit under test[^\n]*High/);
+	assert.match(section, /would pass with the change reverted[^\n]*High/);
+	assert.match(section, /only checks that a mock was called/);
+	assert.match(section, /skipped or focused test/);
+	assert.match(section, /peer step/, 'a claim that needs a run belongs to the peer step');
+	assert.match(reviewer, /Test quality \(standards step\)/, 'the reviewer is pointed at the checklist');
+});

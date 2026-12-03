@@ -51,6 +51,17 @@ Any new commit (a fix, a QA case change) invalidates both records: review starts
 
 Medium and Low findings do not block; they are listed in the PR body for the human reviewer.
 
+## Test quality (standards step)
+
+A test is how the next person knows the change works, so the standards step reads every test the diff adds or changes against the code it claims to cover:
+
+-   A test that mocks the unit under test is High: it tests the mock, so it passes whatever the unit does.
+-   A test that would pass with the change reverted is High: it does not test the change. Judge it by reading the assertions against the diff (what would each assertion see without the change?). The standards reviewer cannot revert the change; a claim that needs a run to settle belongs to the peer step, which executes it.
+-   An assertion that only checks that a mock was called, with no check of what the unit returned or changed, is High when it is the only check of an acceptance criterion, Medium otherwise.
+-   A snapshot accepted without review (a new or rewritten snapshot no assertion reads) is Medium.
+-   A skipped or focused test left in (`.skip`, `.only`, `xit`, `fit`, `test.todo` standing in for a criterion) is High.
+-   A missing edge-case test that is not an acceptance criterion stays Medium, as before.
+
 ## Learnings (standards step)
 
 Learnings are written at ship, so the reviewer does not run the check; `qa.mjs learnings check` runs there. The standards reviewer flags as a High finding any learnings file committed into the repository (`docs/plans/*/learnings.md` or similar): learnings live in the PR body, short and scoped. It also checks the diff and tests for real identifiers: fixtures use invented emails, phone numbers, tokens and device serials.
