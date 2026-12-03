@@ -409,6 +409,16 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (process.env.DF_FAKE_LOG) fs.appendFileSync(process.env.DF_FAKE_LOG, JSON.stringify({ args, cwd: process.cwd() }) + '\\n');
 if ((process.env.DF_FAKE_FAIL || '').split(',').includes(args[4])) { console.error('boom ' + args[4]); process.exit(1); }
+// with DF_FAKE_STORE, keep the servers in $CLAUDE_CONFIG_DIR/.claude.json as Claude does (type and an empty env filled in)
+if (process.env.DF_FAKE_STORE && args[0] === 'mcp' && (args[1] === 'add-json' || args[1] === 'remove')) {
+	const file = require('node:path').join(process.env.CLAUDE_CONFIG_DIR, '.claude.json');
+	let doc = {};
+	try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+	const where = args[3] === 'user' ? (doc.mcpServers ??= {}) : (((doc.projects ??= {})[process.cwd()] ??= {}).mcpServers ??= {});
+	if (args[1] === 'remove') delete where[args[4]];
+	else { const c = JSON.parse(args[5]); where[args[4]] = c.url ? { type: 'http', ...c } : { type: 'stdio', env: {}, ...c }; }
+	fs.writeFileSync(file, JSON.stringify(doc));
+}
 `,
 		{ mode: 0o755 },
 	);
@@ -575,14 +585,15 @@ test('applySync records only commands that succeeded, runs local-scope commands 
 	assert.deepEqual(calls.at(-1).args.slice(0, 5), ['mcp', 'add-json', '-s', 'local', '21st']);
 	assert.equal(fs.realpathSync(calls.at(-1).cwd), repo);
 	assert.deepEqual(JSON.parse(calls.at(-1).args[5]), catalog()['21st'].config);
-	// a failed removal stays recorded; a successful one does not
+	// a failed removal stays recorded; a successful one does not (Claude holds the entry as it was written)
+	const holds = { CLAUDE_CONFIG_DIR: claudeConfig({ user: { context7: asClaudeHolds(catalog().context7.config) } }) };
 	const removal = applySync(
 		{ add: [], remove: [{ id: 'context7', scope: 'user' }], skip: [] },
-		{ repo, env: { ...env, DF_FAKE_FAIL: 'context7' } },
+		{ repo, env: { ...env, ...holds, DF_FAKE_FAIL: 'context7' } },
 	);
 	assert.equal(removal.failed.length, 1);
 	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.user, ['context7']);
-	applySync({ add: [], remove: [{ id: 'context7', scope: 'user' }], skip: [] }, { repo, env });
+	applySync({ add: [], remove: [{ id: 'context7', scope: 'user' }], skip: [] }, { repo, env: { ...env, ...holds } });
 	assert.deepEqual(readManaged({ DF_STATE_DIR: stateDirectory }).mcp.user, []);
 	assert.equal(managedFile({ DF_STATE_DIR: stateDirectory }), path.join(stateDirectory, 'managed.json'));
 });
@@ -643,12 +654,27 @@ test('applySync removes an added server only while its entry is as the factory w
 	assert.equal(r.kept[0].how, 'claude mcp remove -s user context7');
 	assert.doesNotMatch(JSON.stringify(r), /secret/);
 	assert.deepEqual(readManaged(env).mcp.user, [], 'a server a person changed is theirs from now on');
-	// gone already: the removal goes ahead and the record is dropped
+	// Claude's config cannot be read: nothing is removed, the record stays for the next sync, and the reason is given
 	applySync(add, { repo: os.tmpdir(), env });
+	const unreadable = fs.mkdtempSync(path.join(os.tmpdir(), 'df-claude-config-'));
+	fs.writeFileSync(path.join(unreadable, '.claude.json'), '{ not json');
+	let calls = fake.calls().length;
+	r = applySync(remove, { repo: os.tmpdir(), env: { ...env, CLAUDE_CONFIG_DIR: unreadable } });
+	assert.equal(fake.calls().length, calls, 'claude mcp remove was not run');
+	assert.deepEqual(r.done, []);
+	assert.match(r.kept[0].why, /could not read Claude's config/);
+	assert.deepEqual(readManaged(env).mcp.user, ['context7']);
+	// Claude no longer holds it at that scope (gone, or kept under another path): the record is dropped, nothing is run
 	env = { ...env, CLAUDE_CONFIG_DIR: claudeConfig() };
+	calls = fake.calls().length;
 	r = applySync(remove, { repo: os.tmpdir(), env });
-	assert.equal(r.done.length, 1);
+	assert.equal(fake.calls().length, calls, 'claude mcp remove was not run');
+	assert.deepEqual(r.forgotten, [{ id: 'context7', scope: 'user', why: 'Claude no longer holds it at this scope' }]);
 	assert.deepEqual(readManaged(env).mcp.user, []);
+	// a missing config file is Claude holding nothing
+	applySync(add, { repo: os.tmpdir(), env });
+	r = applySync(remove, { repo: os.tmpdir(), env: { ...env, CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-none-')) } });
+	assert.equal(r.forgotten.length, 1);
 });
 
 test('an id list from an older managed.json is read as records with no hash, removed only while it matches the catalog', () => {
@@ -1008,6 +1034,8 @@ function sandbox() {
 		...process.env,
 		...fake.env,
 		DF_STATE_DIR: stateDirectory,
+		CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-claude-config-')),
+		DF_FAKE_STORE: '1',
 		DF_MCP_LISTING: path.join(stateDirectory, 'listing.txt'),
 		DF_MCP_FILE: path.join(repo, '.mcp.json'),
 	};

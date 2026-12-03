@@ -170,17 +170,24 @@ export const claudeConfigFile = (env = process.env) =>
 // The entry Claude holds for `id` at `scope` ('user', or 'project' for the local scope of `repo`): the object, null when Claude has
 // none there, undefined when the file cannot be read.
 export function claudeEntry(id, scope, repo, env = process.env) {
+	let text;
+	try {
+		text = fs.readFileSync(claudeConfigFile(env), 'utf8');
+	} catch (e) {
+		// no config file at all: Claude holds no server
+		return e?.code === 'ENOENT' ? null : undefined;
+	}
 	let doc;
 	try {
-		doc = JSON.parse(fs.readFileSync(claudeConfigFile(env), 'utf8'));
+		doc = JSON.parse(text);
 	} catch {
 		return undefined;
 	}
 	if (scope === 'user') return doc?.mcpServers?.[id] ?? null;
-	for (const key of [repoKey(repo), repo && path.resolve(repo)]) {
-		const e = key ? doc?.projects?.[key]?.mcpServers?.[id] : undefined;
-		if (e) return e;
-	}
+	// the local scope is keyed by a path Claude chose: match it by its real path, so /tmp and /private/tmp are one folder
+	const want = repoKey(repo);
+	for (const [key, project] of Object.entries(isObject(doc?.projects) ? doc.projects : {}))
+		if (want && repoKey(key) === want && project?.mcpServers?.[id]) return project.mcpServers[id];
 	return null;
 }
 
@@ -350,6 +357,7 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 	const done = [];
 	const failed = [];
 	const kept = [];
+	const forgotten = [];
 	const listOf = (scope) => (scope === 'user' ? managed.mcp.user : (managed.mcp.local[key] ??= []));
 	managed.mcp.records ??= { user: {}, local: {} };
 	const recordsOf = (scope) => (scope === 'user' ? managed.mcp.records.user : (managed.mcp.records.local[key] ??= {}));
@@ -369,27 +377,36 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 		if (action === 'remove') {
 			// only an entry still as the factory wrote it is removed: one a person changed is theirs from now on, and is left with a
 			// note. The comparison is with the recorded hash, or, for a record from an older file with none, with the catalog's entry.
-			// An entry Claude no longer has, or a config file that cannot be read, leaves the removal to `claude mcp remove`.
+			// A config file that cannot be read removes nothing and keeps the record for the next sync; an entry Claude no longer holds
+			// at that scope only drops the record, since `claude mcp remove` there would act on something the factory cannot see.
 			const current = claudeEntry(id, scope, repo, childEnv);
 			const rec = recordsOf(scope)[id];
-			if (current) {
-				let why = null;
-				let changed = [];
-				if (rec?.hash) {
-					if (entryHash(current) !== rec.hash) {
-						why = 'it was changed after dev-factory added it';
-						changed = cat[id]?.config ? changedFields(serverConfig(id, cat, env), current) : [];
-					}
-				} else {
-					const expected = cat[id]?.config ? serverConfig(id, cat, env) : null;
-					changed = expected ? changedFields(expected, current) : ['command'];
-					if (changed.length) why = "it is not the catalog's entry (recorded by an older dev-factory, without a hash)";
+			const how = `claude mcp remove -s ${claudeScope(scope)} ${id}`;
+			if (current === undefined) {
+				kept.push({ id, scope, why: `could not read Claude's config (${claudeConfigFile(childEnv)}) to check the entry`, changed: [], how });
+				continue;
+			}
+			if (current === null) {
+				forget(id, scope);
+				forgotten.push({ id, scope, why: 'Claude no longer holds it at this scope' });
+				continue;
+			}
+			let why = null;
+			let changed = [];
+			if (rec?.hash) {
+				if (entryHash(current) !== rec.hash) {
+					why = 'it was changed after dev-factory added it';
+					changed = cat[id]?.config ? changedFields(serverConfig(id, cat, env), current) : [];
 				}
-				if (why) {
-					forget(id, scope);
-					kept.push({ id, scope, why, changed, how: `claude mcp remove -s ${claudeScope(scope)} ${id}` });
-					continue;
-				}
+			} else {
+				const expected = cat[id]?.config ? serverConfig(id, cat, env) : null;
+				changed = expected ? changedFields(expected, current) : ['command'];
+				if (changed.length) why = "it is not the catalog's entry (recorded by an older dev-factory, without a hash)";
+			}
+			if (why) {
+				forget(id, scope);
+				kept.push({ id, scope, why, changed, how });
+				continue;
 			}
 		}
 		if (action === 'add' && cat[id]?.config && LAUNCHER_REF.test(String(cat[id].config.command)) && !fs.existsSync(launcherPath(env))) {
@@ -423,8 +440,8 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 		if (action === 'remove') forget(id, scope);
 		done.push({ id, scope, action });
 	}
-	if (done.length || kept.length) writeManaged(env, managed);
-	return { done, failed, kept };
+	if (done.length || kept.length || forgotten.length) writeManaged(env, managed);
+	return { done, failed, kept, forgotten };
 }
 
 // ---- the scheduled pass ----
