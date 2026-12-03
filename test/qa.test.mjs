@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import {
 	QaError,
 	baseFor,
+	bench,
+	benchSteps,
 	buildReadiness,
 	done,
 	globToRegExp,
@@ -2031,4 +2033,114 @@ test('a probe may reach a name environment.hosts lists, only while this machine 
 	looked.length = 0;
 	await sendProbe({ url: 'http://localhost/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['8.8.8.8']) });
 	assert.deepEqual(looked, []);
+});
+
+// ---- bench: the walk's own steps, timed against the same steps at the merge base ----
+test('benchSteps times each probe and each case from the walk it already made', () => {
+	const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+	const at = (ms) => new Date(t0 + ms).toISOString();
+	const m = {
+		startedAt: at(0),
+		cases: [
+			{ slug: 'b', status: 'pass', assertions: [{ step: 1, at: at(3000) }] },
+			{
+				slug: 'a',
+				status: 'pass',
+				assertions: [
+					{ step: 1, at: at(1000) },
+					{ step: 2, at: at(1500) },
+				],
+			},
+			{ slug: 'c', status: null },
+		],
+		evidence: [
+			{ case: 'a', step: 1, type: 'probe', ms: 120 },
+			{ case: 'a', step: 1, type: 'image' },
+		],
+	};
+	assert.deepEqual(benchSteps(m), { 'case a': 1000, 'case b': 2000, 'probe a 1': 120 });
+});
+
+function benchRun(root, ms) {
+	// a finished run whose one probe took `ms`, at the current HEAD
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	const file = path.join(root, '.dev-factory/qa', `run-${m.run}.json`);
+	const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+	j.evidence.push({ case: 'login', step: 1, type: 'probe', ms }, { case: 'arm', step: 1, type: 'probe', ms: 50 });
+	j.verdict = 'pass';
+	fs.writeFileSync(file, JSON.stringify(j));
+	return m.run;
+}
+
+test('bench compares with a run at the merge base and shows a step slower by the threshold and 200 ms as a regression', () => {
+	const root = makeRepo();
+	const baseRun = benchRun(root, 1000);
+	g(root, 'branch', '-f', 'basebr', 'HEAD');
+	g(root, 'checkout', '-qb', 'feat');
+	fs.writeFileSync(path.join(root, 'x.txt'), 'x');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	const run = benchRun(root, 1500);
+	const r = bench({ root, run, base: 'basebr' });
+	assert.equal(r.baseline.run, baseRun);
+	assert.equal(r.base, g(root, 'rev-parse', 'basebr'));
+	assert.deepEqual(r.regressions, [{ step: 'probe login 1', ms: 1500, baselineMs: 1000 }]);
+	const saved = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory/qa', `run-${run}.json`), 'utf8'));
+	assert.deepEqual(saved.bench.regressions, r.regressions, 'kept in the QA record for the report');
+	// 25% slower but under 200 ms more is noise; a higher threshold lets it pass
+	assert.deepEqual(bench({ root, run, base: 'basebr', threshold: 1.6 }).regressions, []);
+	const quick = benchRun(root, 1190);
+	assert.deepEqual(bench({ root, run: quick, base: 'basebr' }).regressions, []);
+});
+
+test('bench with no run at the merge base records the timings and no regression', () => {
+	const root = makeRepo();
+	g(root, 'branch', '-f', 'basebr', 'HEAD');
+	g(root, 'checkout', '-qb', 'feat');
+	fs.writeFileSync(path.join(root, 'x.txt'), 'x');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	const run = benchRun(root, 900);
+	const r = bench({ root, run, base: 'basebr' });
+	assert.equal(r.baseline, null);
+	assert.deepEqual(r.regressions, []);
+	assert.equal(r.steps['probe login 1'], 900);
+});
+
+test('qa.bench off (the default) adds nothing to done; on, done keeps the bench and never fails because of it', () => {
+	const root = makeRepo();
+	const cli = (...args) =>
+		spawnSync('node', [QA, ...args, '--worktree', root], { cwd: root, encoding: 'utf8', env: { ...process.env, DF_STATE_DIR: `${root}-state` } });
+	const walk = () => {
+		const m = start({ root, key: 'APP-1', profile: 'web' });
+		record({
+			root,
+			run: m.run,
+			caseSlug: 'login',
+			status: 'pass',
+			assertion: 'login screen shows the arm button',
+			screenshot: png(root, `b${m.run}a`, 60 + m.run),
+		});
+		record({
+			root,
+			run: m.run,
+			caseSlug: 'arm',
+			status: 'pass',
+			assertion: 'armed banner visible after tap',
+			screenshot: png(root, `b${m.run}b`, 80 + m.run),
+		});
+		return m.run;
+	};
+	const off = cli('done', '--run', String(walk()));
+	assert.equal(off.status, 0, off.stderr);
+	assert.equal(JSON.parse(off.stdout).bench, undefined);
+	assert.deepEqual(JSON.parse(cli('bench', '--run', '1').stdout), { enabled: false });
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory/config.json'), JSON.stringify({ qa: { bench: true } }));
+	const on = cli('done', '--run', String(walk()));
+	assert.equal(on.status, 0, on.stderr);
+	const out = JSON.parse(on.stdout);
+	assert.equal(out.verdict, 'pass');
+	assert.ok(out.bench && typeof out.bench.steps === 'object', 'the bench is kept with the run');
+	assert.deepEqual(out.bench.regressions, []);
 });

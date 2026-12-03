@@ -7,6 +7,9 @@
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
+//   qa.mjs bench   --run N   with qa.bench on: time each probe and case of the run against the same steps at the merge base
+//                            (a run there, in this worktree); a step over qa.benchThreshold and 200 ms slower is a regression,
+//                            shown in the QA report, never a failure. `done` does it itself when qa.bench is on
 //   qa.mjs retries --key KEY [--since ISO]   {pass, total}: failed runs since the pass start (run.json passStartedAt, else startedAt) and in all
 //   qa.mjs mark-na --key KEY --profile web|mobile|service --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
 //   qa.mjs verify  --head SHA (--key KEY | --run N) [--require-review true]   --key finds the run made at that head, or the not-applicable record
@@ -619,7 +622,7 @@ export async function probe({
 		type: 'probe',
 		name: `${caseSlug}-probe-${n}.json`,
 		text,
-		extra: { status: rec.status, ok: rec.ok },
+		extra: { status: rec.status, ok: rec.ok, ms: rec.ms },
 	});
 	m.evidence.push(entry);
 	writeJson(manifestPath(root, run), m);
@@ -640,6 +643,73 @@ export function done({ root, run }) {
 	m.finishedAt = new Date().toISOString();
 	writeJson(manifestPath(root, run), m);
 	return m;
+}
+
+// ---- bench: how long the walk's own steps took, against the same steps at the merge base ----
+// It times only what the walk already does: each probe (its `ms`) and each case (from the run's start, or the case recorded before
+// it, to the case's first recorded assertion). Nothing is run again for it. A step more than `threshold` times its time at the merge
+// base, and slower by at least `minMs`, is a regression; regressions are shown in the QA report and never fail the gate.
+export const BENCH_MIN_MS = 200;
+
+export function benchSteps(m) {
+	const steps = {};
+	const firstAt = (c) => Math.min(...(Array.isArray(c.assertions) ? c.assertions : []).map((a) => Date.parse(a?.at)).filter(Number.isFinite));
+	let prev = Date.parse(m.startedAt);
+	for (const c of (m.cases ?? []).filter((x) => x?.status && Number.isFinite(firstAt(x))).sort((x, y) => firstAt(x) - firstAt(y))) {
+		const at = firstAt(c);
+		if (Number.isFinite(prev)) steps[`case ${c.slug}`] = Math.max(0, at - prev);
+		prev = at;
+	}
+	for (const e of m.evidence ?? []) if (e?.type === 'probe' && Number.isFinite(e.ms)) steps[`probe ${e.case} ${e.step}`] = e.ms;
+	return steps;
+}
+
+// The newest finished run of the ticket at `head` in this worktree, or null.
+function runAt(root, key, head) {
+	const dir = stateDir(root);
+	if (!head || !fs.existsSync(dir)) return null;
+	let best = null;
+	for (const f of fs.readdirSync(dir).filter((name) => /^run-\d+\.json$/.test(name))) {
+		let r;
+		try {
+			r = readJson(path.join(dir, f));
+		} catch {
+			continue;
+		}
+		if (r?.key === key && r.head === head && r.verdict && (!best || r.run > best.run)) best = r;
+	}
+	return best;
+}
+
+export function bench({ root, run, threshold = 1.25, minMs = BENCH_MIN_MS, base = baseFor(root) }) {
+	const m = loadRun(root, run);
+	const steps = benchSteps(m);
+	let mergeBase = null;
+	try {
+		mergeBase = git(root, 'merge-base', m.head, base);
+	} catch {
+		/* the base is not resolvable: no baseline */
+	}
+	const before = mergeBase && mergeBase !== m.head ? runAt(root, m.key, mergeBase) : null;
+	const baseSteps = before ? before.bench?.steps ?? benchSteps(before) : {};
+	const regressions = Object.entries(steps)
+		.filter(
+			([step, ms]) =>
+				Number.isFinite(baseSteps[step]) && baseSteps[step] > 0 && ms > baseSteps[step] * threshold && ms - baseSteps[step] >= minMs,
+		)
+		.map(([step, ms]) => ({ step, ms, baselineMs: baseSteps[step] }));
+	m.bench = {
+		at: new Date().toISOString(),
+		head: m.head,
+		base: mergeBase,
+		baseline: before ? { run: before.run, head: before.head } : null,
+		threshold,
+		minMs,
+		steps,
+		regressions,
+	};
+	writeJson(manifestPath(root, run), m);
+	return m.bench;
 }
 
 // Minimal reader for a glob list (uiGlobs, nonUiGlobs) in profiles.yaml (no YAML dependency).
@@ -1195,6 +1265,7 @@ function debugCommand({ root, args, a }) {
 const READS_TREE = new Set([
 	'start',
 	'retries',
+	'bench',
 	'build-ready',
 	'record',
 	'probe',
@@ -1269,9 +1340,23 @@ async function main() {
 					hostMap: cfg().environment?.hosts ?? {},
 				});
 				break;
-			case 'done':
+			case 'done': {
 				result = done({ root, run: num(a.run) });
+				// qa.bench: time the walk against the merge base and keep it with the run; it never fails the gate
+				const q = cfg().qa ?? {};
+				if (q.bench === true)
+					try {
+						result = { ...result, bench: bench({ root, run: num(a.run), threshold: q.benchThreshold ?? 1.25 }) };
+					} catch (e) {
+						process.stderr.write(`qa: bench skipped (${e?.message ?? e})\n`);
+					}
 				break;
+			}
+			case 'bench': {
+				const q = cfg().qa ?? {};
+				result = q.bench === true ? bench({ root, run: num(a.run), threshold: q.benchThreshold ?? 1.25 }) : { enabled: false };
+				break;
+			}
 			case 'mark-na':
 				result = markNa({ root, key: a.key, profile: a.profile, reason: a.reason });
 				break;
@@ -1376,7 +1461,7 @@ async function main() {
 				break;
 			default:
 				console.error(
-					'usage: qa.mjs start|retries|record|done|mark-na|verify|build-ready|show|review|learnings|promote|scrub|debug|ticket (see header of this file)',
+					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|scrub|debug|ticket (see header of this file)',
 				);
 				process.exit(3);
 		}

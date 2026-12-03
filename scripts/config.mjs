@@ -744,6 +744,11 @@ export function validate(config, { env = process.env } = {}) {
 	const seed = dig(config, 'environment.seedCommand');
 	if (seed != null && (typeof seed !== 'string' || !seed)) problems.push('environment.seedCommand must be a command or null');
 	problems.push(...accountProblems(dig(config, 'qa.accounts')));
+	const benchOn = dig(config, 'qa.bench');
+	if (benchOn !== undefined && typeof benchOn !== 'boolean') problems.push('qa.bench must be true or false');
+	const benchThreshold = dig(config, 'qa.benchThreshold');
+	if (benchThreshold !== undefined && !(typeof benchThreshold === 'number' && Number.isFinite(benchThreshold) && benchThreshold >= 1))
+		problems.push('qa.benchThreshold must be a number of at least 1 (1.25: a step 25% slower than at the merge base is a regression)');
 	const buildFiles = dig(config, 'environment.buildFiles');
 	if (buildFiles !== undefined && !(Array.isArray(buildFiles) && buildFiles.every((g) => typeof g === 'string' && g)))
 		problems.push('environment.buildFiles must be a list of globs');

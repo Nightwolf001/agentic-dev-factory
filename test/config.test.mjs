@@ -1361,6 +1361,17 @@ test('scheduler.wakeWorkflows is an empty list by default: workflow names, never
 		);
 });
 
+test('qa.bench is off by default with a threshold of 1.25, and both are validated', () => {
+	const c = load();
+	assert.equal(c.qa.bench, false);
+	assert.equal(c.qa.benchThreshold, 1.25);
+	c.qa.bench = 'yes';
+	c.qa.benchThreshold = 0.9;
+	const p = validate(c).join('\n');
+	assert.match(p, /qa\.bench must be true or false/);
+	assert.match(p, /qa\.benchThreshold must be a number of at least 1/);
+});
+
 test('environment.hosts maps host names to loopback or private addresses, and nothing else', () => {
 	const c = load();
 	assert.deepEqual(c.environment.hosts, {}, 'empty by default');

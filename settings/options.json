@@ -819,6 +819,18 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"qa.bench": {
+			"group": "Review and QA",
+			"title": "Time the QA walk against the merge base",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"qa.benchThreshold": {
+			"group": "Review and QA",
+			"title": "How much slower a step may get",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"report.publish": {
 			"group": "Review and QA",
 			"title": "Where the QA report is published",

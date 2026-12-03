@@ -47,6 +47,7 @@ const SEVERITIES = ['Critical', 'High', 'Medium', 'Low'];
 const CUT_NOTE = '… (cut to fit the size limit)';
 // the order sections are shrunk in when the report is over the bound: what a reader needs least goes first; the verdict never
 const SHRINK_ORDER = [
+	'Performance',
 	'Previous runs',
 	'API requests',
 	'Before and after',
@@ -192,6 +193,23 @@ export function buildReport({
 		)
 		.join('\n');
 
+	// shown only for a run that was benched (qa.bench): a regression is information for the reader, never a failure
+	const b = m.bench;
+	if (b && typeof b === 'object') {
+		const n = Object.keys(b.steps ?? {}).length;
+		const pct = (x, y) => `+${Math.round((x / y - 1) * 100)}%`;
+		const rule = `more than ${Math.round(((Number(b.threshold) || 1.25) - 1) * 100)}% and ${Number(b.minMs) || 200} ms slower; this never fails the gate`;
+		const regs = (Array.isArray(b.regressions) ? b.regressions : []).map(
+			(r) =>
+				`- ${plain(r.step, 120)}: ${Math.round(Number(r.ms))} ms, ${Math.round(Number(r.baselineMs))} ms at ${head7(b.base)} (${pct(Number(r.ms), Number(r.baselineMs))})`,
+		);
+		sections.Performance = !b.baseline
+			? `No QA run at the merge base ${head7(b.base)} to compare with; ${n} step${n === 1 ? '' : 's'} timed.`
+			: regs.length
+				? [`Slower than at the merge base (run ${Number(b.baseline.run) || '?'}), ${rule}:`, ...regs].join('\n')
+				: `No step is slower than at the merge base (run ${Number(b.baseline.run) || '?'}, ${n} step${n === 1 ? '' : 's'} timed) by ${rule.replace('; this never fails the gate', '')}.`;
+	}
+
 	const earlier = list.slice(0, -1);
 	sections['Previous runs'] = earlier.length
 		? [
@@ -210,7 +228,10 @@ export function buildReport({
 		[
 			`# QA report: ${k}, run ${m.run}`,
 			...(linkLine ? [linkLine] : []),
-			...REPORT_SECTIONS.map((s) => `## ${s}\n${sections[s] || 'none'}`),
+			...REPORT_SECTIONS.flatMap((s) => [
+				`## ${s}\n${sections[s] || 'none'}`,
+				...(s === 'Tests and coverage' && sections.Performance ? [`## Performance\n${sections.Performance}`] : []),
+			]),
 			marker,
 		].join('\n\n') + '\n';
 	const body = () => finish(render());

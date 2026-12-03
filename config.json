@@ -217,7 +217,9 @@
 		"ports": []
 	},
 	"qa": {
-		"accounts": []
+		"accounts": [],
+		"bench": false,
+		"benchThreshold": 1.25
 	},
 	"mobile": {
 		"appDir": null,
