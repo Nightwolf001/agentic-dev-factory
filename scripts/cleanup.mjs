@@ -34,6 +34,7 @@ import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { aliveVia, clearStale, staleness, startOf, walkLockDir } from './walk-lock.mjs';
 import { backupDiff, worktreeRoot } from './worktree.mjs';
+import { liveWorktrees } from './run-context.mjs';
 
 const SELF = path.dirname(fileURLToPath(import.meta.url));
 
@@ -424,28 +425,42 @@ const realOr = (p) => {
 	}
 };
 
-// The task worktrees of `repo` that sit in the worktree folder `root`: [{ path, branch }]. The main checkout, a detached head and a
-// worktree anywhere else are never listed, so nothing outside the factory's own folder is ever a candidate.
+// The task worktrees of `repo` that sit in the worktree folder `root`: [{ path, branch }]. The main checkout (always the first
+// entry git lists), a detached head and a worktree anywhere else are never listed, so nothing outside the factory's own folder is
+// ever a candidate.
 export function taskWorktrees(repo, root, run = defaultRun) {
 	const r = run('git', ['-C', repo, 'worktree', 'list', '--porcelain']);
 	if (r.status !== 0) return [];
 	const inside = realOr(root) + path.sep;
 	const out = [];
 	let cur = null;
+	let first = true;
 	for (const line of `${r.stdout}\n`.split('\n')) {
 		if (line.startsWith('worktree ')) cur = { path: line.slice(9), branch: null };
 		else if (line.startsWith('branch ') && cur) cur.branch = line.slice(7).replace(/^refs\/heads\//, '');
 		else if (line === '' && cur) {
-			if (cur.branch && realOr(cur.path).startsWith(inside)) out.push({ path: realOr(cur.path), branch: cur.branch });
+			if (!first && cur.branch && realOr(cur.path).startsWith(inside)) out.push({ path: realOr(cur.path), branch: cur.branch });
+			first = false;
 			cur = null;
 		}
 	}
 	return out;
 }
 
+// The worktrees an agent is bound to now, in this repository's state folder and in the machine folder (where an interactive
+// /build or /quick keeps its bindings): those are being worked in, whatever their PR says.
+export function liveTaskWorktrees(state, env = process.env) {
+	const machine = path.join(env.HOME || os.homedir(), '.dev-factory');
+	const roots = new Set();
+	for (const dir of new Set([state, machine].filter(Boolean))) for (const w of liveWorktrees({ ...env, DF_STATE_DIR: dir })) roots.add(realOr(w));
+	return [...roots];
+}
+
 // Why a worktree must stay, or null when its work is merged and nothing would be lost by removing it. Only a merged PR counts:
 // a branch that is merely contained in the base is also what a new worktree with no commits looks like.
-function keepReason({ repo, wt, run }) {
+function keepReason({ repo, wt, run, live }) {
+	if (!fs.existsSync(path.join(wt.path, '.dev-factory', 'run.json'))) return 'it has no .dev-factory/run.json, so the factory did not make it';
+	if (live.includes(wt.path)) return 'an agent is bound to it';
 	if (fs.existsSync(path.join(wt.path, '.dev-factory', 'blocked.json'))) return 'the task is blocked';
 	const r = run('gh', ['pr', 'list', '--head', wt.branch, '--state', 'all', '--json', 'number,state,headRefOid', '--limit', '20'], {
 		cwd: repo,
@@ -469,33 +484,41 @@ function keepReason({ repo, wt, run }) {
 	return null;
 }
 
-// Removes the worktrees whose PR is merged, each with its compose stack and the containers, images, networks and volumes labelled
-// with its own df-<key> project, and its local branch. Uncommitted changes are saved to <state>/backups first. Blocked, open, draft
-// and PR-less worktrees stay, and so does every worktree when GitHub cannot be read. Never a prune, never an unlabelled image.
-// -> { done: [...], left: [...] }
+// The compose project of a worktree: the one its env.json recorded, else the key's. -> { project, recorded }
+function projectOf(wt) {
+	try {
+		const recorded = JSON.parse(fs.readFileSync(path.join(wt.path, '.dev-factory', 'env.json'), 'utf8'))?.project;
+		if (typeof recorded === 'string' && /^df-[a-z0-9_-]+$/.test(recorded)) return { project: recorded, recorded: true };
+	} catch {
+		/* no stack on record: the project is the key's */
+	}
+	return { project: projectFor(path.basename(wt.path)), recorded: false };
+}
+
+// Removes the worktrees whose PR is merged, with their local branch, and then the containers, images, networks and volumes labelled
+// with their own df-<key> project. Uncommitted changes are saved to <state>/backups first. Blocked, open, draft and PR-less
+// worktrees stay, so do one without a run record and one an agent is bound to, and every worktree stays when GitHub cannot be read.
+// Docker is touched only after the worktree is gone, and not when its project name from the key alone is shared with another
+// worktree (A.1 and A-1 both map to df-a-1). Never a prune, never an unlabelled image. -> { done: [...], left: [...] }
 export function mergedCleanup({
 	repo,
 	root,
 	run = defaultRun,
 	state = process.env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'),
 	dryRun = false,
+	live = liveTaskWorktrees(state),
 }) {
 	const done = [];
 	const left = [];
-	for (const wt of taskWorktrees(repo, root, run)) {
-		const why = keepReason({ repo, wt, run });
+	const all = taskWorktrees(repo, root, run);
+	const keyProjects = all.map((w) => projectFor(path.basename(w.path)));
+	for (const wt of all) {
+		const why = keepReason({ repo, wt, run, live });
 		if (why) {
 			left.push({ what: 'worktree', target: wt.path, why });
 			continue;
 		}
-		const key = path.basename(wt.path);
-		let project = projectFor(key);
-		try {
-			const recorded = JSON.parse(fs.readFileSync(path.join(wt.path, '.dev-factory', 'env.json'), 'utf8'))?.project;
-			if (typeof recorded === 'string' && /^df-[a-z0-9_-]+$/.test(recorded)) project = recorded;
-		} catch {
-			/* no stack on record: the project is the key's */
-		}
+		const { project, recorded } = projectOf(wt);
 		if (dryRun) {
 			done.push({ what: 'worktree removed', target: wt.path, result: 'would run', project });
 			continue;
@@ -511,8 +534,14 @@ export function mergedCleanup({
 			left.push({ what: 'worktree', target: wt.path, why: `${backup.skipped.length} untracked file(s) the backup cannot keep` });
 			continue;
 		}
-		if (fs.existsSync(path.join(wt.path, '.dev-factory', 'env.json')))
-			run('bash', [path.join(SELF, 'e2e-env.sh'), 'down', '--worktree', wt.path], { timeout: 300000 });
+		const removed = run('git', ['-C', repo, 'worktree', 'remove', '--force', wt.path]).status === 0;
+		if (removed) run('git', ['-C', repo, 'branch', '-D', wt.branch]);
+		done.push({ what: 'worktree removed', target: wt.path, result: removed ? 'removed' : 'failed', backup: backup.file ?? null });
+		if (!removed) continue;
+		if (!recorded && keyProjects.filter((p) => p === project).length > 1) {
+			left.push({ what: 'docker objects', target: project, why: `the project name is ambiguous: another worktree's key maps to ${project}` });
+			continue;
+		}
 		const label = `label=com.docker.compose.project=${project}`;
 		const ids = (args) =>
 			run('docker', args)
@@ -528,35 +557,34 @@ export function mergedCleanup({
 				done.push({ what: `${kind}s removed`, target: project, result: ok ? `${found.length} removed` : 'failed' });
 			}
 		}
-		const removed = run('git', ['-C', repo, 'worktree', 'remove', '--force', wt.path]).status === 0;
-		if (removed) run('git', ['-C', repo, 'branch', '-D', wt.branch]);
-		done.push({ what: 'worktree removed', target: wt.path, result: removed ? 'removed' : 'failed', backup: backup.file ?? null });
 	}
 	return { done, left };
 }
 
-// Free space, in GB, on the volume that holds `dir` (df -Pk), or null when it cannot be read.
-export function freeGb(dir, run = defaultRun) {
-	let at = dir;
+// Free space, in GB, on the volume that holds `dir` (statfs: blocks available to this user times the block size), or null when it
+// cannot be read. A folder that does not exist yet is read on its nearest existing parent.
+export function freeGb(dir, statfs = fs.statfsSync) {
+	let at = path.resolve(dir);
 	while (!fs.existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
-	const r = run('df', ['-Pk', at]);
-	const line = r.status === 0 ? r.stdout.trim().split('\n').at(-1) : '';
-	const kb = Number(line.split(/\s+/)[3]);
-	return Number.isFinite(kb) && line ? Math.round((kb / (1024 * 1024)) * 10) / 10 : null;
+	try {
+		const s = statfs(at);
+		const bytes = Number(s.bavail) * Number(s.bsize);
+		return Number.isFinite(bytes) ? Math.round((bytes / 1024 ** 3) * 10) / 10 : null;
+	} catch {
+		return null;
+	}
 }
 
-// The disk check a pass starts with: below cleanup.minFreeGb it runs the merged-only clean-up (when cleanup.mergedWorktrees is on)
-// and reads the space again. -> { path, freeGb, minFreeGb, low, cleaned? }. A space that cannot be read is never low: a broken
-// df must not stop the factory.
-export function diskCheck({ repo, root, run = defaultRun, state, cfg = load() }) {
+// The check a pass starts with: the merged-only clean-up (when cleanup.mergedWorktrees is on), then the free space against
+// cleanup.minFreeGb. -> { path, freeGb, minFreeGb, low, cleaned? }. A space that cannot be read is never low: a broken read must
+// not stop the factory.
+export function diskCheck({ repo, root, run = defaultRun, state, cfg = load(), statfs = fs.statfsSync, live }) {
 	const minFreeGb = get('cleanup.minFreeGb', { config: cfg }) ?? 10;
-	const out = { path: root, freeGb: freeGb(root, run), minFreeGb, low: false };
-	if (out.freeGb == null || out.freeGb >= minFreeGb) return out;
-	if (get('cleanup.mergedWorktrees', { config: cfg }) !== false) {
-		out.cleaned = mergedCleanup({ repo, root, run, state });
-		out.freeGb = freeGb(root, run) ?? out.freeGb;
-	}
-	out.low = out.freeGb < minFreeGb;
+	const out = { path: root };
+	if (get('cleanup.mergedWorktrees', { config: cfg }) !== false) out.cleaned = mergedCleanup({ repo, root, run, state, ...(live ? { live } : {}) });
+	out.freeGb = freeGb(root, statfs);
+	out.minFreeGb = minFreeGb;
+	out.low = out.freeGb != null && out.freeGb < minFreeGb;
 	return out;
 }
 

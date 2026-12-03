@@ -534,24 +534,25 @@ test('a pass that ended with "tick: aborted" discards the frontier it was about 
 // ---- the disk check at pass start ----
 
 test('a pass on a disk below cleanup.minFreeGb starts with no new slots and tells the session; enough space changes nothing', () => {
-	const pass = (availableKb) => {
-		const f = passFixture({ result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' });
-		fs.writeFileSync(
-			path.join(f.home, 'bin/df'),
-			`#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/disk3 999999999 1 ${availableKb} 50% /"\n`,
-			{ mode: 0o755 },
+	// the real free space of the test machine, against a threshold no disk meets and one every disk meets
+	const pass = (minFreeGb) => {
+		const f = passFixture(
+			{ result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' },
+			{ config: { cleanup: { minFreeGb } } },
 		);
 		f.tick();
 		const read = (name) => fs.readFileSync(path.join(f.home, name), 'utf8').trim();
 		return { slots: read('slots'), low: read('disk-low'), log: fs.readFileSync(f.env.DF_LOG, 'utf8') };
 	};
-	const low = pass(2 * 1024 * 1024);
+	const low = pass(1e9);
 	assert.equal(low.low, '1', low.log);
 	assert.equal(low.slots, '0');
-	assert.match(low.log, /disk: 2 GB free, below cleanup\.minFreeGb 10: no new task this pass/);
-	const fine = pass(50 * 1024 * 1024);
+	assert.match(low.log, /disk: [\d.]+ GB free, below cleanup\.minFreeGb 1000000000: no new task this pass/);
+	assert.match(low.log, /"cleaned"/, 'the merged clean-up ran');
+	const fine = pass(0);
 	assert.equal(fine.low, 'unset', fine.log);
 	assert.notEqual(fine.slots, '0');
+	assert.match(fine.log, /"cleaned"/, 'the merged clean-up runs on every pass, not only on a low disk');
 });
 
 // ---- the pass starts from the generated MCP config ----

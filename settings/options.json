@@ -1030,7 +1030,7 @@
 		},
 		"cleanup.mergedWorktrees": {
 			"group": "Runtime",
-			"title": "Remove merged worktrees when the disk is low",
+			"title": "Remove merged worktrees at the start of each pass",
 			"type": "boolean",
 			"scopeHint": "project"
 		}

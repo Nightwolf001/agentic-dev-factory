@@ -63,16 +63,20 @@ if [ -z "$MODEL" ] || [ -z "$EFFORT" ]; then
 fi
 git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
-# the disk check: free space on the volume of the worktree folder against cleanup.minFreeGb. Below it, the worktrees whose PR is
-# merged go first (cleanup.mergedWorktrees); still below, the pass finishes what is in flight and claims no new task. A check that
-# cannot run never stops a pass.
+# the merged-only clean-up and the disk check, on every pass: the worktrees whose PR is merged go first (cleanup.mergedWorktrees),
+# then the free space on the volume of the worktree folder is read against cleanup.minFreeGb. Below it, the pass finishes what is in
+# flight and claims no new task. A check that cannot run, or a space that cannot be read, never stops a pass.
 DISK_LOW=0
 disk="$(node "$DIR/scripts/cleanup.mjs" --disk --repo "$REPO" 2>> "$LOG")"
 printf '%s\n' "$disk" >> "$LOG"
-if [ -n "$disk" ] && DISK_JSON="$disk" node -e 'process.exit(JSON.parse(process.env.DISK_JSON).low === true ? 0 : 1)' 2>/dev/null; then
-  DISK_LOW=1
-  echo "$(date -u +%FT%TZ) disk: $(DISK_JSON="$disk" node -e 'const d = JSON.parse(process.env.DISK_JSON); process.stdout.write(`${d.freeGb} GB free, below cleanup.minFreeGb ${d.minFreeGb}`)'): no new task this pass" >> "$LOG"
-fi
+disk_state="$(DISK_JSON="$disk" node -e 'try { const d = JSON.parse(process.env.DISK_JSON); process.stdout.write(d.freeGb == null ? "unknown" : d.low === true ? `low ${d.freeGb} ${d.minFreeGb}` : "ok") } catch { process.stdout.write("unknown") }' 2>/dev/null)"
+case "$disk_state" in
+  low\ *)
+    DISK_LOW=1
+    set -- $disk_state
+    echo "$(date -u +%FT%TZ) disk: $2 GB free, below cleanup.minFreeGb $3: no new task this pass" >> "$LOG" ;;
+  unknown) echo "$(date -u +%FT%TZ) disk: free space unknown, the pass goes on" >> "$LOG" ;;
+esac
 
 # cheap preflight: a session starts only when the check says there is work, so a tracker or gh failure costs nothing
 . "$DIR/scripts/preflight.sh"
