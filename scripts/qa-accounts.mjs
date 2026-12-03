@@ -11,6 +11,8 @@
 //
 // Accounts of the older form, `environments.<ENV>.remote.accounts` with the variables DF_REMOTE_<ENV>_<ACCOUNT>_USER and
 // _PASSWORD, are read for one release as accounts named <ENV>-<ACCOUNT>.
+import fs from 'node:fs';
+import path from 'node:path';
 import { load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -77,10 +79,20 @@ export function allAccounts(config) {
 
 // A ci account is for the CI server's own jobs: it is offered only where CI is set and never inside a factory run, so an agent
 // never sees one.
-export const ciAllowed = (env = process.env) => !!env.CI && !['0', 'false'].includes(String(env.CI).toLowerCase()) && env.DF_ACTIVE !== '1';
+// DF_ACTIVE and CI are the caller's to set, so a worktree that holds a run (a .dev-factory/run.json at `cwd` or above) refuses too,
+// whatever they say: an agent works inside one.
+export function inRunTree(cwd = process.cwd()) {
+	for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+		if (fs.existsSync(path.join(dir, '.dev-factory', 'run.json'))) return true;
+		if (path.dirname(dir) === dir) return false;
+	}
+}
 
-export function offered(config, env = process.env) {
-	return allAccounts(config).filter((a) => a.env !== 'ci' || ciAllowed(env));
+export const ciAllowed = (env = process.env, cwd = process.cwd()) =>
+	!!env.CI && !['0', 'false'].includes(String(env.CI).toLowerCase()) && env.DF_ACTIVE !== '1' && !inRunTree(cwd);
+
+export function offered(config, env = process.env, cwd = process.cwd()) {
+	return allAccounts(config).filter((a) => a.env !== 'ci' || ciAllowed(env, cwd));
 }
 
 export class AccountError extends Error {
@@ -90,11 +102,14 @@ export class AccountError extends Error {
 	}
 }
 
-export function account(config, name, env = process.env) {
+export function account(config, name, env = process.env, cwd = process.cwd()) {
 	const a = allAccounts(config).find((x) => x.name === name);
 	if (!a) throw new AccountError(`no QA account called ${name} (qa.accounts; list them with qa-env.sh list)`);
-	if (a.env === 'ci' && !ciAllowed(env))
-		throw new AccountError(`${name} is a ci account: it is used only by the CI server's own jobs (CI set, outside a factory run)`, 3);
+	if (a.env === 'ci' && !ciAllowed(env, cwd))
+		throw new AccountError(
+			`${name} is a ci account: it is used only by the CI server's own jobs (CI set, outside a factory run and its worktree)`,
+			3,
+		);
 	return a;
 }
 
@@ -104,8 +119,11 @@ export function remoteVars(config, envName, name = '') {
 	const remote = config?.environments?.[envName]?.remote ?? {};
 	const own = name ? allAccounts(config).find((a) => !a.legacy && a.name === name) : null;
 	if (own) {
-		if (!['staging', 'production'].includes(own.env))
-			throw new AccountError(`${name} is a ${own.env} account; a remote environment signs in with a staging or production one`);
+		// a production remote takes a production account and any other remote a staging one: an account is never used on an
+		// environment it was not declared for
+		const want = envName === 'production' ? 'production' : 'staging';
+		if (own.env !== want)
+			throw new AccountError(`${name} is a ${own.env} account; the remote environment ${envName} signs in with a ${want} one`);
 		return { userVar: own.userVar, passwordVar: own.passwordVar, account: name };
 	}
 	const accounts = Array.isArray(remote.accounts) ? remote.accounts : [];

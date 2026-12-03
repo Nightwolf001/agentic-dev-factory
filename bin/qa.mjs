@@ -286,11 +286,13 @@ export function qaRetries({ root, key, since = null }) {
 	return { pass: failedRunCount(root, key, since), total: failedRunCount(root, key) };
 }
 
-// The start of the pass now working in the tree: run.json passStartedAt (written on a resume), else startedAt (the claim).
+// The start of the pass now working in the tree: the later of run.json passStartedAt (written on a resume) and startedAt (the
+// claim), so a fresh claim on a reused worktree is not dated by a resume of an earlier run.
 export function passStart(root) {
 	try {
 		const run = readJson(path.join(root, '.dev-factory', 'run.json'));
-		return run.passStartedAt ?? run.startedAt ?? null;
+		const times = [run.passStartedAt, run.startedAt].filter((t) => Number.isFinite(Date.parse(t)));
+		return times.sort((x, y) => Date.parse(y) - Date.parse(x))[0] ?? null;
 	} catch {
 		return null;
 	}

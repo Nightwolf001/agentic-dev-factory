@@ -840,6 +840,25 @@ function listsByEnv(tokens) {
 	return !t.slice(1).some((x) => !x.startsWith('-') && !/^\w+=/.test(x));
 }
 
+// Whether ps is asked for the environment of the processes it lists: an e or E option, in the dash form (-E, -eww) or the BSD
+// form (eww, auxeww). The value of a dash option that takes one (-o command, -p 1) is not an option; BSD letters take none. -e (every process) is refused
+// with them: the letter means one thing or the other depending on the ps, so the refusal does not guess.
+const PS_VALUE = new Set(['o', 'O', 'p', 'U', 'u', 'G', 'g', 't', 'M', 'N', 'q']);
+function psShowsEnv(args) {
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		const letters = a.startsWith('--') ? '' : a.startsWith('-') ? a.slice(1) : i === 0 && /^[A-Za-z]+$/.test(a) ? a : '';
+		for (let j = 0; j < letters.length; j++) {
+			if (letters[j] === 'e' || letters[j] === 'E') return true;
+			if (a.startsWith('-') && PS_VALUE.has(letters[j])) {
+				if (j === letters.length - 1) i++;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
 // \b around a variable name: a name inside a longer one (QA_USER in MY_QA_USER_2) is another variable
 const namesVar = (seg, name) => new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(seg);
 
@@ -851,6 +870,8 @@ function denyCommon(seg, tokens, cmd, vars, ctxRole, accountVars = []) {
 	if (cmd === 'eval') return 'eval is not allowed';
 	// the QA account of a remote environment is in the pass's environment so that qa-login.sh and the cases can use it; a run does not print it
 	if (FACTORY_ROLES.has(ctxRole)) {
+		if (cmd === 'ps' && psShowsEnv(tokens.slice(tokens.findIndex((t) => base(t) === 'ps') + 1)))
+			return 'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets';
 		if (/DF_REMOTE_\w*_(USER|PASSWORD)/i.test(seg) || /\/proc\/[\w$]+\/environ/.test(seg))
 			return 'the QA account variables (DF_REMOTE_*) are used by qa-login.sh and by cases through the environment; a command does not name or print them';
 		const named = accountVars.find((v) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && namesVar(seg, v));
@@ -1646,6 +1667,15 @@ function judge(command, ctx) {
 			deny: true,
 			reason: 'dev-factory guard: GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else; a run does not set them',
 		};
+	// CI and DF_ACTIVE say whose environment this is (a ci QA account is offered only on the CI server, outside a pass): a run neither
+	// sets nor clears them
+	if (
+		FACTORY_ROLES.has(ctx.role) &&
+		(assigned.some((v) => v.name === 'CI' || v.name === 'DF_ACTIVE') ||
+			/(^|[\s;&|(`])unset\s[^;&|\n]*\b(CI|DF_ACTIVE)\b/.test(command) ||
+			/(^|[\s;&|(`])env\s[^;&|\n]*(-u\s*|--unset[=\s])(CI|DF_ACTIVE)\b/.test(command))
+	)
+		return { deny: true, reason: 'dev-factory guard: CI and DF_ACTIVE say whose environment this is; a run does not set or clear them' };
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
 	// the compose project set for this or every later command

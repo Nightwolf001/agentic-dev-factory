@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { load } from './config.mjs';
-import { evaluateMcp } from './mcp-guard-lib.mjs';
+import { evaluateMcp, redactMaestroOutput } from './mcp-guard-lib.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { FACTORY_AGENT, judgedRole, resolveRun, unboundReason } from './run-context.mjs';
 
@@ -22,7 +22,8 @@ function judge(evt, factory) {
 	}
 	// a claude.ai connector is guarded only inside a factory run, never in the person's own sessions (resolveRun never throws)
 	const resolved = resolveRun({ cwd: evt.cwd || process.cwd(), agentType: evt.agent_type, agentId: evt.agent_id });
-	if (factory && resolved.unbound) refuse(unboundReason('Bind first with the Bash tool'));
+	// after a tool ran there is nothing to refuse, only output to redact, which an unbound agent's needs as much as any
+	if (factory && resolved.unbound && evt.hook_event_name !== 'PostToolUse') refuse(unboundReason('Bind first with the Bash tool'));
 	const { run } = resolved;
 	const inRun = process.env.DF_ACTIVE === '1' || !!run;
 	const role = factory && run ? judgedRole(run) : run?.role;
@@ -42,7 +43,22 @@ function judge(evt, factory) {
 		/* no environment recorded */
 	}
 	const secrets = [...accountVars, ...secretEnv].map((n) => process.env[n]).filter((v) => typeof v === 'string' && v.length >= 3);
-	const verdict = evaluateMcp({ toolName: evt.tool_name, toolInput: evt.tool_input, config, inRun, role, secrets, accountVars });
+	// after a Maestro tool ran: what Claude sees of its output is redacted of the account values (PostToolUse, updatedMCPToolOutput)
+	if (evt.hook_event_name === 'PostToolUse') {
+		const out = /^mcp__(?:plugin_dev-factory_)?maestro__/i.test(evt.tool_name ?? '') ? redactMaestroOutput(evt.tool_response, secrets) : null;
+		if (out) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', updatedMCPToolOutput: out } }) + '\n');
+		process.exit(0);
+	}
+	const verdict = evaluateMcp({
+		toolName: evt.tool_name,
+		toolInput: evt.tool_input,
+		config,
+		inRun,
+		role,
+		secrets,
+		accountVars,
+		cwd: evt.cwd || process.cwd(),
+	});
 	if (verdict.deny) refuse(verdict.reason);
 	process.exit(0);
 }

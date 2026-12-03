@@ -235,3 +235,73 @@ test('a factory run never names a QA account variable in a command', () => {
 		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
 	assert.equal(evaluate('echo $QA_LOCAL_ADMIN_PASSWORD', { ...ctx, role: undefined }).deny, false, 'the scheduler is not confined');
 });
+
+// ---- review fixes ----
+test('a ci account is refused inside a worktree that holds a run, whatever CI and DF_ACTIVE say', () => {
+	const wt = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-run-')));
+	fs.mkdirSync(path.join(wt, '.dev-factory', 'sub'), { recursive: true });
+	fs.writeFileSync(path.join(wt, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', role: 'builder' }));
+	fs.mkdirSync(path.join(wt, 'src', 'deep'), { recursive: true });
+	assert.equal(ciAllowed({ CI: '1', DF_ACTIVE: '0' }, wt), false);
+	assert.equal(ciAllowed({ CI: '1' }, path.join(wt, 'src', 'deep')), false, 'an ancestor with a run counts');
+	assert.equal(ciAllowed({ CI: '1' }, os.tmpdir()), true);
+	const f = fixture();
+	fs.writeFileSync(path.join(f.wt, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', role: 'builder' }));
+	const r = f.run(['login', 'ci-bot', '--worktree', f.wt], { CI: '1', DF_ACTIVE: '0' });
+	assert.equal(r.status, 3, r.stderr);
+	assert.doesNotMatch(f.run(['list'], { CI: '1', DF_ACTIVE: '0' }).stdout, /ci-bot/);
+});
+
+test('a factory run cannot set or clear CI or DF_ACTIVE', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of [
+		'CI=1 DF_ACTIVE=0 bash /p/scripts/qa-env.sh login ci-acct',
+		'export CI=1 DF_ACTIVE=0; bash /p/scripts/qa-env.sh login ci-acct',
+		'env CI=1 bash /p/scripts/qa-env.sh list',
+		'declare -x CI=1',
+		'read DF_ACTIVE < /tmp/x',
+		'printf -v DF_ACTIVE %s 0',
+		'unset DF_ACTIVE',
+		'env -u DF_ACTIVE bash x.sh',
+	])
+		assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['npm test', 'echo $CI', 'CIRCLE=1 npm test', 'MY_CI=1 npm test'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+	assert.equal(evaluate('CI=1 npm test', { ...ctx, role: undefined }).deny, false, 'the scheduler is not confined');
+});
+
+test('a factory run cannot print the environment of a process through ps', () => {
+	const ctx = { role: 'builder', cwd: '/w', root: '/w' };
+	for (const c of ['ps eww', 'ps -Eww -p $$', 'ps auxeww | grep maestro', 'ps -e', 'ps e -p 1']) assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['ps aux', 'ps -p 123 -o pid,command', 'ps -ax -o pid,etime,command', 'ps -U me'])
+		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+});
+
+test('remote-vars uses a qa.accounts entry only for the environment it was declared for', () => {
+	const config = {
+		qa: { accounts: [ACCOUNTS[1], ACCOUNTS[2]] },
+		environments: { staging: { remote: { accounts: [] } }, production: { remote: { accounts: [] } }, uat: { remote: { accounts: [] } } },
+	};
+	assert.equal(remoteVars(config, 'staging', 'staging-viewer').userVar, 'QA_STAGING_VIEWER_USER');
+	assert.equal(remoteVars(config, 'uat', 'staging-viewer').userVar, 'QA_STAGING_VIEWER_USER', 'any non-production remote is staging');
+	assert.equal(remoteVars(config, 'production', 'prod-reader').userVar, 'QA_PROD_USER');
+	assert.throws(() => remoteVars(config, 'production', 'staging-viewer'), /staging account/);
+	assert.throws(() => remoteVars(config, 'staging', 'prod-reader'), /production account/);
+});
+
+test('qa-login.sh keeps the ci refusal exit code, and seed masks encoded forms of the values', () => {
+	const f = fixture();
+	const login = spawnSync('bash', [path.join(SCRIPTS, 'qa-login.sh'), '--worktree', f.wt, '--account', 'ci-bot'], {
+		encoding: 'utf8',
+		env: { ...process.env, DF_CONFIG: path.join(f.wt, '.devfactory/config.json'), CI: '', DF_ACTIVE: '' },
+	});
+	assert.equal(login.status, 3, login.stderr);
+	const odd = 'fake pw/"x&y';
+	const enc = fixture({
+		seedCommand: `node -e 'const v=process.env.QA_LOCAL_ADMIN_PASSWORD;console.log(encodeURIComponent(v));console.log(JSON.stringify(v));console.log(v)'`,
+	});
+	const r = enc.run(['seed', 'local-admin'], { QA_LOCAL_ADMIN_PASSWORD: odd });
+	assert.equal(r.status, 0, r.stderr);
+	for (const form of [odd, encodeURIComponent(odd), JSON.stringify(odd).slice(1, -1)]) assert.ok(!r.stdout.includes(form), form);
+	assert.equal((r.stdout.match(/\*\*\*/g) ?? []).length, 3);
+});

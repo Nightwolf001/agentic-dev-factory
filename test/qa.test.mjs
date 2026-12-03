@@ -17,6 +17,7 @@ import {
 	markNa,
 	noBehaviourGlobsFor,
 	nonUiGlobsFor,
+	passStart,
 	qaRetries,
 	record,
 	start,
@@ -2022,11 +2023,11 @@ test('a probe may reach a name environment.hosts lists, only while this machine 
 		looked.push(name);
 		return addrs.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
 	};
-	const rec = await sendProbe({ url: 'http://api.local/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1']) });
+	const rec = await sendProbe({ url: 'http://api.local/x', hostMap, pinnedFetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1']) });
 	assert.equal(rec.status, 200);
 	assert.deepEqual(looked, ['api.local']);
 	await assert.rejects(
-		sendProbe({ url: 'http://api.local/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1', '93.184.216.34']) }),
+		sendProbe({ url: 'http://api.local/x', hostMap, pinnedFetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1', '93.184.216.34']) }),
 		/resolves .* outside/,
 	);
 	// a host env.json names is not looked up: it was allowed before the map existed
@@ -2143,4 +2144,36 @@ test('qa.bench off (the default) adds nothing to done; on, done keeps the bench 
 	assert.equal(out.verdict, 'pass');
 	assert.ok(out.bench && typeof out.bench.steps === 'object', 'the bench is kept with the run');
 	assert.deepEqual(out.bench.regressions, []);
+});
+
+test('passStart takes the later of passStartedAt and startedAt, so a fresh claim on a reused worktree is not dated by an old resume', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ps-'));
+	fs.mkdirSync(path.join(root, '.dev-factory'));
+	const write = (j) => fs.writeFileSync(path.join(root, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', ...j }));
+	write({ startedAt: '2026-03-01T00:00:00.000Z', passStartedAt: '2026-02-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-03-01T00:00:00.000Z');
+	write({ startedAt: '2026-01-01T00:00:00.000Z', passStartedAt: '2026-02-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-02-01T00:00:00.000Z');
+	write({ startedAt: '2026-01-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-01-01T00:00:00.000Z');
+});
+
+test('a probe to a mapped name connects to the mapped address with the name as its Host, and only when DNS gives that address', async () => {
+	const http = await import('node:http');
+	const server = http.createServer((req, res) => res.end(`host=${req.headers.host}`));
+	await new Promise((r) => server.listen(0, '127.0.0.1', r));
+	const port = server.address().port;
+	try {
+		const hostMap = { 'api.never-resolves.test': '127.0.0.1' };
+		const lookupImpl = (addrs) => async () => addrs.map((address) => ({ address, family: 4 }));
+		const rec = await sendProbe({ url: `http://api.never-resolves.test:${port}/x`, hostMap, lookupImpl: lookupImpl(['127.0.0.1']) });
+		assert.equal(rec.status, 200);
+		assert.equal(rec.bodyExcerpt, `host=api.never-resolves.test:${port}`);
+		await assert.rejects(
+			sendProbe({ url: `http://api.never-resolves.test:${port}/x`, hostMap, lookupImpl: lookupImpl(['10.0.0.9']) }),
+			/not to the address environment\.hosts gives it/,
+		);
+	} finally {
+		server.close();
+	}
 });

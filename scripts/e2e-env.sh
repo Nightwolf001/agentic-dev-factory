@@ -163,7 +163,8 @@ direct_env_lines() {
     }' "$(cfg directEnv)" "$1"
 }
 
-# hosts_lines: the YAML lines (under a service's `extra_hosts:`) for environment.hosts, one `name: "address"` each. The check
+# hosts_lines: the YAML lines (under a service's `extra_hosts:`) for environment.hosts, one `- "name:address"` each (the list form,
+# which compose merges with a list the compose file may already have). The check
 # config.mjs validate makes is made again here, with the same test: a name is a host name and the address a loopback or private one,
 # so the stack is never pointed at an address outside this machine or its private network. Exit 1, saying why, otherwise.
 hosts_lines() {
@@ -176,7 +177,7 @@ hosts_lines() {
       const ok = map && typeof map === "object" && !Array.isArray(map) &&
         Object.entries(map).every(([k, v]) => name.test(k) && !/^[0-9.]+$/.test(k) && isPrivateAddress(v));
       if (!ok) { console.error("environment.hosts must map host names to loopback or private addresses"); process.exit(1); }
-      for (const [k, v] of Object.entries(map)) console.log("      " + k + ": \"" + v + "\"");
+      for (const [k, v] of Object.entries(map)) console.log("      - \"" + k + ":" + v + "\"");
     });' "$SELF_DIR/probe-lib.mjs" "$(cfg hosts)"
 }
 

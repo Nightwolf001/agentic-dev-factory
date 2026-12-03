@@ -1,4 +1,6 @@
-import { scrubFindings } from './scrub-lib.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { redactText, scrubFindings } from './scrub-lib.mjs';
 
 // Rules for the read-only Sentry and Axiom MCP tools, for the GitHub MCP server inside a run, and for what the Maestro run tools
 // may carry. Enforced by hook, not by instruction.
@@ -61,7 +63,72 @@ export function datasetsIn(input) {
 // rules find (a password under a password key, a token), and when an inline flow holds a known secret written out.
 const MAESTRO_RUN = /^mcp__(?:plugin_dev-factory_)?maestro__(run|run_on_cloud)$/i;
 
-function maestroRun(tool, input, secrets, accountVars) {
+// What a flow may do with an account's MAESTRO_ variable: type it into a field, `- inputText: ${MAESTRO_QA_PASSWORD}` and nothing more.
+// Anywhere else (a script, a link, an assertion, part of a longer text, an expression) the value could be printed, sent or shown, so
+// the flow is refused. A script a flow runs can read the variable without naming it in the flow, so every script is read too and
+// refused when it names a MAESTRO_ variable or reaches the globals by another way. Bounded: at most 200 files of 256 KB.
+const MAX_FLOW_FILES = 200;
+const MAX_FLOW_BYTES = 256 * 1024;
+const SNEAKY = /MAESTRO|globalThis|\bthis\s*\[|\beval\b|\bFunction\s*\(|\bimport\s*\(|\brequire\s*\(/;
+const defaultRead = (file) => {
+	if (fs.statSync(file).size > MAX_FLOW_BYTES) throw new Error('too big');
+	return fs.readFileSync(file, 'utf8');
+};
+const defaultList = (dir) => {
+	const out = [];
+	const walk = (d, depth) => {
+		for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+			if (out.length > MAX_FLOW_FILES) throw new Error('too many files');
+			const f = path.join(d, e.name);
+			if (e.isDirectory() && depth < 3) walk(f, depth + 1);
+			else if (e.isFile() && /\.(ya?ml|js)$/i.test(e.name)) out.push(f);
+		}
+	};
+	walk(dir, 0);
+	return out;
+};
+
+// -> [{ text, base }] for every flow the call names: inline (scripts relative to `cwd`), its files, the files under its folder
+function flowsOf(input, { cwd, readText, listDir }) {
+	const out = [];
+	for (const k of ['yaml', 'flow']) if (typeof input?.[k] === 'string') out.push({ text: input[k], base: cwd, name: 'the inline flow' });
+	const files = [].concat(input?.files ?? [], input?.file ?? []).filter((f) => typeof f === 'string');
+	for (const d of [].concat(input?.dir ?? []).filter((x) => typeof x === 'string')) files.push(...listDir(path.resolve(cwd, d)));
+	if (files.length > MAX_FLOW_FILES) throw new Error(`more than ${MAX_FLOW_FILES} flow files`);
+	for (const f of files) {
+		const abs = path.resolve(cwd, f);
+		out.push({ text: readText(abs), base: path.dirname(abs), name: path.basename(abs), script: /\.js$/i.test(abs) });
+	}
+	return out;
+}
+
+// -> the reason a flow misuses an account variable, or null. `names` are the accounts' MAESTRO_ variables.
+function flowMisuse(flow, names, read) {
+	const nameRe = new RegExp(`\\b(${names.join('|')})\\b`);
+	if (flow.script) return SNEAKY.test(flow.text) || nameRe.test(flow.text) ? `${flow.name} is a script that can read a QA account variable` : null;
+	for (const line of flow.text.split('\n')) {
+		const typed = /^\s*-?\s*inputText:\s*(["']?)\$\{([A-Z0-9_]+)\}\1\s*$/.exec(line);
+		if (!(typed && names.includes(typed[2])) && nameRe.test(line))
+			return `${flow.name} uses a QA account variable outside "- inputText: \${NAME}"`;
+		for (const m of line.matchAll(/\$\{([^}]*)\}/g))
+			if (!(typed && names.includes(m[1])) && SNEAKY.test(m[1])) return `${flow.name} has an expression that can reach a QA account variable`;
+		// a script the flow runs, by file: read it, relative to the flow
+		const script = /^\s*-?\s*(?:runScript|file):\s*["']?([^"'\s]+\.js)["']?\s*$/.exec(line);
+		if (script) {
+			let text;
+			try {
+				text = read(path.resolve(flow.base ?? '.', script[1]));
+			} catch {
+				return `${flow.name} runs ${script[1]}, which cannot be read here, so it cannot be judged`;
+			}
+			const why = flowMisuse({ text, name: script[1], script: true }, names, read);
+			if (why) return why;
+		}
+	}
+	return null;
+}
+
+function maestroRun(tool, input, secrets, accountVars, { cwd = process.cwd(), readText = defaultRead, listDir = defaultList } = {}) {
 	const deny = (why) => ({ deny: true, reason: `dev-factory guard: maestro ${tool}: ${why}` });
 	const known = secrets.filter((s) => typeof s === 'string' && s.length >= 3);
 	const env = input?.env;
@@ -77,14 +144,59 @@ function maestroRun(tool, input, secrets, accountVars) {
 	for (const k of ['yaml', 'flow', 'flows'])
 		if (typeof input?.[k] === 'string' && known.some((s) => input[k].includes(s)))
 			return deny(`the inline flow holds a secret; reference the account's MAESTRO_ variable instead`);
+	const names = accountVars.filter((v) => /^MAESTRO_[A-Z0-9_]+$/.test(v));
+	if (!names.length) return { deny: false };
+	let flows;
+	try {
+		flows = flowsOf(input, { cwd, readText, listDir });
+	} catch (e) {
+		return deny(`the flows it names cannot be read here (${e?.code ?? e?.message ?? 'error'}), so they cannot be judged`);
+	}
+	const nameRe = new RegExp(`\\b(${names.join('|')})\\b`);
+	// a cloud run uploads the flow and runs it elsewhere: the server's environment is not shown to stay on this machine
+	if (tool === 'run_on_cloud' && flows.some((f) => nameRe.test(f.text)))
+		return deny('a cloud run cannot use a QA account variable: it would leave this machine; sign in on a local device');
+	for (const f of flows) {
+		const why = flowMisuse(f, names, readText);
+		if (why) return deny(`${why}; a flow only types the account into a field, as - inputText: \${${names[0]}}`);
+	}
 	return { deny: false };
+}
+
+// The output of a Maestro tool with the known secrets replaced, each as written, URL-encoded and JSON-escaped (a field the flow typed
+// the password into can show up in inspect_screen). -> the replacement for updatedMCPToolOutput, or null when nothing changed.
+export function redactMaestroOutput(response, secrets) {
+	const known = [
+		...new Set(
+			secrets.filter((s) => typeof s === 'string' && s.length >= 3).flatMap((s) => [s, encodeURIComponent(s), JSON.stringify(s).slice(1, -1)]),
+		),
+	];
+	if (!known.length || response == null) return null;
+	let changed = false;
+	const red = (t) => {
+		const r = redactText(String(t), { secrets: known });
+		if (r.text !== String(t)) changed = true;
+		return r.text;
+	};
+	const blocks = (list) => list.map((b) => (b && b.type === 'text' && typeof b.text === 'string' ? { ...b, text: red(b.text) } : b));
+	let out;
+	if (typeof response === 'string') out = red(response);
+	else if (Array.isArray(response)) out = blocks(response);
+	else if (Array.isArray(response.content)) out = blocks(response.content);
+	else out = [{ type: 'text', text: red(JSON.stringify(response)) }];
+	return changed ? out : null;
 }
 
 // inRun: the event belongs to a factory run. role: that run's role, when known. secrets: the values of the QA account variables in
 // this process's environment; accountVars: their names.
-export function evaluateMcp({ toolName, toolInput = {}, config, inRun, role, secrets = [], accountVars = [] }) {
+export function evaluateMcp({ toolName, toolInput = {}, config, inRun, role, secrets = [], accountVars = [], cwd, readText, listDir }) {
 	const mr = MAESTRO_RUN.exec(toolName || '');
-	if (mr) return maestroRun(mr[1], toolInput, secrets, accountVars);
+	if (mr)
+		return maestroRun(mr[1], toolInput, secrets, accountVars, {
+			...(cwd ? { cwd } : {}),
+			...(readText ? { readText } : {}),
+			...(listDir ? { listDir } : {}),
+		});
 	const gh = GITHUB.exec(toolName || '');
 	if (gh) {
 		if (inRun !== true || (GITHUB_READ.test(gh[1]) && !isWrite(gh[1]))) return { deny: false };

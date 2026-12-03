@@ -4,7 +4,10 @@
 // of it (with personal data and secrets replaced), stores the NAMES of the headers it sent and not their values, and keeps
 // request values out of its error messages, which end up in logs.
 import { promises as dns } from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import { Readable } from 'node:stream';
 import { redactText } from './scrub-lib.mjs';
 
 export const LIMITS = { read: 64 * 1024, excerpt: 4 * 1024, requestBody: 64 * 1024, timeoutMs: 15_000 };
@@ -41,6 +44,8 @@ const mappedNames = (hostMap) =>
 			.filter(([, addr]) => isPrivateAddress(addr))
 			.map(([name]) => name.toLowerCase()),
 	);
+
+const mappedAddress = (hostMap, name) => Object.entries(hostMap ?? {}).find(([n]) => n.toLowerCase() === String(name).toLowerCase())?.[1] ?? null;
 
 // Hosts a probe may reach: this machine, and the hosts env.json names (`hosts`, and the hosts of its address fields).
 export function allowedHosts(env = {}) {
@@ -109,7 +114,37 @@ async function readCapped(res, cap) {
 	return { buf: Buffer.concat(chunks).subarray(0, cap), truncated };
 }
 
-// -> the record that is kept as evidence. `fetchImpl` is injectable for tests.
+// A fetch that connects to `address` whatever the name resolves to, keeping the name in the URL: the Host header and the TLS server
+// name stay the name's. -> a Response, as fetch gives. Used for a name only environment.hosts allows, so the connection goes to the
+// address that was checked, not to whatever a second lookup returns.
+export function pinnedFetch(url, init, address) {
+	const u = new URL(url);
+	const family = net.isIPv6(address) ? 6 : 4;
+	const lib = u.protocol === 'https:' ? https : http;
+	return new Promise((resolve, reject) => {
+		const req = lib.request(
+			u,
+			{
+				method: init.method,
+				headers: init.headers,
+				signal: init.signal,
+				lookup: (_host, opts, cb) => (opts?.all ? cb(null, [{ address, family }]) : cb(null, address, family)),
+			},
+			(res) => {
+				const headers = new Headers();
+				for (const [k, v] of Object.entries(res.headers)) for (const one of [].concat(v)) headers.append(k, String(one));
+				const empty = [101, 204, 205, 304].includes(res.statusCode) || init.method === 'HEAD';
+				if (empty) res.resume();
+				resolve(new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, headers }));
+			},
+		);
+		req.on('error', reject);
+		if (init.body != null) req.write(init.body);
+		req.end();
+	});
+}
+
+// -> the record that is kept as evidence. `fetchImpl` (and `pinnedFetchImpl`, for a name environment.hosts allows) are injectable for tests.
 export async function probe({
 	url,
 	method,
@@ -122,6 +157,7 @@ export async function probe({
 	fetchImpl = fetch,
 	hostMap = {},
 	lookupImpl = dns.lookup,
+	pinnedFetchImpl = pinnedFetch,
 }) {
 	const bodyBytes = body == null ? 0 : Buffer.byteLength(body);
 	const req = checkRequest({ url, method, headers, bodyBytes, env, hostMap });
@@ -136,19 +172,23 @@ export async function probe({
 		}
 		if (!addrs.length || !addrs.every((r) => isPrivateAddress(r?.address)))
 			throw new ProbeError('that name resolves on this machine to an address outside it or its private network');
+		// and to the address the map gives it, which is the one connected to
+		if (!addrs.some((r) => r?.address === mappedAddress(hostMap, req.url.hostname)))
+			throw new ProbeError('that name resolves on this machine, but not to the address environment.hosts gives it');
 	}
 	const started = Date.now();
 	let res;
 	let buf;
 	let truncated;
 	try {
-		res = await fetchImpl(req.url, {
+		const init = {
 			method: req.method,
 			headers: Object.fromEntries(req.headers),
 			body: body != null && !['GET', 'HEAD'].includes(req.method) ? body : undefined,
 			redirect: 'manual',
 			signal: AbortSignal.timeout(LIMITS.timeoutMs),
-		});
+		};
+		res = req.mapped ? await pinnedFetchImpl(req.url, init, mappedAddress(hostMap, req.url.hostname)) : await fetchImpl(req.url, init);
 		// the same deadline covers the body: a server that sends the headers and then stalls ends here too
 		({ buf, truncated } = await readCapped(res, LIMITS.read));
 	} catch (e) {

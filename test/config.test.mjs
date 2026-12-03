@@ -1404,7 +1404,7 @@ test('e2e-env.sh writes environment.hosts as extra_hosts lines and refuses a pub
 		});
 	const ok = run({ 'api.local': '127.0.0.1', v6: '::1' });
 	assert.equal(ok.status, 0, ok.stderr);
-	assert.equal(ok.stdout, '      api.local: "127.0.0.1"\n      v6: "::1"\n');
+	assert.equal(ok.stdout, '      - "api.local:127.0.0.1"\n      - "v6:::1"\n');
 	const bad = run({ 'api.local': '8.8.8.8' });
 	assert.equal(bad.status, 1);
 	assert.match(bad.stderr, /loopback or private/);

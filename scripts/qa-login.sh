@@ -11,7 +11,8 @@
 # Maestro prints passes through a filter that replaces the values with ***, and the masked log is kept in .dev-factory/qa-login.log.
 # The element ids are mobile.login in the settings; the app id is --app-id, DF_APP_ID or mobile.appId.
 #
-# Exit codes: 0 signed in, 1 the flow failed, 2 not set up (no account recorded, a variable unset, no app id, no device).
+# Exit codes: 0 signed in, 1 the flow failed, 2 not set up (no account recorded, a variable unset, no app id, no device), 3 refused
+# (a ci account outside CI or inside a run).
 set -uo pipefail
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIR="$(cd "$SELF_DIR/.." && pwd)"
@@ -33,7 +34,10 @@ setup() { echo "qa-login: $*" >&2; exit 2; }
 field() { node -e "try{const j=require('$ENV_JSON');process.stdout.write(String(('$1').split('.').reduce((o,k)=>o==null?undefined:o[k],j)??''))}catch(e){}"; }
 if [ -n "$ACCOUNT" ]; then
   printf '%s' "$ACCOUNT" | grep -Eq '^[A-Za-z0-9_-]+$' || setup "--account names a QA account (letters, digits, - and _)"
-  json="$(node "$SELF_DIR/qa-accounts.mjs" get "$ACCOUNT" 2>&1)" || setup "${json#qa-accounts: }"
+  json="$(cd "$WORKTREE" && node "$SELF_DIR/qa-accounts.mjs" get "$ACCOUNT" 2>&1)"; rc=$?
+  # a refusal (a ci account here) keeps its own exit code, 3
+  [ "$rc" -eq 3 ] && { echo "qa-login: ${json#qa-accounts: }" >&2; exit 3; }
+  [ "$rc" -eq 0 ] || setup "${json#qa-accounts: }"
   pick() { node -e 'process.stdout.write(String(JSON.parse(process.argv[1])[process.argv[2]] ?? ""))' "$json" "$1"; }
   USER_VAR="$(pick userVar)"; PASS_VAR="$(pick passwordVar)"
 else
@@ -63,8 +67,9 @@ export MAESTRO_LOGIN_SUBMIT="${MAESTRO_LOGIN_SUBMIT:-$(ui submit)}" MAESTRO_LOGI
 
 # the filter reads the values from its own environment, not from its arguments
 mask() { node -e '
-  const secrets=[process.env.MAESTRO_QA_USER,process.env.MAESTRO_QA_PASSWORD].filter(s=>s&&s.length>=3);
-  let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const s of secrets)t=t.split(s).join("***");process.stdout.write(t)})'; }
+  const vals=[process.env.MAESTRO_QA_USER,process.env.MAESTRO_QA_PASSWORD].filter(s=>s&&s.length>=3);
+  const forms=[...new Set(vals.flatMap(s=>[s,encodeURIComponent(s),JSON.stringify(s).slice(1,-1)]))].sort((a,b)=>b.length-a.length);
+  let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{for(const s of forms)t=t.split(s).join("***");process.stdout.write(t)})'; }
 
 mkdir -p "$(dirname "$LOG")"
 OUT="$(maestro --device "$DEVICE" test "$FLOW" 2>&1)"; rc=$?

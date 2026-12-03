@@ -44,6 +44,18 @@
 				]
 			}
 		],
+		"PostToolUse": [
+			{
+				"matcher": "mcp__(plugin_dev-factory_)?[Mm]aestro__.*",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/mcp-guard.sh\"",
+						"timeout": 15
+					}
+				]
+			}
+		],
 		"SubagentStop": [
 			{
 				"matcher": "dev-factory:factory-builder|factory-builder|dev-factory:factory-reviewer|factory-reviewer|dev-factory:factory-debugger|factory-debugger|dev-factory:factory-researcher|factory-researcher|dev-factory:factory-improver|factory-improver|dev-factory:factory-promoter|factory-promoter",

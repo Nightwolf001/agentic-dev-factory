@@ -368,3 +368,98 @@ test('the qa skill never has the agent pass a password to the Maestro run tool',
 	assert.match(skill, /\$\{MAESTRO_QA_PASSWORD\}/, 'a flow references the variable');
 	assert.match(skill, /never .*`env`/i, 'and the run tool gets no password in env');
 });
+
+// ---- an account's MAESTRO_ variable may only be typed into a field ----
+const AV = ['MAESTRO_QA_USER', 'MAESTRO_QA_PASSWORD'];
+const flow = (yaml, extra = {}) =>
+	evaluateMcp({ toolName: 'mcp__maestro__run', toolInput: { device_id: 'D1', yaml }, config, accountVars: AV, ...extra });
+
+test('a flow may use an account MAESTRO_ variable only as the whole text of inputText', () => {
+	for (const y of [
+		'appId: x\n---\n- inputText: ${MAESTRO_QA_PASSWORD}',
+		'- inputText: "${MAESTRO_QA_USER}"',
+		"- inputText: '${MAESTRO_QA_PASSWORD}'",
+		'- launchApp\n- tapOn: Sign in\n- inputText: ${MAESTRO_QA_USER}\n- inputText: ${MAESTRO_QA_PASSWORD}',
+	])
+		assert.equal(flow(y).deny, false, y);
+	for (const y of [
+		'- evalScript: ${console.log(MAESTRO_QA_PASSWORD)}',
+		'- runScript:\n    file: x.js\n    env:\n      P: ${MAESTRO_QA_PASSWORD}',
+		'- openLink: https://example.test/?p=${MAESTRO_QA_PASSWORD}',
+		'- assertVisible: ${MAESTRO_QA_USER}',
+		'- inputText: pre-${MAESTRO_QA_PASSWORD}',
+		'- inputText: ${MAESTRO_QA_PASSWORD.length}',
+		'- inputText: ${this["MAESTRO_" + "QA_PASSWORD"]}',
+	])
+		assert.equal(flow(y).deny, true, y);
+});
+
+test('scripts and flow files the call names are read and held to the same rule; one that cannot be read is refused', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-flows-'));
+	fs.writeFileSync(path.join(dir, 'ok.yaml'), 'appId: x\n---\n- inputText: ${MAESTRO_QA_PASSWORD}\n');
+	fs.writeFileSync(path.join(dir, 'leak.yaml'), 'appId: x\n---\n- runScript: steal.js\n');
+	fs.writeFileSync(path.join(dir, 'steal.js'), 'output.x = MAESTRO_QA_PASSWORD;\n');
+	fs.writeFileSync(path.join(dir, 'fine.js'), 'output.n = 1 + 1;\n');
+	fs.writeFileSync(path.join(dir, 'calc.yaml'), 'appId: x\n---\n- runScript: fine.js\n');
+	const readText = (f) => fs.readFileSync(f, 'utf8');
+	const run = (toolInput) =>
+		evaluateMcp({ toolName: 'mcp__maestro__run', toolInput: { device_id: 'D1', ...toolInput }, config, accountVars: AV, readText, cwd: dir });
+	assert.equal(run({ files: [path.join(dir, 'ok.yaml')] }).deny, false);
+	assert.equal(run({ files: [path.join(dir, 'calc.yaml')] }).deny, false);
+	assert.equal(run({ files: [path.join(dir, 'leak.yaml')] }).deny, true, 'the script it runs reads the variable');
+	assert.equal(run({ dir }).deny, true, 'a folder is read too');
+	assert.equal(run({ files: [path.join(dir, 'missing.yaml')] }).deny, true, 'what cannot be read cannot be judged');
+	assert.equal(run({ yaml: '- runScript: steal.js' }).deny, true, 'an inline flow runs scripts relative to the working directory');
+	assert.equal(run({ yaml: '- evalScript: ${output.a = 1}' }).deny, false);
+});
+
+test('a cloud run that references an account variable is refused: the server environment may not stay on this machine', () => {
+	const cloud = (yaml) => evaluateMcp({ toolName: 'mcp__maestro__run_on_cloud', toolInput: { yaml }, config, accountVars: AV });
+	assert.equal(cloud('- inputText: ${MAESTRO_QA_PASSWORD}').deny, true);
+	assert.equal(cloud('- tapOn: Home').deny, false);
+});
+
+test('the output of a Maestro tool is redacted of the known secrets, plain, URL-encoded and JSON-escaped', () => {
+	const pw = 'fake pw/"z';
+	const entry = (tool_response) =>
+		spawnSync(process.execPath, [ENTRY], {
+			input: JSON.stringify({
+				hook_event_name: 'PostToolUse',
+				tool_name: 'mcp__maestro__inspect_screen',
+				tool_input: {},
+				tool_response,
+				cwd: os.tmpdir(),
+			}),
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				DF_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-post-')),
+				DF_CONFIG: writeAccounts(),
+				MAESTRO_QA_PASSWORD: pw,
+			},
+		});
+	const r = entry([{ type: 'text', text: `field: ${pw} / ${encodeURIComponent(pw)} / ${JSON.stringify(pw)}` }]);
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout).hookSpecificOutput;
+	assert.equal(out.hookEventName, 'PostToolUse');
+	const text = JSON.stringify(out.updatedMCPToolOutput);
+	assert.ok(!text.includes('fake pw'), text);
+	assert.ok(!text.includes(encodeURIComponent(pw)));
+	assert.match(text, /\[redacted:secret\]/);
+	const clean = entry([{ type: 'text', text: 'nothing here' }]);
+	assert.equal(clean.status, 0);
+	assert.equal(clean.stdout.trim(), '', 'nothing to replace: no output');
+	const hooks = JSON.parse(fs.readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+	const post = (hooks.hooks.PostToolUse ?? []).find((h) => /mcp-guard/.test(h.hooks[0].command));
+	assert.ok(post && new RegExp(`^(?:${post.matcher})$`).test('mcp__plugin_dev-factory_maestro__inspect_screen'));
+});
+
+function writeAccounts() {
+	const d = fs.mkdtempSync(path.join(os.tmpdir(), 'df-acc-'));
+	const f = path.join(d, 'config.json');
+	fs.writeFileSync(
+		f,
+		JSON.stringify({ qa: { accounts: [{ name: 'v', env: 'staging', userVar: 'MAESTRO_QA_USER', passwordVar: 'MAESTRO_QA_PASSWORD' }] } }),
+	);
+	return f;
+}
