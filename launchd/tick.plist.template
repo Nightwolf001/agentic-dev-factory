@@ -11,6 +11,7 @@
   </array>
   <key>WorkingDirectory</key><string>__STATE__</string>
   <key>StartInterval</key><integer>__INTERVAL__</integer>
+__WATCH__
   <key>RunAtLoad</key><false/>
   <key>EnvironmentVariables</key>
   <dict>

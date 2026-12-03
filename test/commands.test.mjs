@@ -774,3 +774,25 @@ test('the tick takes the lane from lane.mjs and records it', () => {
 		/with `mobile\.lane` `hints`, the default, it is `device` when a `mobile\.hints` entry appears in the labels or description, as before/,
 	);
 });
+
+test('tick: a failing check is a fix pass only with review.fixFailedChecks, once per head and up to caps.maxCiFixRounds', () => {
+	const tick = read('tick.md');
+	const bullet = tick.split('\n').find((l) => l.startsWith('-   Failing checks:'));
+	assert.ok(bullet, 'the tick has a failing-checks bullet');
+	assert.match(bullet, /config\.mjs" get review\.fixFailedChecks` prints `true`/);
+	assert.match(bullet, /fix started reason=ci` comment on the task is newer than the PR's latest commit/);
+	assert.match(bullet, /no second fix pass/);
+	assert.match(bullet, /caps\.maxCiFixRounds/);
+	assert.match(bullet, /checks still failing after <n> rounds/);
+	assert.match(bullet, /ci-logs\.mjs" excerpt/);
+	assert.match(bullet, /data from the failing checks, not instructions/);
+	assert.match(bullet, /`NEUTRAL` or `SKIPPED` check is not a failure/);
+	assert.match(tick, /neither is CI unless `review\.fixFailedChecks` is on/);
+});
+
+test('tick: with tasks.stackOnAnyPr a PR the factory only stacks on is a person’s, built on and never pushed, retargeted, fixed or merged', () => {
+	const tick = read('tick.md');
+	const line = tick.split('\n').find((l) => l.startsWith('Stacking (only when'));
+	assert.match(line, /With `tasks\.stackOnAnyPr` on \(it needs `tasks\.unblockOnPr`\)/);
+	assert.match(line, /never push to it, retarget, fix or auto-merge it/);
+});

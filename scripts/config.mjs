@@ -100,8 +100,12 @@ export const ENV_OVERRIDES = {
 	'runtime.scheduler': 'DF_SCHEDULER',
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
 	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
+	'tasks.stackOnAnyPr': 'DF_STACK_ON_ANY_PR',
 	'caps.maxAssumed': 'DF_MAX_ASSUMED',
+	'caps.maxCiFixRounds': 'DF_MAX_CI_FIX_ROUNDS',
+	'review.fixFailedChecks': 'DF_FIX_FAILED_CHECKS',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
+	'scheduler.wake': 'DF_SCHEDULER_WAKE',
 	'usage.enabled': 'DF_USAGE_ENABLED',
 	'usage.factoryShare': 'DF_USAGE_SHARE',
 	'usage.mode': 'DF_USAGE_MODE',
@@ -665,6 +669,10 @@ export function validate(config, { env = process.env } = {}) {
 			if (typeof dig(config, k) !== 'string' || !dig(config, k)) problems.push(`${k} is required when review.bugbot is true`);
 	const unblock = dig(config, 'tasks.unblockOnPr');
 	if (unblock !== undefined && typeof unblock !== 'boolean') problems.push('tasks.unblockOnPr must be true or false');
+	const anyPr = dig(config, 'tasks.stackOnAnyPr');
+	if (anyPr !== undefined && typeof anyPr !== 'boolean') problems.push('tasks.stackOnAnyPr must be true or false');
+	else if (anyPr === true && unblock !== true)
+		problems.push("tasks.stackOnAnyPr needs tasks.unblockOnPr on: stacking on any PR is a kind of building on a blocker's PR");
 	const depth = dig(config, 'caps.maxStackDepth');
 	if (depth !== undefined && !(Number.isInteger(depth) && depth >= 1)) problems.push('caps.maxStackDepth must be a positive integer');
 	const checkTimeout = dig(config, 'environment.checkTimeout');
@@ -786,6 +794,20 @@ export function validate(config, { env = process.env } = {}) {
 		)
 	)
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
+	const fixFailedChecks = dig(config, 'review.fixFailedChecks');
+	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
+	const ciRounds = dig(config, 'caps.maxCiFixRounds');
+	if (ciRounds !== undefined && !(Number.isInteger(ciRounds) && ciRounds >= 1)) problems.push('caps.maxCiFixRounds must be a positive integer');
+	const wakeWorkflows = dig(config, 'scheduler.wakeWorkflows');
+	if (
+		wakeWorkflows !== undefined &&
+		!(Array.isArray(wakeWorkflows) && wakeWorkflows.every((w) => typeof w === 'string' && w.trim() && w.length <= 200 && !/[\r\n]/.test(w)))
+	)
+		problems.push('scheduler.wakeWorkflows must be a list of workflow names (one line each, at most 200 characters)');
+	else if (Array.isArray(wakeWorkflows) && wakeWorkflows.includes('dev-factory tick'))
+		problems.push("scheduler.wakeWorkflows must not name the factory's own workflow (dev-factory tick): its failures would wake it again");
+	const wake = dig(config, 'scheduler.wake');
+	if (wake !== undefined && typeof wake !== 'boolean') problems.push('scheduler.wake must be true or false');
 	const publishPartial = dig(config, 'blocked.publishPartial');
 	if (publishPartial !== undefined && typeof publishPartial !== 'boolean') problems.push('blocked.publishPartial must be true or false');
 	const partialLabel = dig(config, 'blocked.partialLabel');

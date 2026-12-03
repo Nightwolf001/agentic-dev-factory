@@ -40,13 +40,48 @@ export function actionOptions(cfg) {
 		bugbot: g('review.bugbot') === true,
 		bugbotAuthor: g('review.bugbotAuthor'),
 		keepUpToDate: g('pr.keepUpToDate') !== false,
-		...stackSettings(cfg),
+		fixFailedChecks: g('review.fixFailedChecks') === true,
+		...stackSettingsFor(cfg),
 	};
+}
+
+// The stack settings under the names decide() reads. anyPr is kept as stackOnAnyPr so it reaches prStateFor only for a blocker's PR
+// (stackable): a task's own PR is always found by its [KEY] title, so the factory never acts on a PR it only stacks on.
+function stackSettingsFor(cfg) {
+	const { anyPr, ...rest } = stackSettings(cfg);
+	return { ...rest, stackOnAnyPr: anyPr };
 }
 
 // A comment asks for a fix pass when a line starts with the fix phrase, with or without the leading slash
 // ("dev-factory fix", "/dev-factory fix rename the helper"). One matcher, shared with the session's reading of the ticket.
 export const isFixComment = isFixLine;
+
+// The checks GitHub reports on a PR's head (statusCheckRollup: check runs and status contexts) -> { failing: [{ name, conclusion, url }],
+// pending }. A check run that completed FAILURE, TIMED_OUT, CANCELLED, ACTION_REQUIRED or STARTUP_FAILURE, and a status context in
+// FAILURE or ERROR, is failing; NEUTRAL, SKIPPED and SUCCESS are not; a check run not yet completed, or a status context still
+// PENDING or EXPECTED, is pending. Anything else (STALE, an unknown value) is neither.
+const FAILED_RUN = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'];
+export function checksOf(rollup) {
+	const out = { failing: [], pending: 0 };
+	for (const c of Array.isArray(rollup) ? rollup : []) {
+		if (!c || typeof c !== 'object') continue;
+		const isContext = c.__typename === 'StatusContext' || (c.status === undefined && c.state !== undefined);
+		if (isContext) {
+			const state = String(c.state ?? '').toUpperCase();
+			if (state === 'PENDING' || state === 'EXPECTED') out.pending++;
+			else if (state === 'FAILURE' || state === 'ERROR')
+				out.failing.push({ name: String(c.context ?? ''), conclusion: state, url: c.targetUrl ?? null });
+			continue;
+		}
+		if (String(c.status ?? '').toUpperCase() !== 'COMPLETED') {
+			out.pending++;
+			continue;
+		}
+		const conclusion = String(c.conclusion ?? '').toUpperCase();
+		if (FAILED_RUN.includes(conclusion)) out.failing.push({ name: String(c.name ?? ''), conclusion, url: c.detailsUrl ?? null });
+	}
+	return out;
+}
 
 // What a task in review needs from the factory. pr: { state, reviewDecision, author, baseRefName, headCommittedAt,
 // reviews: [{state, submittedAt, author}], comments: [{createdAt, author, body}], bugbotOpen, reachedDone }.
@@ -58,9 +93,15 @@ export const isFixComment = isFixLine;
 // reports as CONFLICTING, and that is not stacked (its base moves through the stack steps), answers 'conflict' after those and before a fix: the base moved under it. UNKNOWN, which GitHub
 // answers for a while after a push, and a missing field are not conflicts. A stacked PR merged into its blocker's
 // branch is neither reviewed nor done: only a later merge that reached pr.doneOnMergeInto counts. Any other comment is never a fix request: the text goes into a builder prompt, and a bot, CI, a question
-// or an LGTM would all start a paid pass.
-export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment = null, bugbot = false, keepUpToDate = false } = {}) {
+// or an LGTM would all start a paid pass. With fixFailedChecks (review.fixFailedChecks), an open PR whose checks (pr.checks, from
+// checksOf) have finished with at least one failing answers 'ci', after every other answer: a check still running waits.
+export function prNeedsAction(
+	pr,
+	{ reviewedOn = null, doneOn = null, fixComment = null, bugbot = false, keepUpToDate = false, fixFailedChecks = false } = {},
+) {
 	if (!pr) return null;
+	// a PR found only because it names a blocker (tasks.stackOnAnyPr) is a person's: the factory builds on it and never acts on it
+	if (pr.own === false) return null;
 	const stackStep = stackAction(pr);
 	if (stackStep) return stackStep;
 	if (pr.state === 'MERGED' && isStacked(pr)) return doneOn && pr.reachedDone ? 'done' : null;
@@ -81,7 +122,9 @@ export function prNeedsAction(pr, { reviewedOn = null, doneOn = null, fixComment
 	}
 	const requested = [...latest.values()].some((r) => r.state === 'CHANGES_REQUESTED' && after(r.submittedAt));
 	const asked = (pr.comments ?? []).some((c) => !/\[bot\]$/.test(c.author ?? '') && after(c.createdAt) && isFixComment(c.body, fixComment));
-	return requested || asked || (bugbot && pr.bugbotOpen > 0) ? 'fix' : null;
+	if (requested || asked || (bugbot && pr.bugbotOpen > 0)) return 'fix';
+	if (fixFailedChecks && pr.state === 'OPEN' && pr.checks?.failing?.length > 0 && pr.checks.pending === 0) return 'ci';
+	return null;
 }
 
 const ACTION_TEXT = {
@@ -90,6 +133,7 @@ const ACTION_TEXT = {
 	retarget: 'is stacked on a PR that merged: retarget it',
 	restack: 'is stacked on a PR that has new commits',
 	abandoned: 'is stacked on a PR that was closed unmerged',
+	ci: 'has failing checks',
 };
 
 // Whether a ready task whose blockers are not all done can be built on a blocker's open PR (tasks.unblockOnPr). The
@@ -99,12 +143,13 @@ const ACTION_TEXT = {
 // counts as no PR: the task is not stacked on a guess, and the token stays the same from one pass to the next.
 async function stackable(t, deps, opts, reviewing) {
 	const blockers = [];
+	const anyPr = opts.stackOnAnyPr === true;
 	for (const b of t.blockedBy ?? []) {
 		const taskState = b.done ? 'done' : reviewing.get(b.key) ?? 'other';
 		let pr = null;
-		if (!b.done && ['inReview', 'reviewed'].includes(taskState)) {
+		if (!b.done && (anyPr || ['inReview', 'reviewed'].includes(taskState))) {
 			try {
-				pr = await deps.prState(b.key, opts);
+				pr = await deps.prState(b.key, { ...opts, anyPr });
 			} catch {
 				pr = null;
 			}
@@ -112,7 +157,7 @@ async function stackable(t, deps, opts, reviewing) {
 		blockers.push({ key: b.key, done: b.done, taskState, pr });
 	}
 	const token = blockers.map((b) => `${b.key}:${b.taskState}:${b.pr?.headRefOid ?? '-'}`).join(',');
-	return { ok: planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false }).action === 'stack', token };
+	return { ok: planStack({ blockers, enabled: opts.enabled, maxDepth: opts.maxDepth, checkScope: false, anyPr }).action === 'stack', token };
 }
 
 // Answers to the factory's questions, fix requests written on the ticket, and the ready queue are one decision: the pass looks at
@@ -122,8 +167,8 @@ async function stackable(t, deps, opts, reviewing) {
 // conflicting PR carry the heads they were found at. With none of
 // these the fingerprint is the ready queue's alone, which is what older versions stored, so a fingerprint written before
 // this existed is still read.
-export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [] }) {
-	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length) return queue;
+export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [], cis = [] }) {
+	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length && !cis.length) return queue;
 	const rows = [
 		`q|${queue}`,
 		...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`),
@@ -131,6 +176,7 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 		...stacks.map((x) => `s|${x.key}|${x.token}`),
 		...steps.map((x) => `st|${x.key}|${x.action}|${x.token}`),
 		...conflicts.map((c) => `cf|${c.key}|${c.head}`),
+		...cis.map((c) => `ci|${c.key}|${c.head}`),
 	].sort();
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
 }
@@ -146,11 +192,12 @@ export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined
 }
 
 // deps: { list({states, staleMinutes, label}) -> tasks[], prState(key) -> pr data for prNeedsAction, comments?(key) -> [{id, body}] }
-// state: { fingerprint, at } | null
+// state: { fingerprint, at, ciHeads? } | null. ciHeads ('<key>|<head>') are the failing heads a clean session already looked at.
 export async function decide({ cfg, deps, state, now = Date.now() }) {
 	const repeatMs = get('caps.frontierRepeatHours', { config: cfg }) * 3600_000;
 	const stall = get('caps.stallMinutes', { config: cfg });
-	const opts = actionOptions(cfg);
+	// openPrCache: tasks.stackOnAnyPr reads the open PRs once a preflight, however many blockers it looks up
+	const opts = { ...actionOptions(cfg), openPrCache: {} };
 	// Each task's comments are read at most once a pass (a task in review can also wait on a question), since every read is a
 	// tracker call. Comments that cannot be read are no evidence of anything: the pass does not start on a guess, and the reason
 	// names them, outside the fingerprint, as it names an unreadable PR.
@@ -184,6 +231,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	};
 	const noted = (d) => {
 		let reason = d.reason;
+		if (d.fingerprint && failingHeads.length) d = { ...d, ciHeads: [...failingHeads].sort() };
 		if (unreadable.length) reason += `; ${unreadable.length} PR unreadable (${unreadable.join(', ')})`;
 		if (noComments.length) reason += `; comments unreadable for ${noComments.length} task(s) (${noComments.join(', ')})`;
 		return { ...d, reason };
@@ -199,6 +247,13 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// A conflict is a row too, with the PR's own head: a pass that could not settle it (a clash of intents it turned into a
 	// question) is not paid for again until someone pushes or the window passes, and it does not hide another PR's request.
 	const conflicts = [];
+	// A failing check (review.fixFailedChecks) is a row too, with the PR's head, and more: a head a clean session already looked at
+	// is never started again by the preflight, whatever the window says, so a check that keeps failing at one head costs one pass
+	// and a new push is a new item. The session caps the rounds (caps.maxCiFixRounds). failingHeads is every failing head seen
+	// now, remembered with the fingerprint; a head that stopped failing drops out of it.
+	const cis = [];
+	const failingHeads = [];
+	const triedHeads = new Set(Array.isArray(state?.ciHeads) ? state.ciHeads : []);
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
 	const stepToken = (pr) => `${pr.stack?.headRefOid ?? pr.stack?.mergeOid ?? '-'}:${pr.headRefOid ?? '-'}`;
 	for (const t of await deps.list({ states: ['inReview'] })) {
@@ -212,7 +267,12 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			conflicts.push({ key: t.key, head: pr.headRefOid ?? '-' });
 			continue;
 		}
-		if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
+		if (action === 'ci') {
+			// no continue: a fix request written on the ticket is read below all the same, so a head already tried does not hide it
+			const row = `${t.key}|${pr.headRefOid ?? '-'}`;
+			failingHeads.push(row);
+			if (!triedHeads.has(row)) cis.push({ key: t.key, head: pr.headRefOid ?? '-' });
+		} else if (action) return noted({ run: true, reason: `${t.key} PR ${ACTION_TEXT[action] ?? 'is merged or approved'}` });
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
@@ -243,8 +303,11 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	}
 	const ready = await deps.list({ states: ['ready'] });
 	const reviewing = new Map();
-	if (opts.enabled && ready.some((t) => !isBuildable(t)))
+	if (opts.enabled && ready.some((t) => !isBuildable(t))) {
 		for (const state of ['inReview', 'reviewed']) for (const t of await deps.list({ states: [state] })) reviewing.set(t.key, state);
+		// a blocker that is itself ready is the factory's to claim: with stackOnAnyPr it is not stacked on (planStack)
+		if (opts.stackOnAnyPr) for (const t of ready) if (!reviewing.has(t.key)) reviewing.set(t.key, 'ready');
+	}
 	const frontier = [];
 	const stacks = [];
 	for (const t of ready) {
@@ -258,13 +321,14 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			stacks.push({ key: t.key, token: s.token });
 		}
 	}
-	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length)
+	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length && !cis.length)
 		return noted({ run: false, reason: 'frontier empty' });
-	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts });
+	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts, cis });
 	const parts = [
 		steps.length && `${steps.length} stack step(s) (${steps.map((x) => `${x.key} PR ${ACTION_TEXT[x.action]}`).join(', ')})`,
 		conflicts.length &&
 			`${conflicts.length} conflict(s) with the base (${conflicts.map((c) => `${c.key} PR ${ACTION_TEXT.conflict}`).join(', ')})`,
+		cis.length && `${cis.length} failing check(s) (${cis.map((c) => `${c.key} PR ${ACTION_TEXT.ci}`).join(', ')})`,
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
 		fixes.length && `${fixes.length} fix request(s) on the ticket (${fixes.map((f) => f.key).join(', ')})`,
 		frontier.length && `${frontier.length} claimable task(s)`,
@@ -272,7 +336,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
 		return noted({
 			run: false,
-			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
+			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...cis.map((c) => c.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
 		});
 	}
 	return noted({ run: true, reason: parts.join('; '), fingerprint: fp });
@@ -284,9 +348,10 @@ const committedFile = (dir) => path.join(dir, 'frontier.json');
 
 // The fingerprint of a frontier a session is about to look at is only remembered once that session ended cleanly,
 // so a crash or a budget stop never hides claimable tasks from the next pass.
-export function savePending(dir, fingerprint, now = new Date()) {
+// ciHeads (the failing heads that session looks at) go with it, and only when there are any, so the file keeps its older shape.
+export function savePending(dir, fingerprint, now = new Date(), { ciHeads = [] } = {}) {
 	fs.mkdirSync(dir, { recursive: true });
-	fs.writeFileSync(pendingFile(dir), JSON.stringify({ fingerprint, at: now.toISOString() }));
+	fs.writeFileSync(pendingFile(dir), JSON.stringify({ fingerprint, at: now.toISOString(), ...(ciHeads.length ? { ciHeads } : {}) }));
 }
 
 export function commitPending(dir) {
@@ -328,6 +393,23 @@ function readStack(pr, run) {
 	return { stack, chain };
 }
 
+// Whether a PR is a task's, for tasks.stackOnAnyPr: its title holds [KEY] (case-insensitive; every factory PR title ends in it), or
+// its body closes the key (closes, fixes or resolves KEY, or #N for a GitHub key GH-N; APP-1 is not APP-12). A branch name or a bare
+// mention is not enough, and a title that ends in another task's [OTHER-KEY] is that task's PR, whatever its body says.
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function matchesTask(pr, key) {
+	const k = String(key ?? '').trim();
+	if (!k) return false;
+	const title = String(pr?.title ?? '').trimEnd();
+	const last = /\[([A-Za-z][A-Za-z0-9]*-\d+)\]$/.exec(title);
+	if (last && last[1].toUpperCase() !== k.toUpperCase()) return false;
+	if (title.toUpperCase().includes(`[${k.toUpperCase()}]`)) return true;
+	const closing = String.raw`\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+`;
+	const gh = /^GH-(\d+)$/i.exec(k);
+	const target = gh ? `(?:${escapeRe(k)}|#${gh[1]})` : escapeRe(k);
+	return new RegExp(`${closing}${target}(?![A-Za-z0-9])`, 'i').test(String(pr?.body ?? ''));
+}
+
 const THREADS_QUERY =
 	'query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{author{login}}}}}}}}';
 
@@ -336,7 +418,7 @@ const THREADS_QUERY =
 export function prStateFor(
 	key,
 	run = (args) => execFileSync('gh', args, { encoding: 'utf8' }),
-	{ doneOn = null, bugbot = false, bugbotAuthor = null } = {},
+	{ doneOn = null, bugbot = false, bugbotAuthor = null, anyPr = false, openPrCache = null } = {},
 ) {
 	// every factory PR title ends in [KEY]: the search is loose (KEY-1 also finds KEY-12), so the title is checked, and an open PR is
 	// preferred when a task has had more than one
@@ -346,7 +428,22 @@ export function prStateFor(
 			.trimEnd()
 			.endsWith(`[${key}]`),
 	);
-	const list = [...own.filter((p) => p.state === 'OPEN'), ...own.filter((p) => p.state !== 'OPEN')];
+	let list = [...own.filter((p) => p.state === 'OPEN'), ...own.filter((p) => p.state !== 'OPEN')];
+	// tasks.stackOnAnyPr, for a blocker only: with no open PR of the factory's own, an open PR from this repository that names the key
+	let isOwn = true;
+	// (more than one is ambiguous: the task waits rather than guess which one to build on)
+	if (anyPr && !list.some((p) => p.state === 'OPEN')) {
+		const cache = openPrCache ?? {};
+		cache.open ??= JSON.parse(
+			run(['pr', 'list', '--state', 'open', '--json', 'number,title,headRefName,body,isCrossRepository', '--limit', '100']),
+		);
+		const named = cache.open.filter((p) => p.isCrossRepository !== true && matchesTask(p, key));
+		if (named.length > 1) return { ambiguous: named.map((p) => p.number), state: 'AMBIGUOUS', own: false, onOrigin: false };
+		if (named.length) {
+			list = named.map((p) => ({ ...p, state: 'OPEN' }));
+			isOwn = false;
+		}
+	}
 	if (!list.length) return null;
 	const number = String(list[0].number);
 	const pr = JSON.parse(
@@ -355,7 +452,7 @@ export function prStateFor(
 			'view',
 			number,
 			'--json',
-			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeable,mergeStateStatus,body',
+			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeable,mergeStateStatus,body,statusCheckRollup',
 		]),
 	);
 	const last = pr.commits?.[pr.commits.length - 1];
@@ -391,7 +488,9 @@ export function prStateFor(
 		headRefOid: pr.headRefOid,
 		mergeable: pr.mergeable,
 		mergeStateStatus: pr.mergeStateStatus,
+		checks: checksOf(pr.statusCheckRollup),
 		onOrigin: pr.state === 'OPEN' && pr.isCrossRepository !== true,
+		own: isOwn,
 		stack,
 		chain,
 		state: pr.state,
@@ -430,7 +529,7 @@ async function main() {
 		/* first pass */
 	}
 	const d = await decide({ cfg, deps: sourceDeps(makeSource(cfg)), state });
-	if (d.run && d.fingerprint) savePending(dir, d.fingerprint);
+	if (d.run && d.fingerprint) savePending(dir, d.fingerprint, new Date(), { ciHeads: d.ciHeads ?? [] });
 	console.log(`frontier: ${d.run ? 'run' : 'skip'}: ${d.reason}`);
 	process.exit(d.run ? 0 : SKIP);
 }

@@ -11,6 +11,7 @@
 //   dev-factory usage read|gate|report     the subscription usage the factory schedules by (refresh reads it from claude)
 //   dev-factory scheduler on|off|status    switch the scheduled passes of this repository on or off
 //   dev-factory tick | improve             run one scheduled pass now
+//   dev-factory wake touch|filter          wake the scheduled pass early on an event (scheduler.wake)
 //   dev-factory cloud init [--github-actions]  set the repository up for Claude Code on the web or GitHub Actions
 //   dev-factory qa|worktree|env ...        the QA recorder, worktree helper and environment script
 //   dev-factory cleanup                    tear down what a run left: its stack, dev server, browser and Maestro sessions
@@ -47,6 +48,7 @@ export const COMMANDS = {
 	env: ['bash', 'scripts/e2e-env.sh'],
 	cleanup: ['node', 'scripts/cleanup.mjs'],
 	update: ['node', 'scripts/update.mjs'],
+	wake: ['node', 'scripts/wake.mjs'],
 	'import-env': ['bash', 'scripts/import-env.sh'],
 	'jira-mcp': ['node', 'scripts/jira-mcp.mjs'],
 };

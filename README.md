@@ -75,7 +75,7 @@ A task with no acceptance criteria is blocked as a question by default; `tasks.m
 
 ## Scheduled passes and your subscription
 
-Unattended passes run on your Claude subscription, so they are sized by what is left of its 5-hour and weekly limits, not by a fixed count. The factory uses at most 85% of each limit (`usage.factoryShare`) and leaves the rest to you. A pass that finds no room is deferred and tries again on the next one. `/dev-factory:status` shows the usage and what each task cost; [Usage-aware scheduling](docs/reference.md#usage-aware-scheduling) has the details.
+Unattended passes run on your Claude subscription, so they are sized by what is left of its 5-hour and weekly limits, not by a fixed count. The factory uses at most 85% of each limit (`usage.factoryShare`) and leaves the rest to you. A pass that finds no room is deferred and tries again on the next one. `/dev-factory:status` shows the usage and what each task cost; [Usage-aware scheduling](docs/reference.md#usage-aware-scheduling) has the details. Passes start on an interval; with `scheduler.wake` on (off by default) a person's comment, a label or a failed check also wakes one early, within the same limits ([Event wake-ups](docs/reference.md#event-wake-ups)).
 
 ## A good task
 

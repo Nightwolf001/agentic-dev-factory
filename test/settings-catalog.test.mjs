@@ -215,3 +215,54 @@ test('report.publish and report.command are project strings in Review and QA', (
 	assert.equal(env.scopeHint, 'project');
 	assert.deepEqual(dig(config, 'report.commandEnv'), []);
 });
+
+test('scheduler.wake is a project boolean in Runtime, off by default, with the env DF_SCHEDULER_WAKE', () => {
+	const o = catalog.options['scheduler.wake'];
+	assert.ok(o, 'scheduler.wake in settings/options.json');
+	assert.equal(o.group, 'Runtime');
+	assert.equal(o.type, 'boolean');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(o.env, 'DF_SCHEDULER_WAKE');
+	assert.equal(dig(config, 'scheduler.wake'), false);
+});
+
+test('the failing-check options: review.fixFailedChecks off and caps.maxCiFixRounds 2, both project settings', () => {
+	const on = catalog.options['review.fixFailedChecks'];
+	assert.ok(on, 'review.fixFailedChecks in settings/options.json');
+	assert.equal(on.group, 'Review and QA');
+	assert.equal(on.type, 'boolean');
+	assert.equal(on.env, 'DF_FIX_FAILED_CHECKS');
+	assert.equal(dig(config, 'review.fixFailedChecks'), false);
+	const cap = catalog.options['caps.maxCiFixRounds'];
+	assert.ok(cap, 'caps.maxCiFixRounds in settings/options.json');
+	assert.equal(cap.group, 'Caps and budgets');
+	assert.equal(cap.type, 'number');
+	assert.equal(cap.env, 'DF_MAX_CI_FIX_ROUNDS');
+	assert.equal(dig(config, 'caps.maxCiFixRounds'), 2);
+	for (const o of [on, cap]) {
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+});
+
+test('tasks.stackOnAnyPr is a project boolean in Tasks, off by default, with the env DF_STACK_ON_ANY_PR', () => {
+	const o = catalog.options['tasks.stackOnAnyPr'];
+	assert.ok(o, 'tasks.stackOnAnyPr in settings/options.json');
+	assert.equal(o.group, 'Tasks');
+	assert.equal(o.type, 'boolean');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(o.env, 'DF_STACK_ON_ANY_PR');
+	assert.equal(dig(config, 'tasks.stackOnAnyPr'), false);
+});
+
+test('scheduler.wakeWorkflows is a project list in Runtime, empty by default', () => {
+	const o = catalog.options['scheduler.wakeWorkflows'];
+	assert.ok(o, 'scheduler.wakeWorkflows in settings/options.json');
+	assert.equal(o.group, 'Runtime');
+	assert.equal(o.type, 'list');
+	assert.ok(o.title);
+	assert.equal(o.scopeHint, 'project');
+	assert.deepEqual(dig(config, 'scheduler.wakeWorkflows'), []);
+});

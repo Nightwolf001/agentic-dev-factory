@@ -106,15 +106,20 @@ if [ "$SCHED" = auto ]; then
   if [ "$(uname)" = Darwin ] && [ "$RUNTIME" = local ]; then SCHED=launchd; else SCHED=none; fi
 fi
 INTERVAL="$(df_interval_minutes)"
+# scheduler.wake: the tick job also starts when the wake file changes (dev-factory wake touch); the pass still takes its lock,
+# preflight and usage gate. Off, the line is removed and the job is the interval alone.
+WAKE="$(node "$DIR/scripts/config.mjs" get scheduler.wake 2>/dev/null || echo false)"
 fi
 case "$SCHED" in
   launchd)
     for job in tick improve; do
       LABEL="com.dev-factory.$SLUG.$job"; PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-      if [ "$job" = tick ]; then say "render $PLIST (every $INTERVAL minutes: dev-factory tick in $REPO)"; else say "render $PLIST (weekly, Monday 07:00: dev-factory improve in $REPO)"; fi
+      if [ "$job" = tick ]; then say "render $PLIST (every $INTERVAL minutes$([ "$WAKE" = true ] && echo ', and when the wake file changes'): dev-factory tick in $REPO)"; else say "render $PLIST (weekly, Monday 07:00: dev-factory improve in $REPO)"; fi
       if [ $APPLY = 1 ]; then
         mkdir -p "$(dirname "$PLIST")" "$JOBSTATE"   # the job runs in its state folder, which must exist
-        sed -e "s#__LABEL__#$LABEL#g" -e "s#__LAUNCHER__#$LAUNCHER#g" -e "s#__JOB__#$job#g" -e "s#__REPO__#$REPO#g" -e "s#__STATE__#$JOBSTATE#g" -e "s#__HOME__#$HOME#g" -e "s#__INTERVAL__#$((INTERVAL * 60))#g" -e "s#__PATH__#$PATH#g" "$DIR/launchd/$job.plist.template" > "$PLIST"
+        WATCH='/__WATCH__/d'
+        if [ "$job" = tick ] && [ "$WAKE" = true ]; then WATCH="s#__WATCH__#  <key>WatchPaths</key><array><string>$JOBSTATE/wake</string></array>#"; fi
+        sed -e "s#__LABEL__#$LABEL#g" -e "s#__LAUNCHER__#$LAUNCHER#g" -e "s#__JOB__#$job#g" -e "s#__REPO__#$REPO#g" -e "s#__STATE__#$JOBSTATE#g" -e "s#__HOME__#$HOME#g" -e "s#__INTERVAL__#$((INTERVAL * 60))#g" -e "s#__PATH__#$PATH#g" -e "$WATCH" "$DIR/launchd/$job.plist.template" > "$PLIST"
         plutil -lint "$PLIST"
       fi
       if [ $LOAD = 1 ]; then
