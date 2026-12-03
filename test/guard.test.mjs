@@ -1757,3 +1757,62 @@ test('guard lets an agent run usage.mjs read, gate and report, and refuses usage
 	assert.equal(evaluate(`node "${own}" refresh`, { cwd: '/w' }).deny, false, 'the scheduler may');
 	assert.equal(evaluate(`node "${own}" throttle --status rejected --resets-at 1796200000`, { cwd: '/w' }).deny, false, 'tick.sh may');
 });
+
+// ---- the peer step ----
+import { reviewerMayRun } from '../scripts/guard-lib.mjs';
+
+test('review skip is refused for a builder, a reviewer and a debugger, in any launcher form; the scheduler runs it', () => {
+	const qa = `${PLUGIN_ROOT}/bin/qa.mjs`;
+	const forms = [
+		`node "${qa}" review skip --axis peer --head abc --reason "the prompts folder is missing verify.md"`,
+		`node ${qa} review skip --axis peer`,
+		`node --no-warnings "${qa}" review skip --axis peer`,
+		`env node "${qa}" review skip --axis peer`,
+		`bash -c 'node "${qa}" review skip --axis peer'`,
+		'node dev-factory/bin/qa.mjs review skip --axis peer',
+		'node ./bin/qa.mjs review skip --axis peer',
+		'dev-factory qa review skip --axis peer',
+		'echo ok; node bin/qa.mjs review skip --axis peer',
+	];
+	for (const role of ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'])
+		for (const c of forms) assert.equal(evaluate(c, { role, branch: 'task/APP-12-fix-thing' }).deny, true, `${role}: ${c}`);
+	assert.match(evaluate(forms[0], { role: 'reviewer' }).reason, /review skip is the scheduler's/);
+	assert.equal(evaluate(forms[0], { cwd: '/w' }).deny, false, 'the scheduler may');
+	// the other review commands, and reading about a skip, stay allowed
+	assert.equal(evaluate(`node "${qa}" review status`, { role: 'reviewer' }).deny, false);
+	assert.equal(evaluate(`grep -n "review skip" ${qa}`, { role: 'reviewer' }).deny, false);
+});
+
+test('review run -- npm test is allowed for a peer reviewer; git push, rm and shell tricks after the -- are refused', () => {
+	const qa = `node "${PLUGIN_ROOT}/bin/qa.mjs" review run --worktree /work/APP-12 --head abc123 --`;
+	const r = (c) => evaluate(`${qa} ${c}`, { role: 'reviewer', branch: 'task/APP-12-fix-thing' });
+	for (const ok of [
+		'npm test',
+		'node --test test/a.test.mjs',
+		'npx jest --ci src/a.test.ts',
+		'npx tsc --noEmit',
+		'git log -3',
+		'cat src/a.js',
+		"grep -n 'a|b' src/a.js",
+	])
+		assert.equal(r(ok).deny, false, ok);
+	for (const bad of [
+		'git push',
+		'git push origin HEAD',
+		'rm -rf .',
+		'npm install',
+		'npx jest -u',
+		'bash -c ls',
+		'node -e 1',
+		'curl -X POST http://localhost:3000',
+		'sed -i s/a/b/ src/a.js',
+		'',
+	])
+		assert.equal(r(bad).deny, true, bad || '(nothing)');
+	assert.match(r('git push').reason, /review run/);
+	assert.equal(reviewerMayRun('npm test'), true);
+	assert.equal(reviewerMayRun('git push'), false);
+	assert.equal(reviewerMayRun('rm -rf .'), false);
+	assert.equal(reviewerMayRun('cat a > b'), false);
+	assert.equal(reviewerMayRun(''), false);
+});

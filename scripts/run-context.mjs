@@ -18,6 +18,9 @@
 //                                          pass through a command line
 //   run-context.mjs set --worktree DIR     no longer used; kept for one release, does nothing
 //
+// The fields the scheduler writes include `axis` for a reviewer and, for the peer axis (review.peer), `stage`: find, verify or recheck.
+// The stop gate and qa.mjs read the stage to decide what that reviewer may record and when it may stop.
+//
 // A binding goes when the scheduler's role write starts the worktree's next stage, when the stop gate lets its agent stop, and when
 // it is older than MAX_BINDING_AGE_MS (twelve hours). A pass does not clear them: interactive builds share the state folder and take
 // no lock, so a pass that wiped the folder would unbind a live agent of another session.
