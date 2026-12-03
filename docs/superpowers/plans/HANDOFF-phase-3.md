@@ -13,13 +13,13 @@ For the next agent or session. Read `AGENTS.md`, then this file, then `docs/supe
 
 Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.37.0, so the plan's version numbers are behind; follow this table.
 
-| Slice                    | Branch                                           | Version | State                                     |
-| ------------------------ | ------------------------------------------------ | ------- | ----------------------------------------- |
-| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)         | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)    |
-| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in) | 0.39.0  | Done, local, unreviewed (tasks 8 to 12)   |
-| 12 events and unblocking | `feat/events-unblocking` (cut from 11)           | 0.40.0  | Done, local, unreviewed (tasks 13 to 16)  |
-| 13 review depth          | `feat/review-depth` (cut from 12, main merged)   | 0.41.0  | Done, pushed, unreviewed (tasks 1 to 9)   |
-| 14 (phase 3b)            | not started                                      | 0.42.0+ | Backlog awaiting the owner's design calls |
+| Slice                    | Branch                                                     | Version | State                                    |
+| ------------------------ | ---------------------------------------------------------- | ------- | ---------------------------------------- |
+| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)                   | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)   |
+| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in)           | 0.39.0  | Done, local, unreviewed (tasks 8 to 12)  |
+| 12 events and unblocking | `feat/events-unblocking` (cut from 11)                     | 0.40.0  | Done, local, unreviewed (tasks 13 to 16) |
+| 13 review depth          | `feat/review-depth` (cut from 12, main merged)             | 0.41.0  | Done, pushed, unreviewed (tasks 1 to 9)  |
+| 14 (phase 3b)            | `feat/stack-rebase`, `feat/ops-backlog`, `feat/qa-backlog` | 0.42.0+ | Design calls made; being built           |
 
 `feat/guard-hardening` was cut from `main` at 0.33.0 (phase 1 merged) and does not contain phase 2, which is on its own unmerged branches; nothing in slice 10 depends on it. `feat/autonomy` was cut from it and has `origin/feat/qa-report` (all of phase 2) merged in: the merge had conflicts only in the two version files (taken as 0.39.0); `guard-lib.mjs` merged on its own and keeps slice 10's hardening and phase 2's `tasks.mjs status` and `report.mjs publish` refusals. The gate files were green after the merge alone, apart from the known `guard.test.mjs` failure.
 
@@ -156,10 +156,23 @@ Phases 1, 2 and 3a were merged to `main` (0.40.0) and `main` was merged into `fe
 -   Task 8: `failureFingerprint`; a failed case stores it; the fail that makes a fingerprint's third run is stored and then exits 4 with `QA failure repeats`, and `start` refuses while one stands; a factory block in `tick.md`; `qaFingerprints` in the ticket record.
 -   Task 9: `findingFingerprint` (axis, file, severity, normalised note); `review record` marks `repeatOf` (the round first raised); `review status` counts `repeated`; the fix dispatch names them; `reviewRepeats` in the ticket record. Version 0.41.0.
 
+## Slice 13: review fixes
+
+An independent review found these; each was fixed test-first.
+
+-   A peer skip with its options first (`qa.mjs review --worktree W --axis peer ... skip`) passed the guard, which read only the word after `review`. The guard now reads the command words as qa.mjs parses them (for `skip` and for `review run` claims), and `qa.mjs review skip` is refused while run.json names a role; the tick writes `role`, `axis` and `stage` null before it records a skip.
+-   The repeated-QA-failure refusal wedged a resumed ticket. run.json gains `qaSince` (written by the tick's resume step and by `worktree.mjs add` when it clears a `blocked.json`); only QA runs started after it count.
+-   The ledger depended on `DF_STATE_DIR`, which a pass sets and a terminal does not. It is now the repository's own state folder however qa.mjs is run (`runtime.sh df_state_dir` from the worktree's main repository; a pin to the machine folder is dropped, as `tick.sh` does).
+-   The migration rule trusted a committer time, which can be set by hand; it now closes 14 days after the ledger began.
+-   The verify prompt and the reviewer give the Bash tool `timeout` 600000 for `review run`; the reference says a killed tool call leaves the run's process group behind.
+-   A claim run that left files made every later stage fail on a dirty tree; what a run leaves is now put back (`restored` in its log entry).
+-   The peer stage files and run log are hashed into the ledger, and the re-check record checks them.
+-   Not changed: digit runs still collapse to one `#` in a QA fingerprint, as the plan says; the reference now says so.
+
 ## Slice 13: migration rules
 
--   Ledger: the ledger begins at its first line (the first `review record`, `review skip` or `verify` of this version on the machine, which writes a `since` line if there is none). A record with no line is accepted when its own `at` and its commit's committer time both fall before that moment, so a task reviewed before the upgrade is not stopped; a record for a commit made after it needs its line. A line with the same file name and hash clears a record from any worktree, so a re-created or moved worktree keeps its records. A record edited after recording fails as `changed`; recording again at the same commit puts it right.
--   QA fingerprints: failures recorded before fingerprints existed carry none and are not counted.
+-   Ledger: the ledger (one per repository) begins at its first line (the first `review record`, `review skip` or `verify` of this version, which writes a `since` line if there is none), and the rule below holds only for 14 days after that. A record with no line is accepted when its own `at` and its commit's committer time both fall before that moment, so a task reviewed before the upgrade is not stopped; a record for a commit made after it needs its line. A line with the same file name and hash clears a record from any worktree, so a re-created or moved worktree keeps its records. A record edited after recording fails as `changed`; recording again at the same commit puts it right.
+-   QA fingerprints: failures recorded before fingerprints existed carry none and are not counted; a resume (`qaSince`) starts the count again.
 -   Repeated findings: records without `round` or `findings` are skipped; only flags.
 
 ## Slice 13: deviations
@@ -177,11 +190,11 @@ Phases 1, 2 and 3a were merged to `main` (0.40.0) and `main` was merged into `fe
 ## Slice 13: not verified
 
 -   No real pass ran with `review.peer.enabled` on: the three dispatches, the reviewer actually running claims through `review run` under the pass sandbox, and the cost and duration of the extra step.
--   That the pass sandbox lets `qa.mjs` append to the ledger in the state folder (`factory-settings.mjs` adds the state folder to the sandbox's `allowWrite`; not run under a real sandbox). An interactive run with a different `DF_STATE_DIR` from the pass would write a ledger verify does not read.
+-   That the pass sandbox lets `qa.mjs` append to the ledger in the state folder (`factory-settings.mjs` adds the state folder to the sandbox's `allowWrite`; not run under a real sandbox). A job that pins `DF_STATE_DIR` to a folder of its own other than the repository's still has a ledger of its own.
 -   `review run`'s group kill with a claim that starts its own process group or daemon (it escapes the kill).
 -   Fingerprint normalisation on real assertions (both fingerprints match by text, so a reworded failure or note is new).
 -   Test notes: the known `guard.test.mjs` and `cloud.test.mjs` failures remain.
 
-## Slice 14: a backlog awaiting the owner's design calls
+## Slice 14: design calls made
 
-Slice 14 (garbage collection and disk check and the long tail in the phase 3b plan) is not started. Each item needs a design decision from the owner first (what may be deleted and when, thresholds, which items are worth doing); the order and version numbers in the plan hold only once those calls are made.
+Slice 14 (garbage collection and disk check and the long tail in the phase 3b plan) was a backlog awaiting the owner's design calls. Those calls are now made in `docs/superpowers/specs/2026-12-03-slice-14-backlog-decisions.md`, and the items are being built on `feat/stack-rebase`, `feat/ops-backlog` and `feat/qa-backlog`.
