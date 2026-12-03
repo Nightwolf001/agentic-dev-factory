@@ -1,0 +1,24 @@
+# QA profiles of a monorepo with a web app, an API service and shared packages. One run covers every case of a task, so a
+# change to both apps/web and services/api lists a browser case and an API case.
+web:
+  runner: playwright
+  baseUrl: http://localhost:5173
+  uiGlobs:
+    - "apps/web/**/*.tsx"
+    - "apps/web/**/*.css"
+    - "packages/ui/**"
+  nonUiGlobs:
+    - "**/*.md"
+    - "**/*.test.*"
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"
+    - "**/__tests__/**"
+  expectedProcesses: []
+service:
+  runner: probe
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"

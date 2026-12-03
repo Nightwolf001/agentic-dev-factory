@@ -1,0 +1,55 @@
+{
+	"tasks": {
+		"source": "github",
+		"confirmLabel": "factory-confirm",
+		"missingCriteria": "assume"
+	},
+	"sources": {
+		"github": { "repo": "your-org/platform", "keyPrefix": "GH" }
+	},
+	"git": {
+		"branchTypes": { "bug": "fix", "story": "feature", "feature": "feature", "task": "task", "chore": "task" }
+	},
+	"pr": {
+		"areaLabels": [
+			{ "path": "apps/web", "label": "web" },
+			{ "path": "services/api", "label": "api" },
+			{ "path": "packages", "label": "shared" }
+		]
+	},
+	"caps": {
+		"maxFixRounds": 2,
+		"maxAssumed": 2
+	},
+	"environment": {
+		"type": "none",
+		"submodules": ["vendor/design-tokens"],
+		"buildFiles": ["pnpm-lock.yaml"]
+	},
+	"coverage": {
+		"command": "pnpm -r test -- --coverage",
+		"lcovPath": ["apps/*/coverage/lcov.info", "services/*/coverage/lcov.info", "packages/*/coverage/lcov.info"]
+	},
+	"repoSkills": {
+		"implement": ["repo-rules"],
+		"review": ["repo-rules"]
+	},
+	"review": {
+		"readFirst": ["docs/architecture.md", "CONTRIBUTING.md"],
+		"specialistAxes": {
+			"data": ["services/*/migrations/**"],
+			"infra": [".github/workflows/**", "infra/**"],
+			"security": ["services/auth/**", "**/*secret*"]
+		},
+		"peer": { "enabled": true, "promptsFrom": null }
+	},
+	"improvement": {
+		"project": null,
+		"label": "dev-factory-improvement",
+		"maxTicketsPerScan": 3,
+		"maxPrsPerScan": 1,
+		"minEvidence": 2,
+		"maxPromotionsPerScan": 3,
+		"agentsRuleCap": 15
+	}
+}

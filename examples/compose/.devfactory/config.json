@@ -1,0 +1,72 @@
+{
+	"tasks": { "source": "notion" },
+	"sources": {
+		"notion": {
+			"databaseId": "00000000000000000000000000000000",
+			"project": "your-org/shop",
+			"properties": {
+				"title": "Name",
+				"status": "Status",
+				"labels": "Tags",
+				"type": "Type",
+				"id": "ID",
+				"branch": "Branch",
+				"pullRequest": "Pull request",
+				"evidence": "Evidence",
+				"qaVerdict": "QA verdict",
+				"project": "Project",
+				"assignee": "Assignee"
+			},
+			"states": {
+				"ready": ["Ready"],
+				"inProgress": "In progress",
+				"inReview": "In review",
+				"reviewed": "Reviewed",
+				"done": ["Done"]
+			}
+		}
+	},
+	"caps": { "maxConcurrent": 2 },
+	"environment": {
+		"type": "compose",
+		"composeFile": ".devcontainer/docker-compose.yml",
+		"service": "app",
+		"user": "node",
+		"setup": ["yarn install --frozen-lockfile", { "run": "chown -R node /workspace/node_modules", "user": "root" }],
+		"processCheck": "curl -fsS http://localhost:3000/health",
+		"readyTimeout": 1200,
+		"checkTimeout": 120,
+		"pingUrl": "http://localhost:3000/health",
+		"webBaseUrl": "http://localhost:3000",
+		"ports": "direct",
+		"directHost": "{service}.{project}.orb.local",
+		"directEnv": { "PUBLIC_URL": "{origin}" },
+		"hosts": { "api.local": "127.0.0.1" },
+		"seedCommand": "yarn seed:qa-account",
+		"buildFiles": ["yarn.lock"],
+		"preCommit": "yarn lint-staged"
+	},
+	"qa": {
+		"accounts": [
+			{
+				"name": "local-admin",
+				"env": "local",
+				"role": "admin",
+				"userVar": "QA_LOCAL_ADMIN_USER",
+				"passwordVar": "QA_LOCAL_ADMIN_PASSWORD",
+				"webSignInScript": "e2e/sign-in.mjs"
+			}
+		]
+	},
+	"report": { "publish": "notion-page" },
+	"cleanup": {
+		"ports": [5432],
+		"minFreeGb": 20,
+		"mergedWorktrees": true
+	},
+	"sandbox": {
+		"enabled": true,
+		"extraDomains": ["registry.yarnpkg.com"]
+	},
+	"mcp": { "servers": { "notion": true } }
+}

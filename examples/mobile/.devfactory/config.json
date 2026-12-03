@@ -1,0 +1,72 @@
+{
+	"tasks": {
+		"source": "jira",
+		"blockedLabel": "factory-blocked",
+		"questionLabel": "factory-question",
+		"bugTypes": ["bug", "defect"]
+	},
+	"sources": {
+		"jira": {
+			"site": "your-site.atlassian.net",
+			"cloudId": "00000000-0000-0000-0000-000000000000",
+			"projects": ["APP"],
+			"requireSprint": true,
+			"states": {
+				"ready": ["Ready for Dev", "To Do"],
+				"inProgress": "In Progress",
+				"inReview": "Peer review",
+				"reviewed": "Ready for QA",
+				"done": ["Done"]
+			}
+		}
+	},
+	"git": {
+		"worktreeRoot": "../.worktrees/{repo}"
+	},
+	"environment": { "type": "none" },
+	"mobile": {
+		"appDir": "app",
+		"hints": ["mobile app", "iOS", "Android"],
+		"lane": "classify",
+		"metroPort": 8081,
+		"prepare": "yarn codegen",
+		"install": "yarn install --frozen-lockfile",
+		"pods": "yarn pods",
+		"start": "yarn start --port {port}",
+		"build": "yarn ios --udid {udid} --port {port}",
+		"nativeInputs": ["ios/Podfile.lock", "ios/*.xcodeproj/project.pbxproj"],
+		"appId": "com.example.app",
+		"androidAppId": "com.example.app.debug",
+		"clientLogs": true,
+		"iosAutofillOff": "xcrun simctl spawn {udid} defaults write com.apple.Preferences AutoFillPasswords -bool NO",
+		"deviceSetup": null,
+		"androidDeviceSetup": null,
+		"open": null,
+		"androidOpen": null,
+		"androidAvd": "Pixel_8_API_35",
+		"androidBuild": "yarn android --deviceId {serial} --port {port}",
+		"androidNativeInputs": ["android/build.gradle", "android/settings.gradle", "android/gradle.properties", "android/app/build.gradle"],
+		"androidReversePorts": [4000],
+		"login": {
+			"userField": "login-email",
+			"passwordField": "login-password",
+			"submit": "login-submit",
+			"success": "home-screen"
+		}
+	},
+	"qa": {
+		"accounts": [
+			{
+				"name": "staging-member",
+				"env": "staging",
+				"userVar": "QA_STAGING_MEMBER_USER",
+				"passwordVar": "QA_STAGING_MEMBER_PASSWORD",
+				"maestroSignInFlow": ".maestro/sign-in.yaml"
+			}
+		]
+	},
+	"report": { "publish": "attachment" },
+	"evidence": { "maxAttachmentMb": 9 },
+	"guard": { "trackerHosts": ["jira.internal.example"] },
+	"mcp": { "servers": { "maestro": true, "jira": true } }
+}

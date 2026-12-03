@@ -1,0 +1,23 @@
+# QA profiles of an app that runs in a docker compose stack, one stack per task. The browser walk opens the stack's own
+# address (environment.webBaseUrl, or its direct host); the API is probed inside the same stack.
+web:
+  runner: playwright
+  baseUrl: http://localhost:3000
+  uiGlobs:
+    - "web/**/*.tsx"
+    - "web/**/*.css"
+  nonUiGlobs:
+    - "**/*.md"
+    - "**/*.test.*"
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"
+  expectedProcesses:
+    - node
+service:
+  runner: probe
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"

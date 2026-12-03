@@ -1,0 +1,24 @@
+# QA profiles of a React Native app walked on a simulator or emulator with Maestro. This file replaces the plugin's default
+# profiles. The device lane needs mobile.appDir in config.json; the backend the app calls is walked with the service profile.
+mobile:
+  runner: maestro
+  platform: ios
+  deviceProfile: iPhone 16
+  uiGlobs:
+    - "app/src/**"
+    - "app/ios/**"
+    - "app/android/**"
+  nonUiGlobs:
+    - "**/*.md"
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"
+    - "**/__tests__/**"
+    - "**/*.snap"
+service:
+  runner: probe
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"

@@ -1,0 +1,95 @@
+{
+	"tasks": {
+		"source": "github",
+		"label": "dev-factory",
+		"missingCriteria": "propose",
+		"fixComment": "dev-factory fix",
+		"ignoreCommentAuthors": ["your-ci-bot"],
+		"placeholderKey": "WEB-000"
+	},
+	"sources": {
+		"github": {
+			"repo": "your-org/web-app",
+			"assignee": "@me",
+			"keyPrefix": "GH",
+			"states": {
+				"ready": ["ready"],
+				"inProgress": "df:in-progress",
+				"inReview": "df:in-review",
+				"reviewed": "df:reviewed",
+				"done": ["closed"]
+			}
+		}
+	},
+	"git": {
+		"baseBranch": "main",
+		"agentAttribution": false,
+		"skipCommitHooks": false
+	},
+	"pr": {
+		"doneOnMergeInto": "main",
+		"keepUpToDate": true,
+		"sizeLabels": { "small": 150, "medium": 600, "large": null },
+		"categoryByBranchType": { "feature": "feature", "fix": "bugfix", "task": "improvement", "improvement": "improvement" }
+	},
+	"autoMerge": {
+		"enabled": true,
+		"label": "auto-merge",
+		"maxSize": "small",
+		"method": "squash",
+		"allowDecisions": false
+	},
+	"caps": {
+		"maxOpenPrs": 4,
+		"maxConcurrent": 1,
+		"maxQaFixAttempts": 5,
+		"maxBugbotRounds": 3,
+		"maxCiFixRounds": 2
+	},
+	"environment": {
+		"type": "none",
+		"webBaseUrl": "http://localhost:3000",
+		"ports": "canonical"
+	},
+	"qa": {
+		"accounts": [
+			{
+				"name": "local-member",
+				"env": "local",
+				"role": "member",
+				"userVar": "QA_LOCAL_MEMBER_USER",
+				"passwordVar": "QA_LOCAL_MEMBER_PASSWORD",
+				"web": {
+					"url": "http://localhost:3000/sign-in",
+					"userSelector": "#email",
+					"passwordSelector": "#password",
+					"submitSelector": "button[type=submit]",
+					"successSelector": "[data-testid=dashboard]"
+				}
+			}
+		],
+		"bench": true,
+		"benchThreshold": 1.25
+	},
+	"report": { "publish": "pr-comment" },
+	"coverage": {
+		"command": "npm run test:coverage",
+		"lcovPath": ["coverage/lcov.info"],
+		"unitGlobs": ["**/*.test.*", "**/__tests__/**"],
+		"functionalGlobs": ["e2e/**", "**/*.e2e.*"]
+	},
+	"review": {
+		"bugbot": true,
+		"bugbotComment": "bugbot run",
+		"bugbotAuthor": "your-review-bot[bot]",
+		"fixFailedChecks": true
+	},
+	"scheduler": {
+		"intervalMinutes": 10,
+		"wake": true,
+		"wakeWorkflows": ["CI"]
+	},
+	"cleanup": { "ports": [3000] },
+	"mcp": { "servers": { "playwright": true, "context7": true } },
+	"plugins": { "enabled": { "frontend-design@claude-plugins-official": true } }
+}
