@@ -130,11 +130,14 @@ export function prNeedsAction(
 	return null;
 }
 
-// An approval counts for the head it was given at: when every person's approval is older than the PR's latest commit (a conflict
-// or fix pass pushed since), the PR is back in review at its new head. With no approvals to read, GitHub's reviewDecision stands.
+// An approval counts for the head it was given at: when no person approved the PR's current head (a conflict or fix pass pushed
+// since), the PR is back in review at its new head. The review's commit is compared with headRefOid, not the clock: a rebase keeps
+// old committer dates. A review without a commit (an older reader) falls back to its time. With no approvals to read, GitHub's
+// reviewDecision stands.
 function staleApproval(pr, after) {
 	const approvals = (pr.reviews ?? []).filter((r) => r.state === 'APPROVED' && r.author !== pr.author);
-	return approvals.length > 0 && !approvals.some((r) => after(r.submittedAt) || r.submittedAt === pr.headCommittedAt);
+	const current = (r) => (r.commit && pr.headRefOid ? r.commit === pr.headRefOid : after(r.submittedAt) || r.submittedAt === pr.headCommittedAt);
+	return approvals.length > 0 && !approvals.some(current);
 }
 
 const ACTION_TEXT = {
@@ -510,7 +513,7 @@ export function prStateFor(
 		author: pr.author?.login,
 		baseRefName: pr.baseRefName,
 		headCommittedAt: last?.committedDate ?? last?.authoredDate,
-		reviews: (pr.reviews ?? []).map((r) => ({ state: r.state, submittedAt: r.submittedAt, author: r.author?.login })),
+		reviews: (pr.reviews ?? []).map((r) => ({ state: r.state, submittedAt: r.submittedAt, author: r.author?.login, commit: r.commit?.oid })),
 		comments: (pr.comments ?? []).map((c) => ({ createdAt: c.createdAt, author: c.author?.login, body: c.body })),
 		bugbotOpen,
 		reachedDone,

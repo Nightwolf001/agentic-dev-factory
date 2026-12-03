@@ -575,6 +575,32 @@ test('an approval given before the head it would approve no longer counts: the P
 	assert.equal(prNeedsAction({ ...pr, reviews: undefined }), 'advance');
 });
 
+test('an approval is matched to the head by its commit, not by the clock', () => {
+	const pr = { state: 'OPEN', author: 'bot', headRefOid: 'h2', headCommittedAt: '2026-10-15T12:00:00Z', reviewDecision: 'APPROVED', comments: [] };
+	const at = (commit, submittedAt) => ({ state: 'APPROVED', submittedAt, author: 'fr', commit });
+	// approved at h1, then h2 pushed with an older committer date (a rebase keeps it): still stale
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('h1', '2026-10-15T13:00:00Z')] }), null);
+	// approved at h2 with a clock that says otherwise: it counts
+	assert.equal(prNeedsAction({ ...pr, reviews: [at('h2', '2026-10-15T11:00:00Z')] }), 'advance');
+});
+
+test('prStateFor carries the commit each review was given at', () => {
+	const run = (args) => {
+		if (args[1] === 'list') return JSON.stringify([{ number: 4, title: 'Thing [APP-1]', state: 'OPEN' }]);
+		if (args[1] === 'view')
+			return JSON.stringify({
+				number: 4,
+				state: 'OPEN',
+				headRefOid: 'h2',
+				reviews: [{ state: 'APPROVED', submittedAt: '2026-10-15T13:00:00Z', author: { login: 'fr' }, commit: { oid: 'h1' } }],
+				commits: [],
+				comments: [],
+			});
+		throw new Error(`unexpected ${args.join(' ')}`);
+	};
+	assert.equal(prStateFor('APP-1', run).reviews[0].commit, 'h1');
+});
+
 test('a reviewed task whose open PR starts to conflict is a conflict row, fingerprinted by head', async () => {
 	const pr = conflicting('h1', { reviewDecision: 'APPROVED' });
 	const reviewed = (head) => deps({ reviewed: [task('R-9', { state: 'reviewed' })] }, { 'R-9': conflicting(head, { reviewDecision: 'APPROVED' }) });
