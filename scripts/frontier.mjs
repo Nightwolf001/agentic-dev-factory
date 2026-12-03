@@ -196,10 +196,15 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 
 // What decide() reads, from a task source: its list, the PR state from GitHub, and its comments when the source can read them
 // (local, github, jira and notion can; without them a reply is seen only when a pass runs for another reason).
-export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined, o) } = {}) {
+// openPrs lists the repository's open PRs once, so a reviewed task without one is not read at all.
+export function sourceDeps(
+	source,
+	{ prState = (k, o) => prStateFor(k, undefined, o), gh = (args) => execFileSync('gh', args, { encoding: 'utf8' }) } = {},
+) {
 	return {
 		list: (f) => source.list(f),
 		prState,
+		openPrs: async () => JSON.parse(gh(['pr', 'list', '--state', 'open', '--json', 'number,title', '--limit', '1000'])),
 		comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
 	};
 }
@@ -294,7 +299,19 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// blocker moved (an approved dependent is retargeted all the same), or its open PR starts to conflict (pr.keepUpToDate: an
 	// approved PR gets the same conflict fix pass, once per head, and goes back to review at the new head)
 	if (opts.doneOn || opts.enabled || opts.keepUpToDate) {
+		// without pr.doneOnMergeInto only an open PR can need anything: one list of open PRs, and a reviewed task without one in it
+		// (merged long ago) is not read. A list that cannot be read reads every reviewed task, as before.
+		let open = null;
+		if (!opts.doneOn && typeof deps.openPrs === 'function') {
+			try {
+				open = (await deps.openPrs()).map((p) => String(p?.title ?? '').trimEnd());
+			} catch {
+				open = null;
+			}
+		}
+		const hasOpen = (key) => !open || open.some((title) => title.endsWith(`[${key}]`));
 		for (const t of await deps.list({ states: ['reviewed'] })) {
+			if (!hasOpen(t.key)) continue;
 			const pr = await readPr(t.key);
 			if (!pr) continue; // an approved PR that cannot be read this time is looked at again next pass
 			const action = prNeedsAction(pr, opts);

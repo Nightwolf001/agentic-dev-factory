@@ -575,6 +575,47 @@ test('an approval given before the head it would approve no longer counts: the P
 	assert.equal(prNeedsAction({ ...pr, reviews: undefined }), 'advance');
 });
 
+test('reviewed tasks: one list of open PRs a pass, and only those with an open PR are read', async () => {
+	const reviewed = [task('R-1', { state: 'reviewed' }), task('R-2', { state: 'reviewed' })];
+	const mk = (openPrs) => {
+		const read = [];
+		const d = deps({ reviewed }, {});
+		return {
+			read,
+			deps: { ...d, openPrs, prState: async (k) => (read.push(k), k === 'R-1' ? conflicting('h1') : null) },
+		};
+	};
+	let listed = 0;
+	const one = mk(async () => (listed++, [{ number: 1, title: 'Thing [R-1]' }]));
+	const d = await decide({ cfg: load(), deps: one.deps, state: null });
+	assert.deepEqual(one.read, ['R-1'], 'a long-merged R-2 is not read');
+	assert.equal(listed, 1);
+	assert.match(d.reason, /R-1 PR conflicts/);
+	// a list that fails, or none at all, reads every reviewed task as before
+	const failing = mk(async () => {
+		throw new Error('gh down');
+	});
+	await decide({ cfg: load(), deps: failing.deps, state: null });
+	assert.deepEqual(failing.read.sort(), ['R-1', 'R-2']);
+	const none = mk(undefined);
+	await decide({ cfg: load(), deps: none.deps, state: null });
+	assert.deepEqual(none.read.sort(), ['R-1', 'R-2']);
+	// with pr.doneOnMergeInto a merged PR matters too: every reviewed task is read
+	const doneCfg = { ...load(), pr: { ...load().pr, doneOnMergeInto: 'main' } };
+	const all = mk(async () => [{ number: 1, title: 'Thing [R-1]' }]);
+	await decide({ cfg: doneCfg, deps: all.deps, state: null });
+	assert.deepEqual(all.read.sort(), ['R-1', 'R-2']);
+});
+
+test('sourceDeps lists the open PRs with one gh call', async () => {
+	const calls = [];
+	const run = (args) => (calls.push(args.join(' ')), JSON.stringify([{ number: 3, title: 'X [A-1]' }]));
+	const d = sourceDeps({ list: async () => [] }, { gh: run });
+	assert.deepEqual(await d.openPrs(), [{ number: 3, title: 'X [A-1]' }]);
+	assert.equal(calls.length, 1);
+	assert.match(calls[0], /^pr list --state open --json number,title --limit \d+$/);
+});
+
 test('an approval is matched to the head by its commit, not by the clock', () => {
 	const pr = { state: 'OPEN', author: 'bot', headRefOid: 'h2', headCommittedAt: '2026-10-15T12:00:00Z', reviewDecision: 'APPROVED', comments: [] };
 	const at = (commit, submittedAt) => ({ state: 'APPROVED', submittedAt, author: 'fr', commit });
