@@ -835,4 +835,7 @@ test('a resume writes qaSince, so a repeated QA failure a person cleared does no
 	const tick = read('tick.md');
 	const resume = tick.split('\n').find((l) => l.startsWith('-   Worktree `<worktrees>/<KEY>` exists')) ?? '';
 	assert.match(resume, /`qaSince`/);
+	// the two pass markers move together: a resume sets both to one time, a fresh claim clears both
+	assert.match(resume, /set both `qaSince` and `passStartedAt` to the same current time/);
+	assert.match(tick, /"passStartedAt":null,"qaSince":null/);
 });

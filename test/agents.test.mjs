@@ -33,7 +33,7 @@ test('the builder pushes the ticket branch before it writes blocked.json', () =>
 	]) {
 		const rule = text.split('\n').find((l) => /before (you )?(write|writing) `?\.dev-factory\/blocked\.json/i.test(l));
 		assert.ok(rule, `${name}: says what to do before writing blocked.json`);
-		assert.match(rule, /git -C <worktree> push origin <branch>/, `${name}: a plain push of the ticket branch`);
+		assert.match(rule, /git -c core\.hooksPath=\/dev\/null push origin <branch>/, `${name}: a plain push of the ticket branch, hooks off`);
 		assert.doesNotMatch(rule, /--force|\s-f\b/, `${name}: never forced`);
 	}
 });

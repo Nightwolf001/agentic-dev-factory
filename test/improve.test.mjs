@@ -179,6 +179,20 @@ test('a ticket record summarises the run state', () => {
 	assert.ok(r.learningRequired);
 });
 
+test('a ticket record carries the QA retries of this pass and the total so far', () => {
+	const root = wt({ key: 'APP-8', kind: 'feature', startedAt: '2026-01-01T00:00:00.000Z', passStartedAt: '2026-02-01T00:00:00.000Z' });
+	const qa = path.join(root, '.dev-factory/qa');
+	fs.mkdirSync(qa, { recursive: true });
+	const run = (n, startedAt, verdict) =>
+		fs.writeFileSync(path.join(qa, `run-${n}.json`), JSON.stringify({ run: n, key: 'APP-8', startedAt, verdict, cases: [] }));
+	run(1, '2026-01-02T00:00:00.000Z', 'fail');
+	run(2, '2026-02-02T00:00:00.000Z', 'fail');
+	run(3, '2026-02-03T00:00:00.000Z', 'pass');
+	const r = buildTicketRecord({ worktree: root, file: path.join(tmp(), 'runs.jsonl') });
+	assert.equal(r.qaAttempts, 3);
+	assert.deepEqual(r.qaRetries, { pass: 1, total: 2 });
+});
+
 const usageRec = (key, over = {}) => ({
 	type: 'usage',
 	at: '2026-12-02T08:00:00Z',

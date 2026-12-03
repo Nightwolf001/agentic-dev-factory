@@ -284,6 +284,10 @@ const GIT_VALUE_OPTS = new Set([
 ]);
 // Config a one-off `git -c` may set: nothing that rewrites aliases, hooks, remotes, credentials or programs.
 const SAFE_GIT_CONFIG = /^(advice\.\w+|color\.\w+|core\.(quotepath|safecrlf|autocrlf)|user\.(name|email))=/;
+// core.hooksPath=/dev/null switches the repository's hooks off, and only for git that reaches the network: the form that runs outside
+// the sandbox (settings.factory.json), so no hook a run wrote (a tracked .husky/ file, say) runs there. A commit keeps its hooks.
+const NETWORK_GIT = new Set(['push', 'fetch', 'pull', 'ls-remote']);
+const hooksOff = (value, sub) => value === 'core.hooksPath=/dev/null' && NETWORK_GIT.has(sub);
 
 function gitParts(args) {
 	for (let i = 0; i < args.length; i++) {
@@ -297,7 +301,7 @@ function gitParts(args) {
 // author override, no identity set through config or environment. Switched off with git.agentAttribution.
 const AGENT_MARK = /co-authored-by|noreply@anthropic\.com|generated with\b.{0,40}claude/i;
 const PROGRAM_ENV =
-	/(^|[\s;&|(])(GIT_(SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
+	/(^|[\s;&|(])(GIT_(DIR|COMMON_DIR|SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
 const IDENTITY_ENV = /(^|\s)GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)=/;
 // variables that send gh to another host, as another account, from another configuration or at another repository
 const GH_NAMES = new Set(['GH_HOST', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'GH_REPO']);
@@ -388,8 +392,18 @@ function denyGit(args, ctx, seg) {
 	for (let i = 0; i < globals.length; i++) {
 		if (globals[i] === '-c' && ctx.noAttribution && /^user\./i.test(globals[i + 1] ?? ''))
 			return "the git identity is the person's own: -c user.* is not allowed";
-		if (globals[i] === '-c' && !SAFE_GIT_CONFIG.test(globals[i + 1] ?? '')) return `git -c ${globals[i + 1] ?? ''} is not allowed`;
+		if (globals[i] === '-c' && !SAFE_GIT_CONFIG.test(globals[i + 1] ?? '') && !hooksOff(globals[i + 1], sub))
+			return `git -c ${globals[i + 1] ?? ''} is not allowed`;
+		// another repository folder or program folder brings its own hooks and configuration
+		if (/^--(git-dir|exec-path|config-env)(=|$)/.test(globals[i]))
+			return `git ${globals[i].split('=')[0]} is not allowed: a run uses its worktree's own repository`;
 	}
+	// network git runs outside the sandbox only as a call of its own from the worktree: `-C` keeps it inside, where it fails
+	if (ctx.factory && NETWORK_GIT.has(sub) && (globals.includes('-C') || ctx.cdChained))
+		return `git -C, or a cd in the same call, keeps a ${sub} inside the sandbox, where it fails: run \`git -c core.hooksPath=/dev/null ${sub} ...\` as a call of its own (the worktrees share the repository's branches: a push names its branch, \`git -c core.hooksPath=/dev/null push origin <branch>\`)`;
+	// the program git runs on the other side of a fetch, pull, clone or ls-remote
+	if (['fetch', 'pull', 'clone', 'ls-remote'].includes(sub) && rest.some((a) => /^(--upload-pack|--exec)(=|$)|^-u$/.test(a)))
+		return `git ${sub} --upload-pack runs a program of the run's choosing; it is not allowed`;
 	if (sub === 'push') {
 		const flat = ` ${args.join(' ')}`;
 		// -f also hides in a cluster (-fu, -uf), and the words are judged after their quotes are gone
@@ -415,6 +429,8 @@ function denyGit(args, ctx, seg) {
 			if (name !== ctx.branch) return `only the ticket branch ${ctx.branch} may be pushed (got ${name})`;
 		}
 		if (!refspecs.length && PROTECTED.has(ctx.branch)) return `current branch ${ctx.branch} is protected`;
+		if (!refspecs.length && ctx.factory && globals.some((g) => g === 'core.hooksPath=/dev/null'))
+			return `name the branch: \`git -c core.hooksPath=/dev/null push origin ${ctx.branch}\` (this call runs from the session's own directory, whose current branch is not the ticket's)`;
 	}
 	// configuration and remotes decide what program git runs and where it sends things: a run does not change them
 	if (sub === 'config') {
@@ -840,7 +856,154 @@ function listsByEnv(tokens) {
 	return !t.slice(1).some((x) => !x.startsWith('-') && !/^\w+=/.test(x));
 }
 
-function denyCommon(seg, tokens, cmd, vars, ctxRole) {
+// Whether ps is asked for the environment of the processes it lists: an e or E option, in the dash form (-E, -eww) or the BSD
+// form (eww, auxeww), wherever it stands (ps -o pid,cmd e). The value of an option that takes one (-o command, -p 1, --sort etime)
+// is not an option; BSD letters take none. -e (every process) is refused with them: the letter means one thing or the other
+// depending on the ps, so the refusal does not guess.
+const PS_VALUE = new Set(['o', 'O', 'p', 'U', 'u', 'G', 'g', 't', 'M', 'N', 'q', 'C', 's']);
+function psShowsEnv(args) {
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a.startsWith('--')) {
+			if (!a.includes('=') && a !== '--' && !(args[i + 1] ?? '-').startsWith('-')) i++;
+			continue;
+		}
+		const letters = a.startsWith('-') ? a.slice(1) : /^[A-Za-z]+$/.test(a) ? a : '';
+		for (let j = 0; j < letters.length; j++) {
+			if (letters[j] === 'e' || letters[j] === 'E') return true;
+			if (a.startsWith('-') && PS_VALUE.has(letters[j])) {
+				if (j === letters.length - 1) i++;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+const PS_WHY =
+	'ps with an e or E option prints the environment of the processes it lists, which holds the pass secrets: on macOS -e shows environments; use ps -A / ps -Af';
+
+// Attaching to a running process reads its memory: a JVM's (Maestro's, during a sign-in) through jcmd, jmap or jinfo, any process's
+// through a debugger given a pid. The QA account values are in the memory of the sign-in while it runs, so a run attaches to nothing.
+// `adb logcat` stays allowed: it reads the device's log, and what the app under test writes there is the app's own (see the residual
+// risks in docs/reference.md).
+const ATTACH_WHY =
+	'attaching to a running process (jcmd, jmap, jinfo, lldb -p, gdb -p) reads its memory, which holds the QA account values during a sign-in; a run attaches to nothing';
+function denyAttach(inv) {
+	const { cmd, args } = inv;
+	if (['jcmd', 'jmap', 'jinfo', 'jhsdb', 'jstack'].includes(cmd)) return ATTACH_WHY;
+	if (cmd === 'lldb' || cmd === 'gdb')
+		if (args.some((a) => /^(-p\d*|--pid(=.*)?|--attach-pid(=.*)?|--attach-name(=.*)?|-n|--waitfor|-w)$/.test(a) || /^-p\d+$/.test(a)))
+			return ATTACH_WHY;
+	return null;
+}
+
+// Maestro keeps each run's logs, commands and screenshots under ~/.maestro (tests/), which can show what a flow typed: a run reads
+// nothing there, however the path is written.
+const MAESTRO_WHY =
+	"Maestro's folder (~/.maestro) keeps each run's logs and screenshots, which can show what a sign-in typed; a run reads nothing there";
+// (a repository's own .maestro/ folder of flows is not it: only the one in the home folder)
+const readsMaestroFolder = (text, home) => {
+	const flat = String(text)
+		.replace(/["'\\]/g, '')
+		.replace(/\/+/g, '/');
+	const homes = ['~', '$HOME', '${HOME}', ...(home ? [home.replace(/\/+$/, '')] : [])].map((h) => h.replace(/[$.*+?^{}()|[\]\\]/g, '\\$&'));
+	// and any user's home by its usual place (/Users/NAME, /home/NAME, /root)
+	homes.push('/Users/[^/\\s]+', '/home/[^/\\s]+', '/root', '/var/root');
+	return new RegExp(`(^|[\\s=:(<>|;&])(${homes.join('|')})/\\.maestro(/|\\s|$|\\*)`).test(flat);
+};
+
+// A shell glob (*, ?, [...]) matched against one name, as the shell would match a file name. A pattern that cannot be read is
+// taken to match: the callers refuse on a match.
+export function globMatches(pattern, name) {
+	if (!/[*?[]/.test(pattern)) return pattern === name;
+	let re = '';
+	for (let i = 0; i < pattern.length; i++) {
+		const c = pattern[i];
+		if (c === '*') re += '.*';
+		else if (c === '?') re += '.';
+		else if (c === '[') {
+			const end = pattern.indexOf(']', i + 2);
+			if (end < 0) {
+				re += '\\[';
+				continue;
+			}
+			let cls = pattern.slice(i + 1, end);
+			if (cls.startsWith('!')) cls = `^${cls.slice(1)}`;
+			re += `[${cls.replace(/\\/g, '\\\\')}]`;
+			i = end;
+		} else re += c.replace(/[.+^${}()|\\\]]/g, '\\$&');
+	}
+	try {
+		return new RegExp(`^${re}$`, 's').test(name);
+	} catch {
+		return true;
+	}
+}
+
+// A command as the shell would read its words: quotes and backslashes removed (qa-e"nv".sh is qa-env.sh) and runs of slashes
+// made one (/proc/1//environ).
+const flatWords = (command) =>
+	String(command)
+		.replace(/\\(.)/gs, '$1')
+		.replace(/["']/g, '')
+		.replace(/\/{2,}/g, '/')
+		.split(/[\s;&|()<>`]+/)
+		.filter(Boolean);
+
+// Whether a command reads the environment file of a process: /proc/<pid>/environ (or a task's), however the path is written,
+// globs included, or a bare environ in a command that also goes to /proc.
+function readsProcEnviron(command) {
+	const words = flatWords(command);
+	if (!words.some((w) => /(^|=)\/proc(\/|$)/.test(w))) return false;
+	return words.some((w) => w.split('/').some((c) => c && globMatches(c, 'environ')));
+}
+
+// The scripts that hand out a QA account. A command that reaches one may not change what decides which accounts it offers or
+// what runs with the values (CI, PATH, HOME, the settings), and names it exactly: a glob for its name is refused.
+const ACCOUNT_SCRIPTS = ['qa-env.sh', 'qa-accounts.mjs', 'qa-login.sh', 'qa-web-login.sh', 'e2e-env.sh'];
+const ACCOUNT_RUNNERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'node', 'nodejs', 'source', '.', 'exec']);
+function reachesAccountScript(command) {
+	const words = flatWords(command);
+	return words.some((w, i) => {
+		const name = w.split('/').pop();
+		if (ACCOUNT_SCRIPTS.some((s) => globMatches(name, s)))
+			return name !== 'e2e-env.sh' || words.slice(i + 1).some((a) => /^--remote(=|$)/.test(a));
+		// a script name built from a variable could be any of them
+		return /[$`]/.test(w) && i > 0 && ACCOUNT_RUNNERS.has(words[i - 1].split('/').pop());
+	});
+}
+
+// A segment that runs a QA-account script by a glob, sends one to a worktree outside the run (it reads the settings and the run
+// of the worktree it is given), or runs ps through a word built from a variable.
+function denyAccountScript(inv, ctx, psVars) {
+	const { cmd, args, head } = inv;
+	if (/[$`]/.test(head)) {
+		const name = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(head)?.[1];
+		if ((name && psVars.has(name)) || psShowsEnv(args)) return PS_WHY;
+	}
+	// xargs hands ps options read from its input, which the guard cannot see
+	if (cmd === 'ps' && inv.tokens.some((t) => base(t) === 'xargs')) return PS_WHY;
+	const script = ACCOUNT_RUNNERS.has(cmd) || ['bun', 'deno', 'tsx'].includes(cmd) ? args.find((a) => !a.startsWith('-')) ?? '' : head;
+	const name = script.split('/').pop();
+	if (!ACCOUNT_SCRIPTS.some((s) => globMatches(name, s))) return null;
+	// e2e-env.sh hands out an account only for a remote environment; its other uses have their own rules
+	if (name === 'e2e-env.sh' && !args.some((a) => /^--remote(=|$)/.test(a))) return null;
+	if (/[*?[]/.test(name)) return `name the QA-account scripts exactly (${ACCOUNT_SCRIPTS.join(', ')}): a glob for one is not run`;
+	const at = args.indexOf('--worktree');
+	const wt = at > -1 ? args[at + 1] ?? '' : (args.find((a) => a.startsWith('--worktree=')) ?? '').slice(11);
+	if (wt && ctx.root && !/[$`]/.test(wt)) {
+		const abs = path.posix.resolve(ctx.cwd || ctx.root, wt);
+		if (abs !== ctx.root && !abs.startsWith(`${ctx.root}/`))
+			return `--worktree ${wt} is outside the run's worktree (${ctx.root}): a QA-account script works on its own run`;
+	}
+	return null;
+}
+
+// \b around a variable name: a name inside a longer one (QA_USER in MY_QA_USER_2) is another variable
+const namesVar = (seg, name) => new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(seg);
+
+function denyCommon(seg, tokens, cmd, vars, ctxRole, accountVars = []) {
 	// by name as written, and by name as the shell would build it: quotes, case, globs such as .env.loca? and brace lists
 	// the words as written, quotes kept: a glob in quotes is text (sed's "1s/.*/x/" names no file), while ".env" in quotes still does
 	if (ENV_FILE.test(seg) || tokenize(seg).some((t) => namesEnvFile(t, vars)))
@@ -848,8 +1011,12 @@ function denyCommon(seg, tokens, cmd, vars, ctxRole) {
 	if (cmd === 'eval') return 'eval is not allowed';
 	// the QA account of a remote environment is in the pass's environment so that qa-login.sh and the cases can use it; a run does not print it
 	if (FACTORY_ROLES.has(ctxRole)) {
+		if (cmd === 'ps' && psShowsEnv(tokens.slice(tokens.findIndex((t) => base(t) === 'ps') + 1))) return PS_WHY;
 		if (/DF_REMOTE_\w*_(USER|PASSWORD)/i.test(seg) || /\/proc\/[\w$]+\/environ/.test(seg))
 			return 'the QA account variables (DF_REMOTE_*) are used by qa-login.sh and by cases through the environment; a command does not name or print them';
+		const named = accountVars.find((v) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v) && namesVar(seg, v));
+		if (named)
+			return `${named} holds a QA account (qa.accounts); qa-env.sh, qa-login.sh and the cases use it through the environment, and a command does not name or print it`;
 		if (
 			cmd === 'printenv' ||
 			listsByEnv(tokens) ||
@@ -1402,8 +1569,8 @@ function scriptWord(cmd, args) {
 // How a launcher of scripts runs automerge.mjs: 'named' when any of its words holds the name, whatever the case or brace list or
 // variable it is written with, or when the command line holds it anywhere, or, where the script goes, is a glob that matches it;
 // 'built' when the script word is made at run time ($x, a backtick) and could be it; null otherwise. The name anywhere, not only as
-// the script: settings.factory.json runs `node *automerge.mjs*` outside the sandbox, so `node mine.mjs --x=automerge.mjs` would run
-// the agent's own program with the network and the credentials.
+// the script: automerge.mjs runs outside the sandbox (scripts/factory-settings.mjs lets out the plugin's own path only), and a looser
+// pattern would let `node mine.mjs --x=automerge.mjs` run the agent's own program with the network and the credentials.
 function runsAutoMerge({ cmd, args }, vars, command) {
 	if (!SCRIPT_RUNNERS.has(cmd)) return null;
 	const names = (word) => candidates(word, vars);
@@ -1690,6 +1857,39 @@ function judge(command, ctx) {
 			deny: true,
 			reason: 'dev-factory guard: GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else; a run does not set them',
 		};
+	// DF_ACTIVE marks a scheduled pass: a run never sets or clears it. CI decides whether a ci QA account is offered, but test runners
+	// read it too (CI=1 npm test), so it is refused only in a command that also reaches a QA-account script; the main barrier is
+	// qa-accounts.mjs, which refuses a ci account in any worktree that holds a run
+	if (FACTORY_ROLES.has(ctx.role)) {
+		const touches = (name) =>
+			assigned.some((v) => v.name === name) ||
+			new RegExp(`(^|[\\s;&|(\`])unset\\s[^;&|\\n]*\\b${name}\\b`).test(command) ||
+			new RegExp(`(^|[\\s;&|(\`])env\\s[^;&|\\n]*(-u\\s*|--unset[=\\s])${name}\\b`).test(command);
+		const accountScript = reachesAccountScript(command);
+		const clearsAll = /(^|[\s;&|(`])env\s+(-\w*i\b|--ignore-environment\b|-(\s|$))/.test(command);
+		if (touches('DF_ACTIVE') || (accountScript && (touches('CI') || clearsAll)))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: DF_ACTIVE marks a scheduled pass, and CI decides whether a ci QA account is offered; a run does not set or clear DF_ACTIVE, nor CI for a QA-account script',
+			};
+		// the settings the QA-account scripts read (which accounts exist, what seeding runs) are the owner's, wherever they are found
+		if (touches('DF_CONFIG') || touches('DF_STATE_DIR'))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: DF_CONFIG and DF_STATE_DIR choose the settings and the state folder; a run uses the ones it was started with',
+			};
+		const startup = ['BASH_ENV', 'ENV', 'NODE_OPTIONS', 'NODE_PATH', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PROMPT_COMMAND', 'CDPATH'];
+		if (accountScript && (touches('PATH') || touches('HOME') || startup.some(touches) || /BASH_FUNC_/.test(command)))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: a QA-account script runs its programs with the values in their environment, so a run does not change PATH, HOME or what a shell or node loads at start (BASH_ENV, NODE_OPTIONS, an exported function) for it',
+			};
+		if (readsProcEnviron(command))
+			return {
+				deny: true,
+				reason: 'dev-factory guard: the environment of a process (/proc/<pid>/environ) holds the pass secrets; a run does not read it',
+			};
+	}
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
 	// the compose project set for this or every later command
@@ -1697,6 +1897,8 @@ function judge(command, ctx) {
 		for (const { name, value } of assigned)
 			if (name === 'COMPOSE_PROJECT_NAME' && (value === null || /[$`]/.test(value) || value.toLowerCase() !== ownProject(ctx.key)))
 				return { deny: true, reason: `dev-factory guard: ${otherProjectWhy(`COMPOSE_PROJECT_NAME=${value ?? '<read>'}`)}` };
+	// variables this command makes hold ps: `$p -E` runs it all the same
+	const psVars = new Set(assigned.filter((v) => v.value && base(shellUnquote(String(v.value))) === 'ps').map((v) => v.name));
 	// the command's own segments come first (found.own of them), then those nested in substitutions and `sh -c` strings
 	const found = {};
 	const segs = segments(command, 0, found);
@@ -1725,9 +1927,15 @@ function judge(command, ctx) {
 			cmd,
 			st.vars,
 			ctx.role,
+			ctx.accountVars,
 		);
 		if (common) return deny(common);
 		if (FACTORY_ROLES.has(ctx.role)) {
+			const attach = denyAttach(inv);
+			if (attach) return deny(attach);
+			if (readsMaestroFolder(seg, st.vars.HOME)) return deny(MAESTRO_WHY);
+			const account = denyAccountScript(inv, ctx, psVars);
+			if (account) return deny(account);
 			const config = denyFactoryWrite(inv, st);
 			if (config) return deny(config);
 			const scheduler = denySchedulerTools(inv, st, ctx);
@@ -1787,7 +1995,12 @@ function judge(command, ctx) {
 		}
 		const body = [cmd, ...args].join(' ');
 		let reason = null;
-		if (cmd === 'git') reason = denyGit(args, ctx, seg);
+		if (cmd === 'git')
+			reason = denyGit(
+				args,
+				{ ...ctx, factory: FACTORY_ROLES.has(ctx.role), cdChained: segs.some((x) => /^\s*(cd|pushd)(\s|$)/.test(x)) },
+				seg,
+			);
 		// the graphql exception is for gh as the first word (quotes or a backslash around the name are fine: bash runs the same
 		// binary), typed at the top of a command that does not change the shell. A nested call is read by another shell, and a
 		// variable, a function or a wrapper (env GH_HOST=x gh) can send the request to another host or as another account.

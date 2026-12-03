@@ -411,6 +411,7 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'sync') runSync({ dry: rest.includes('--dry-run'), root });
 		else if (cmd === 'write-config') {
 			if (!mainCheckout()) throw new Error('not inside a git repository');
+			const settings = load(undefined, { from: root });
 			const out = writePassConfig({
 				want: desired(ls(), cat),
 				cat,
@@ -418,7 +419,7 @@ if (isMain(import.meta.url)) {
 				listing: claudeListing(),
 				legacyFile: file,
 				repo: root,
-				source: get('tasks.source', { config: load(undefined, { from: root }) }),
+				source: get('tasks.source', { config: settings }),
 			});
 			if (out.strict) console.log('--strict-mcp-config');
 			else console.error(`note: ${out.reason}`);

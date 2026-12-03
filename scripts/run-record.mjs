@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { passStart, qaRetries } from '../bin/qa.mjs';
 import { get, load } from './config.mjs';
 import { listRecords } from './debug-lib.mjs';
 import { isMain } from './is-main.mjs';
@@ -88,6 +89,8 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 			)
 			.sort((a, b) => (a.round ?? 0) - (b.round ?? 0)),
 		qaAttempts: qaRuns,
+		// the failed QA runs this pass and in all: the budget runs across passes, so a reader sees how the ticket spends it
+		qaRetries: run.key ? qaRetries({ root: worktree, key: run.key, since: passStart(worktree) }) : { pass: 0, total: 0 },
 		qaFingerprints: qaFingerprints(qaDir, run.key ?? null),
 		debugRounds: debug.filter((d) => d.trigger !== 'validate').length,
 		fingerprints: debug.map((d) => d.fingerprint),

@@ -9,12 +9,16 @@ import { fileURLToPath } from 'node:url';
 import {
 	QaError,
 	baseFor,
+	bench,
+	benchSteps,
 	buildReadiness,
 	done,
 	globToRegExp,
 	markNa,
 	noBehaviourGlobsFor,
 	nonUiGlobsFor,
+	passStart,
+	qaRetries,
 	record,
 	start,
 	uiGlobsFor,
@@ -683,7 +687,7 @@ test('only files that match the globs and are changed are sealed', () => {
 // ---- api and worker cases, probes, videos and logs ----
 import http from 'node:http';
 import { caseSummary, listCaseFiles, probe } from '../bin/qa.mjs';
-import { LIMITS, allowedHosts, checkRequest, probe as sendProbe } from '../scripts/probe-lib.mjs';
+import { LIMITS, allowedHosts, checkRequest, isPrivateAddress, probe as sendProbe } from '../scripts/probe-lib.mjs';
 
 function serviceRepo({ env = null } = {}) {
 	const root = makeRepo();
@@ -1541,9 +1545,9 @@ test('a manifest with caseDigests but no casesDir is judged against the legacy f
 
 // A walk that fails one case, so the run closes as a fail.
 let failSeed = 40;
-function failedRun(root, key, maxFixAttempts) {
+function failedRun(root, key, maxFixAttempts, assertion = 'arm button missing on screen') {
 	const m = start({ root, key, profile: 'web', maxFixAttempts });
-	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion: 'arm button missing on screen' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion });
 	record({
 		root,
 		run: m.run,
@@ -1604,6 +1608,45 @@ test('the CLI takes the fix budget from caps.maxQaFixAttempts', () => {
 	const refusedRun = cli();
 	assert.equal(refusedRun.status, 4);
 	assert.match(refusedRun.stderr, /fix budget/);
+});
+
+// The budget runs across passes; each pass reports what it spent of it.
+test('qaRetries counts the failed runs of this pass and of the whole worktree', () => {
+	const root = makeRepo();
+	failedRun(root, 'APP-1');
+	const files = fs.readdirSync(path.join(root, '.dev-factory/qa'));
+	// the first failure belongs to an earlier pass
+	const first = path.join(root, '.dev-factory/qa', files[0]);
+	const m = JSON.parse(fs.readFileSync(first, 'utf8'));
+	m.startedAt = '2026-01-01T00:00:00.000Z';
+	fs.writeFileSync(first, JSON.stringify(m));
+	const since = new Date(Date.now() - 1000).toISOString();
+	failedRun(root, 'APP-1', undefined, 'menu missing');
+	failedRun(root, 'APP-1', undefined, 'title missing');
+	assert.deepEqual(qaRetries({ root, key: 'APP-1', since }), { pass: 2, total: 3 });
+	assert.deepEqual(qaRetries({ root, key: 'APP-1' }), { pass: 3, total: 3 }, 'without a pass start every run is this pass');
+	assert.deepEqual(qaRetries({ root, key: 'APP-2', since }), { pass: 0, total: 0 });
+});
+
+test('the CLI prints the retries since the pass start in run.json, passStartedAt before startedAt', () => {
+	const root = makeRepo();
+	failedRun(root, 'APP-1');
+	const later = new Date(Date.now() + 60_000).toISOString();
+	const cli = () =>
+		JSON.parse(
+			execFileSync('node', [QA, 'retries', '--worktree', root, '--key', 'APP-1'], {
+				cwd: root,
+				encoding: 'utf8',
+				env: { ...process.env, DF_STATE_DIR: `${root}-state` },
+			}),
+		);
+	fs.writeFileSync(path.join(root, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', startedAt: '2026-01-01T00:00:00.000Z' }));
+	assert.deepEqual(cli(), { pass: 1, total: 1 });
+	fs.writeFileSync(
+		path.join(root, '.dev-factory/run.json'),
+		JSON.stringify({ key: 'APP-1', startedAt: '2026-01-01T00:00:00.000Z', passStartedAt: later }),
+	);
+	assert.deepEqual(cli(), { pass: 0, total: 1 }, 'a resumed pass counts from its own start');
 });
 
 // A ticket with a passing QA run at HEAD, and the sha a builder writes into build.done.
@@ -1960,6 +2003,179 @@ test('qa.mjs ticket criteria prints the parsed criteria file and the run.json de
 			followup: 'a person confirms or corrects it and removes the factory-confirm label',
 		},
 	]);
+});
+
+test('isPrivateAddress: loopback and the private ranges only', () => {
+	for (const a of ['127.0.0.1', '127.9.9.9', '10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.0.1', '::1', '::ffff:127.0.0.1'])
+		assert.ok(isPrivateAddress(a), a);
+	for (const a of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.169.0.1', '2001:db8::1', '::ffff:8.8.8.8', 'localhost', '', null])
+		assert.ok(!isPrivateAddress(a), String(a));
+});
+
+test('a probe may reach a name environment.hosts lists, only while this machine resolves it to a private address', async () => {
+	const hostMap = { 'api.local': '127.0.0.1', 'evil.local': '8.8.8.8' };
+	assert.ok(checkRequest({ url: 'http://api.local:8080/x', hostMap }).url);
+	assert.throws(() => checkRequest({ url: 'http://evil.local/x', hostMap }), /not this machine/, 'a public address in the map widens nothing');
+	assert.throws(() => checkRequest({ url: 'http://other.local/x', hostMap }), /not this machine/);
+	const answer = async () => new Response('ok', { status: 200 });
+	const looked = [];
+	const lookupImpl = (addrs) => async (name) => {
+		looked.push(name);
+		return addrs.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+	};
+	const rec = await sendProbe({ url: 'http://api.local/x', hostMap, pinnedFetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1']) });
+	assert.equal(rec.status, 200);
+	assert.deepEqual(looked, ['api.local']);
+	await assert.rejects(
+		sendProbe({ url: 'http://api.local/x', hostMap, pinnedFetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1', '93.184.216.34']) }),
+		/resolves .* outside/,
+	);
+	// a host env.json names is not looked up: it was allowed before the map existed
+	looked.length = 0;
+	await sendProbe({ url: 'http://localhost/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['8.8.8.8']) });
+	assert.deepEqual(looked, []);
+});
+
+// ---- bench: the walk's own steps, timed against the same steps at the merge base ----
+test('benchSteps times each probe and each case from the walk it already made', () => {
+	const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+	const at = (ms) => new Date(t0 + ms).toISOString();
+	const m = {
+		startedAt: at(0),
+		cases: [
+			{ slug: 'b', status: 'pass', assertions: [{ step: 1, at: at(3000) }] },
+			{
+				slug: 'a',
+				status: 'pass',
+				assertions: [
+					{ step: 1, at: at(1000) },
+					{ step: 2, at: at(1500) },
+				],
+			},
+			{ slug: 'c', status: null },
+		],
+		evidence: [
+			{ case: 'a', step: 1, type: 'probe', ms: 120 },
+			{ case: 'a', step: 1, type: 'image' },
+		],
+	};
+	assert.deepEqual(benchSteps(m), { 'case a': 1000, 'case b': 2000, 'probe a 1': 120 });
+});
+
+function benchRun(root, ms) {
+	// a finished run whose one probe took `ms`, at the current HEAD
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	const file = path.join(root, '.dev-factory/qa', `run-${m.run}.json`);
+	const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+	j.evidence.push({ case: 'login', step: 1, type: 'probe', ms }, { case: 'arm', step: 1, type: 'probe', ms: 50 });
+	j.verdict = 'pass';
+	fs.writeFileSync(file, JSON.stringify(j));
+	return m.run;
+}
+
+test('bench compares with a run at the merge base and shows a step slower by the threshold and 200 ms as a regression', () => {
+	const root = makeRepo();
+	const baseRun = benchRun(root, 1000);
+	g(root, 'branch', '-f', 'basebr', 'HEAD');
+	g(root, 'checkout', '-qb', 'feat');
+	fs.writeFileSync(path.join(root, 'x.txt'), 'x');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	const run = benchRun(root, 1500);
+	const r = bench({ root, run, base: 'basebr' });
+	assert.equal(r.baseline.run, baseRun);
+	assert.equal(r.base, g(root, 'rev-parse', 'basebr'));
+	assert.deepEqual(r.regressions, [{ step: 'probe login 1', ms: 1500, baselineMs: 1000 }]);
+	const saved = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory/qa', `run-${run}.json`), 'utf8'));
+	assert.deepEqual(saved.bench.regressions, r.regressions, 'kept in the QA record for the report');
+	// 25% slower but under 200 ms more is noise; a higher threshold lets it pass
+	assert.deepEqual(bench({ root, run, base: 'basebr', threshold: 1.6 }).regressions, []);
+	const quick = benchRun(root, 1190);
+	assert.deepEqual(bench({ root, run: quick, base: 'basebr' }).regressions, []);
+});
+
+test('bench with no run at the merge base records the timings and no regression', () => {
+	const root = makeRepo();
+	g(root, 'branch', '-f', 'basebr', 'HEAD');
+	g(root, 'checkout', '-qb', 'feat');
+	fs.writeFileSync(path.join(root, 'x.txt'), 'x');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	const run = benchRun(root, 900);
+	const r = bench({ root, run, base: 'basebr' });
+	assert.equal(r.baseline, null);
+	assert.deepEqual(r.regressions, []);
+	assert.equal(r.steps['probe login 1'], 900);
+});
+
+test('qa.bench off (the default) adds nothing to done; on, done keeps the bench and never fails because of it', () => {
+	const root = makeRepo();
+	const cli = (...args) =>
+		spawnSync('node', [QA, ...args, '--worktree', root], { cwd: root, encoding: 'utf8', env: { ...process.env, DF_STATE_DIR: `${root}-state` } });
+	const walk = () => {
+		const m = start({ root, key: 'APP-1', profile: 'web' });
+		record({
+			root,
+			run: m.run,
+			caseSlug: 'login',
+			status: 'pass',
+			assertion: 'login screen shows the arm button',
+			screenshot: png(root, `b${m.run}a`, 60 + m.run),
+		});
+		record({
+			root,
+			run: m.run,
+			caseSlug: 'arm',
+			status: 'pass',
+			assertion: 'armed banner visible after tap',
+			screenshot: png(root, `b${m.run}b`, 80 + m.run),
+		});
+		return m.run;
+	};
+	const off = cli('done', '--run', String(walk()));
+	assert.equal(off.status, 0, off.stderr);
+	assert.equal(JSON.parse(off.stdout).bench, undefined);
+	assert.deepEqual(JSON.parse(cli('bench', '--run', '1').stdout), { enabled: false });
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory/config.json'), JSON.stringify({ qa: { bench: true } }));
+	const on = cli('done', '--run', String(walk()));
+	assert.equal(on.status, 0, on.stderr);
+	const out = JSON.parse(on.stdout);
+	assert.equal(out.verdict, 'pass');
+	assert.ok(out.bench && typeof out.bench.steps === 'object', 'the bench is kept with the run');
+	assert.deepEqual(out.bench.regressions, []);
+});
+
+test('passStart takes the later of passStartedAt and startedAt, so a fresh claim on a reused worktree is not dated by an old resume', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ps-'));
+	fs.mkdirSync(path.join(root, '.dev-factory'));
+	const write = (j) => fs.writeFileSync(path.join(root, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', ...j }));
+	write({ startedAt: '2026-03-01T00:00:00.000Z', passStartedAt: '2026-02-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-03-01T00:00:00.000Z');
+	write({ startedAt: '2026-01-01T00:00:00.000Z', passStartedAt: '2026-02-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-02-01T00:00:00.000Z');
+	write({ startedAt: '2026-01-01T00:00:00.000Z' });
+	assert.equal(passStart(root), '2026-01-01T00:00:00.000Z');
+});
+
+test('a probe to a mapped name connects to the mapped address with the name as its Host, and only when DNS gives that address', async () => {
+	const http = await import('node:http');
+	const server = http.createServer((req, res) => res.end(`host=${req.headers.host}`));
+	await new Promise((r) => server.listen(0, '127.0.0.1', r));
+	const port = server.address().port;
+	try {
+		const hostMap = { 'api.never-resolves.test': '127.0.0.1' };
+		const lookupImpl = (addrs) => async () => addrs.map((address) => ({ address, family: 4 }));
+		const rec = await sendProbe({ url: `http://api.never-resolves.test:${port}/x`, hostMap, lookupImpl: lookupImpl(['127.0.0.1']) });
+		assert.equal(rec.status, 200);
+		assert.equal(rec.bodyExcerpt, `host=api.never-resolves.test:${port}`);
+		await assert.rejects(
+			sendProbe({ url: `http://api.never-resolves.test:${port}/x`, hostMap, lookupImpl: lookupImpl(['10.0.0.9']) }),
+			/not to the address environment\.hosts gives it/,
+		);
+	} finally {
+		server.close();
+	}
 });
 
 // ---- the peer step: stages and executed claims ----

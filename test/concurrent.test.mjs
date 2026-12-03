@@ -261,18 +261,25 @@ test('the proxy forwards only to a plain host and port', () => {
 
 // ---- the sandbox lets the scheduler's own scripts out when their path is quoted ----
 
-test('every script the sandbox lets out is let out by its quoted path too, the form the commands use', async () => {
-	const { withQuotedForms, build } = await import('../scripts/factory-settings.mjs');
-	assert.deepEqual(withQuotedForms(['node *open-prs.mjs*', 'git *']), [
-		'node *open-prs.mjs*',
-		'git *',
-		'node "*open-prs.mjs"',
-		'node "*open-prs.mjs" *',
-	]);
+test('every script the sandbox lets out is let out by its own path, bare and quoted, the form the commands use', async () => {
+	const { anchorScripts, build } = await import('../scripts/factory-settings.mjs');
+	const scripts = path.resolve(import.meta.dirname, '../scripts');
+	const anchored = anchorScripts(['node *open-prs.mjs*', 'docker *'], scripts);
+	for (const p of [
+		`node ${scripts}/open-prs.mjs`,
+		`node ${scripts}/open-prs.mjs *`,
+		`node "${scripts}/open-prs.mjs"`,
+		`node "${scripts}/open-prs.mjs" *`,
+		'docker *',
+	])
+		assert.ok(anchored.includes(p), p);
+	assert.ok(!anchored.includes('node *open-prs.mjs*'), 'the wildcard form, which any command naming the file matches, is gone');
 	const { load } = await import('../scripts/config.mjs');
 	const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-sb-')), '.mcp.json');
 	const ex = build({ cfg: load(), mcpFile: file, want: [] }).sandbox.excludedCommands;
-	for (const p of ['node "*open-prs.mjs"', 'node "*automerge.mjs" *', 'bash "*e2e-env.sh" *']) assert.ok(ex.includes(p), p);
+	for (const p of [`node "${scripts}/open-prs.mjs"`, `node "${scripts}/automerge.mjs" *`]) assert.ok(ex.includes(p), p);
+	// e2e-env.sh reads a QA account's values, so only the plugin's own file is let out, by its exact path, bare and quoted
+	for (const p of [`bash ${scripts}/e2e-env.sh *`, `bash "${scripts}/e2e-env.sh" *`]) assert.ok(ex.includes(p), p);
 });
 
 test("the pass may write in its tasks' worktrees, which live outside the repository", async () => {

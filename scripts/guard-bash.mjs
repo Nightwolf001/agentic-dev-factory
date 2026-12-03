@@ -8,7 +8,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { get } from './config.mjs';
+import { get, load } from './config.mjs';
+import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { evaluate } from './guard-lib.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { FACTORY_AGENT, bindAgent, judgedRole, parseBindCommand, resolveRun, unboundReason } from './run-context.mjs';
@@ -83,7 +84,15 @@ function judge(evt, factory) {
 	} catch {
 		/* no readable config: the built-in hosts still apply */
 	}
+	// the variables of the QA accounts (qa.accounts and the older remote accounts): a run never names them in a command
+	let accountVars = [];
+	try {
+		accountVars = qaAccountVars(load());
+	} catch {
+		/* no readable config: the DF_REMOTE_* rule still applies */
+	}
 	const verdict = evaluate(command, {
+		accountVars,
 		cwd,
 		trackerHosts,
 		branch: run?.branch,

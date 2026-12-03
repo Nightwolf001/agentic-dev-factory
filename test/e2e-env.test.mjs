@@ -1321,9 +1321,12 @@ function remoteFixture({ answer = '200', accounts = ['reviewer', 'admin'], extra
 		...extra,
 	});
 	fs.writeFileSync(path.join(f.base, 'bin/curl'), `#!/bin/bash\necho "curl $@" >> "${f.base}/curl.log"\nprintf '${answer}'\n`, { mode: 0o755 });
+	// a person at the keyboard: inside a run the account values are read from the real home's state file only, which a test never reads
+	fs.rmSync(path.join(f.worktree, '.dev-factory/run.json'));
 	const env = (more = {}) => ({
 		...process.env,
 		PATH: `${path.join(f.base, 'bin')}:${process.env.PATH}`,
+		DF_ACTIVE: '',
 		DF_STATE_DIR: f.state,
 		DF_OWNER_PID: String(process.pid),
 		DF_REMOTE_STAGING_REVIEWER_USER: 'qa-reviewer@example.test',

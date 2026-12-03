@@ -23,6 +23,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { PROJECT_FILES, ensureProjectDir, projectRoot } from './project-dir.mjs';
+import { isPrivateAddress } from './probe-lib.mjs';
+import { accountProblems } from './qa-accounts.mjs';
 import { machineDir } from './state-env.mjs';
 
 const PLUGIN_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -185,6 +187,7 @@ const NUMERIC = [
 ];
 
 const isObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const HOST_NAME = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
 // Objects merge key by key; arrays and scalars in the override replace the default.
 export function merge(base, over) {
@@ -737,6 +740,30 @@ export function validate(config, { env = process.env } = {}) {
 				"environment.directEnv must map variable names (letters, digits and _) to text of at most 2000 characters, with {host} and {origin} where the stack's own address goes",
 			);
 	}
+	const hosts = dig(config, 'environment.hosts');
+	if (hosts !== undefined) {
+		if (!isObject(hosts)) problems.push('environment.hosts must map host names to addresses, such as {"api.local": "127.0.0.1"}');
+		else
+			for (const [name, addr] of Object.entries(hosts)) {
+				if (!HOST_NAME.test(name) || /^[\d.]+$/.test(name))
+					problems.push(`environment.hosts: ${JSON.stringify(name)} is not a host name (letters, digits, - and . only)`);
+				if (!isPrivateAddress(addr))
+					problems.push(
+						`environment.hosts.${name} is ${JSON.stringify(addr)}: the address must be a loopback or private one (127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16), so a host entry never points a probe at the internet`,
+					);
+			}
+	}
+	const seed = dig(config, 'environment.seedCommand');
+	if (seed != null && (typeof seed !== 'string' || !seed)) problems.push('environment.seedCommand must be a command or null');
+	problems.push(...accountProblems(dig(config, 'qa.accounts')));
+	const playwrightPath = dig(config, 'qa.playwrightPath');
+	if (playwrightPath != null && !(typeof playwrightPath === 'string' && path.isAbsolute(playwrightPath)))
+		problems.push('qa.playwrightPath must be the absolute path of the playwright package folder, or null');
+	const benchOn = dig(config, 'qa.bench');
+	if (benchOn !== undefined && typeof benchOn !== 'boolean') problems.push('qa.bench must be true or false');
+	const benchThreshold = dig(config, 'qa.benchThreshold');
+	if (benchThreshold !== undefined && !(typeof benchThreshold === 'number' && Number.isFinite(benchThreshold) && benchThreshold >= 1))
+		problems.push('qa.benchThreshold must be a number of at least 1 (1.25: a step 25% slower than at the merge base is a regression)');
 	const buildFiles = dig(config, 'environment.buildFiles');
 	if (buildFiles !== undefined && !(Array.isArray(buildFiles) && buildFiles.every((g) => typeof g === 'string' && g)))
 		problems.push('environment.buildFiles must be a list of globs');
@@ -874,6 +901,9 @@ export function validate(config, { env = process.env } = {}) {
 	const rev = dig(config, 'mobile.androidReversePorts');
 	if (rev !== undefined && !(Array.isArray(rev) && rev.every((p) => Number.isInteger(p) && p > 0 && p < 65536)))
 		problems.push('mobile.androidReversePorts must be a list of port numbers');
+	const javaHome = dig(config, 'mobile.javaHome');
+	if (javaHome != null && !(typeof javaHome === 'string' && path.isAbsolute(javaHome)))
+		problems.push('mobile.javaHome must be an absolute path or null');
 	const login = dig(config, 'mobile.login');
 	if (login !== undefined && !(login && typeof login === 'object' && Object.values(login).every((v) => typeof v === 'string' && v)))
 		problems.push('mobile.login must map userField, passwordField, submit and success to element ids');

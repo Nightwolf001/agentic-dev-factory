@@ -24,6 +24,9 @@
 # probes it the same way, and records it as directIp and directIpUrl (the base address with the IP as its host) beside webBaseUrl.
 # Both hosts are in env.json's hosts, and mobile-env.sh picks the address for its platform.
 #
+# environment.hosts (name -> loopback or private address) becomes an extra_hosts entry on every service of the override, so the
+# stack resolves those names; qa.mjs probe may reach a listed name while this machine resolves it to a private address.
+#
 # Remote QA: `up --remote ENV [--account NAME] [--device]` starts nothing. It checks that the deployed address in
 # environments.ENV.remote.url answers, and records mode remote in env.json with the NAMES of the variables that hold the QA
 # account (DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD, set by the owner in the state folder's .env.local), never their values.
@@ -160,13 +163,34 @@ direct_env_lines() {
     }' "$(cfg directEnv)" "$1"
 }
 
+# hosts_lines: the YAML lines (under a service's `extra_hosts:`) for environment.hosts, one `- "name:address"` each (the list form,
+# which compose merges with a list the compose file may already have). The check
+# config.mjs validate makes is made again here, with the same test: a name is a host name and the address a loopback or private one,
+# so the stack is never pointed at an address outside this machine or its private network. Exit 1, saying why, otherwise.
+hosts_lines() {
+  node -e '
+    const [lib, raw] = process.argv.slice(1);
+    import(require("url").pathToFileURL(lib).href).then(({ isPrivateAddress }) => {
+      let map;
+      try { map = JSON.parse(raw || "{}"); } catch (e) { map = null; }
+      const name = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+      const ok = map && typeof map === "object" && !Array.isArray(map) &&
+        Object.entries(map).every(([k, v]) => name.test(k) && !/^[0-9.]+$/.test(k) && isPrivateAddress(v));
+      if (!ok) { console.error("environment.hosts must map host names to loopback or private addresses"); process.exit(1); }
+      for (const [k, v] of Object.entries(map)) console.log("      - \"" + k + ":" + v + "\"");
+    });' "$SELF_DIR/probe-lib.mjs" "$(cfg hosts)"
+}
+
 # Writes the override: no host ports and labels on every service, so isolated environments never collide on host ports and
 # every object this script owns can be found by label. The owner (the pid mark_live records) and the worktree are labels too:
 # a sweep run from another state folder has no live/ file for the stack, but it can read who owns it from the stack itself.
 # environment.directEnv goes to environment.service of a direct stack, whose address it names, and to no other service or mode.
 write_override() { # write_override [DIRECT_URL]
   mkdir -p "$RUN_DIR"
-  local services owner wt env_lines=""
+  local services owner wt env_lines="" host_lines=""
+  if [ -n "$(cfg hosts | tr -d '{} \n')" ]; then
+    host_lines="$(hosts_lines)" || die "environment.hosts is not usable (see above)"
+  fi
   if [ "$PORTS" = direct ] && [ -n "${1:-}" ] && [ -n "$(cfg directEnv | tr -d '{} \n')" ]; then
     env_lines="$(direct_env_lines "$1")" || die "environment.directEnv is not usable (see above)"
   fi
@@ -184,6 +208,7 @@ write_override() { # write_override [DIRECT_URL]
       echo "      dev-factory.worktree: \"$wt\""
       case "$PORTS" in none|direct) echo "    ports: !reset []" ;; esac
       if [ -n "$env_lines" ] && [ "$s" = "$SERVICE" ]; then echo "    environment:"; printf '%s\n' "$env_lines"; fi
+      if [ -n "$host_lines" ]; then echo "    extra_hosts:"; printf '%s\n' "$host_lines"; fi
     done
   } > "$OVERRIDE"
 }
@@ -498,15 +523,21 @@ do_up_remote() {
   [ -n "$url" ] || die "environments.$REMOTE.remote.url is not set: there is no remote environment called $REMOTE"
   # an address with a user or password in it would be logged, recorded in env.json and sent to every probe: credentials are variables
   node -e 'try{const u=new URL(process.argv[1]);process.exit(/^https?:$/.test(u.protocol)&&!u.username&&!u.password?0:1)}catch(e){process.exit(1)}' "$url" || die "environments.$REMOTE.remote.url must be an http(s) address with no user or password in it (the QA account is DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD)"
-  accounts="$(node "$SELF_DIR/config.mjs" get "environments.$REMOTE.remote.accounts" 2>/dev/null || true)"
-  account="$ACCOUNT"
-  [ -n "$account" ] || account="$(node "$SELF_DIR/config.mjs" get "environments.$REMOTE.remote.defaultAccount" 2>/dev/null || true)"
-  [ -n "$account" ] || account="$(node -e 'try{console.log(JSON.parse(process.argv[1])[0]||"")}catch(e){}' "${accounts:-[]}")"
-  if [ -n "$account" ]; then
-    node -e 'process.exit(JSON.parse(process.argv[1]||"[]").includes(process.argv[2])?0:1)' "${accounts:-[]}" "$account" || die "$account is not one of environments.$REMOTE.remote.accounts"
-    userVar="$(remote_var "$REMOTE" "$account" USER)"; passVar="$(remote_var "$REMOTE" "$account" PASSWORD)"
-    # names only in the message: the values never appear in output
-    [ -n "${!userVar:-}" ] && [ -n "${!passVar:-}" ] || die "the QA account $account for $REMOTE has no credentials here: set $userVar and $passVar in the state folder's .env.local"
+  # the accounts model (scripts/qa-accounts.mjs): a qa.accounts entry of that name for a deployed environment, else the older
+  # environments.ENV.remote.accounts pair DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD; prints "<userVar> <passwordVar> <account>"
+  local picked
+  picked="$(node "$SELF_DIR/qa-accounts.mjs" remote-vars "$REMOTE" "$ACCOUNT" 2>&1)" || die "${picked#qa-accounts: }"
+  if [ -n "$picked" ]; then
+    userVar="${picked%% *}"; picked="${picked#* }"; passVar="${picked%% *}"; account="${picked#* }"
+    # names only in the message: the values never appear in output. They are read from the state folder's .env.local (a scheduled
+    # pass keeps them out of its environment) only to see that both are there, and dropped at once
+    . "$SELF_DIR/account-values.sh"
+    df_account_context "$(pwd -P)" "$WORKTREE" || die "could not read the QA accounts settings"
+    local have=1 v
+    df_account_value "$userVar" v || have=""
+    df_account_value "$passVar" v || have=""
+    v=""
+    [ -n "$have" ] || die "the QA account $account for $REMOTE has no credentials here: set $userVar and $passVar in the state folder's .env.local"
   fi
   remote_answers "$url" || die "the remote environment $REMOTE does not answer at its address (environments.$REMOTE.remote.url)"
   host="$(node -e 'console.log(new URL(process.argv[1]).host)' "$url")"

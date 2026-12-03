@@ -34,7 +34,19 @@
 				]
 			},
 			{
-				"matcher": "mcp__(plugin_dev-factory_|claude_ai_)?([Ss]entry|[Aa]xiom|[Gg]it[Hh]ub)__.*",
+				"matcher": "mcp__(plugin_dev-factory_|claude_ai_)?([Ss]entry|[Aa]xiom|[Gg]it[Hh]ub|[Mm]aestro)__.*",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/mcp-guard.sh\"",
+						"timeout": 15
+					}
+				]
+			}
+		],
+		"PostToolUse": [
+			{
+				"matcher": "mcp__(plugin_dev-factory_)?[Mm]aestro__.*",
 				"hooks": [
 					{
 						"type": "command",

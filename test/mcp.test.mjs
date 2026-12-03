@@ -238,8 +238,12 @@ test('takeover lets the sandbox run the commands that stop host processes, and o
 	const off = build({ cfg: load(), mcpFile: file, want: [], env: {} }).sandbox.excludedCommands;
 	const fromFile = build({ cfg: merge(load(), { cleanup: { takeover: true } }), mcpFile: file, want: [], env: {} }).sandbox.excludedCommands;
 	const on = build({ cfg: load(), mcpFile: file, want: [], env: { DF_TAKEOVER: '1' } }).sandbox.excludedCommands;
-	for (const c of TAKEOVER_EXCLUDED) assert.ok(!fromFile.includes(c), `${c}: a config value does not grant takeover`);
-	for (const c of TAKEOVER_EXCLUDED) {
+	const { anchorScripts } = await import('../scripts/factory-settings.mjs');
+	// a script entry is let out by the plugin's own path only (node *cleanup.mjs* would match any command naming the file)
+	const forms = anchorScripts(TAKEOVER_EXCLUDED);
+	assert.ok(!forms.includes('node *cleanup.mjs*'));
+	for (const c of forms) assert.ok(!fromFile.includes(c), `${c}: a config value does not grant takeover`);
+	for (const c of forms) {
 		assert.ok(!off.includes(c), `${c} is not excluded by default`);
 		assert.ok(on.includes(c), `${c} is excluded with takeover`);
 	}
@@ -259,15 +263,17 @@ test('the scheduled pass may write the state folder and runs e2e-env.sh outside 
 	});
 	assert.deepEqual(
 		out.sandbox.filesystem.allowWrite,
-		['/Users/dev/.dev-factory', '/Users/dev/.worktrees/app'],
-		'the state folder and the worktrees',
+		['~/Library/Caches/Yarn', '~/.cache/yarn', '~/.yarn/berry/cache', '/Users/dev/.dev-factory', '/Users/dev/.worktrees/app'],
+		"yarn's caches (an install runs inside the sandbox), the state folder and the worktrees",
 	);
 	assert.ok(out.sandbox.filesystem.denyRead.includes('~/.ssh'), 'the base denials stay');
-	for (const c of ['bash *e2e-env.sh*', 'dev-factory env*', 'node *open-prs.mjs*']) assert.ok(out.sandbox.excludedCommands.includes(c), c);
+	const e2e = `bash ${path.resolve(import.meta.dirname, '../scripts')}/e2e-env.sh *`;
+	const openPrs = `node "${path.resolve(import.meta.dirname, '../scripts')}/open-prs.mjs" *`;
+	for (const c of [e2e, 'dev-factory env*', openPrs]) assert.ok(out.sandbox.excludedCommands.includes(c), c);
 	// open-prs.mjs runs gh and reads the task source: inside the sandbox gh cannot read its token and the count would always be unknown
 	assert.match(fs.readFileSync(new URL('../commands/tick.md', import.meta.url), 'utf8'), /scripts\/open-prs\.mjs/);
 	const env = build({ cfg: load(), mcpFile: file, want: [], env: { DF_STATE_DIR: '/custom/state' }, worktreeFolders: [] });
-	assert.deepEqual(env.sandbox.filesystem.allowWrite, ['/custom/state'], 'DF_STATE_DIR is where it is');
+	assert.ok(env.sandbox.filesystem.allowWrite.includes('/custom/state'), 'DF_STATE_DIR is where it is');
 });
 
 // ---- required servers ----
@@ -1452,4 +1458,25 @@ test('the doctor lists servers as the person, not as the unattended login the se
 	assert.equal(claudeListing({ ...base, DF_SHELL_ENV_NAMES: 'PATH CLAUDE_CODE_OAUTH_TOKEN' }).trim(), 'as token');
 	// outside the doctor (no DF_SHELL_ENV_NAMES) nothing changes
 	assert.equal(claudeListing(base).trim(), 'as token');
+});
+
+test('the generated pass config gives the Maestro server no QA account: a flow the agent writes runs where it could read one', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-pass-'));
+	const file = path.join(dir, 'mcp.json');
+	const want = [{ id: 'maestro', scope: 'user', required: false }];
+	writePassConfig({
+		want,
+		cat: catalog(),
+		env: { MAESTRO_QA_PASSWORD: 'fake-pw-value', QA_LOCAL_PASSWORD: 'fake-pw-2' },
+		file,
+		listing: '',
+		managed: noManaged(),
+	});
+	const text = fs.readFileSync(file, 'utf8');
+	const doc = JSON.parse(text);
+	assert.equal(doc.mcpServers.maestro.env, undefined);
+	assert.doesNotMatch(text, /fake-pw|MAESTRO_QA|QA_LOCAL/);
+	assert.deepEqual(doc.mcpServers.maestro.args, catalog().maestro.config.args);
+	const src = fs.readFileSync(path.resolve(import.meta.dirname, '../scripts/mcp.mjs'), 'utf8');
+	assert.doesNotMatch(src, /maestroVars/, 'write-config hands it no account variable');
 });

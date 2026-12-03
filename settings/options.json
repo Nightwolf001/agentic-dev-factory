@@ -602,6 +602,18 @@
 			"type": "map",
 			"scopeHint": "project"
 		},
+		"environment.hosts": {
+			"group": "Environment",
+			"title": "Host names the stack resolves",
+			"type": "map",
+			"scopeHint": "project"
+		},
+		"environment.seedCommand": {
+			"group": "Environment",
+			"title": "Command that seeds a local QA account",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"environment.submodules": {
 			"group": "Environment",
 			"title": "Submodules to populate",
@@ -690,6 +702,12 @@
 		"mobile.appId": {
 			"group": "Mobile lane",
 			"title": "App id",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"mobile.javaHome": {
+			"group": "Mobile lane",
+			"title": "Java home for the Maestro sign-in",
 			"type": "string",
 			"scopeHint": "project"
 		},
@@ -810,6 +828,30 @@
 		"evidence.maxAttachmentMb": {
 			"group": "Review and QA",
 			"title": "Largest evidence attachment (MB)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"qa.accounts": {
+			"group": "Review and QA",
+			"title": "QA accounts (names of their variables)",
+			"type": "list",
+			"scopeHint": "project"
+		},
+		"qa.playwrightPath": {
+			"group": "Review and QA",
+			"title": "Playwright for the web QA sign-in",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"qa.bench": {
+			"group": "Review and QA",
+			"title": "Time the QA walk against the merge base",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"qa.benchThreshold": {
+			"group": "Review and QA",
+			"title": "How much slower a step may get",
 			"type": "number",
 			"scopeHint": "project"
 		},

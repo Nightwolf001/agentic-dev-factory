@@ -7,16 +7,18 @@
 			"xcrun *",
 			"maestro *",
 			"pod *",
-			"yarn *",
-			"git *",
+			"git -c core.hooksPath=/dev/null push *",
+			"git -c core.hooksPath=/dev/null fetch *",
+			"git -c core.hooksPath=/dev/null pull *",
+			"git -c core.hooksPath=/dev/null ls-remote *",
 			"gh *",
-			"bash *e2e-env.sh*",
 			"dev-factory env*",
 			"node *open-prs.mjs*",
 			"node *automerge.mjs*"
 		],
 		"filesystem": {
-			"denyRead": ["~/.ssh", "~/.aws", "~/.config/gh"]
+			"denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.maestro"],
+			"allowWrite": ["~/Library/Caches/Yarn", "~/.cache/yarn", "~/.yarn/berry/cache"]
 		},
 		"network": {
 			"allowedDomains": [
@@ -30,7 +32,14 @@
 		}
 	},
 	"permissions": {
-		"deny": ["Read(./.env)", "Read(./.env.*)", "Read(~/.dev-factory/.env.local)", "Read(**/*.pem)"],
+		"deny": [
+			"Read(./.env)",
+			"Read(./.env.*)",
+			"Read(~/.dev-factory/.env.local)",
+			"Read(~/.dev-factory/*/.env.local)",
+			"Read(~/.maestro/**)",
+			"Read(**/*.pem)"
+		],
 		"allow": ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Agent", "Skill"]
 	},
 	"extraKnownMarketplaces": {

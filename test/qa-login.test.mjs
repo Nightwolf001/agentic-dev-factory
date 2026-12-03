@@ -15,7 +15,10 @@ function fixture({ remote = true, maestroExit = 0 } = {}) {
 	const wt = path.join(home, 'wt');
 	const bin = path.join(home, 'bin');
 	fs.mkdirSync(path.join(wt, '.dev-factory'), { recursive: true });
+	fs.mkdirSync(path.join(wt, '.devfactory'));
 	fs.mkdirSync(bin);
+	// the app id and the element ids come from the owner's settings only
+	fs.writeFileSync(path.join(wt, '.devfactory/config.json'), JSON.stringify({ mobile: { appId: 'com.example.app' } }));
 	fs.writeFileSync(
 		path.join(wt, '.dev-factory/env.json'),
 		JSON.stringify({
@@ -45,7 +48,8 @@ exit ${maestroExit}`,
 		DF_STATE_DIR: path.join(home, 'state'),
 		DF_REMOTE_STAGING_REVIEWER_USER: USER,
 		DF_REMOTE_STAGING_REVIEWER_PASSWORD: PASSWORD,
-		DF_APP_ID: 'com.example.app',
+		DF_CONFIG: '',
+		DF_ACTIVE: '',
 	};
 	const run = (args = [], more = {}) =>
 		spawnSync('bash', [SCRIPT, '--worktree', wt, ...args], { encoding: 'utf8', env: { ...env, ...more }, cwd: wt });
@@ -58,7 +62,7 @@ exit ${maestroExit}`,
 	};
 }
 
-test('the password reaches Maestro through its environment only, and neither the output nor the log shows it', () => {
+test('the password reaches Maestro through its environment only, and nothing Maestro prints is shown or kept', () => {
 	const f = fixture();
 	const r = f.run();
 	assert.equal(r.status, 0, r.stderr);
@@ -69,21 +73,29 @@ test('the password reaches Maestro through its environment only, and neither the
 	assert.match(f.menv(), /MAESTRO_APP_ID=com\.example\.app/);
 	assert.match(f.menv(), /MAESTRO_LOGIN_USER_FIELD=qa-login-username/, 'the element ids are the mobile.login settings');
 	assert.match(f.menv(), /MAESTRO_LOGIN_SUCCESS=qa-login-success/);
-	for (const out of [r.stdout, r.stderr, fs.readFileSync(path.join(f.wt, '.dev-factory/qa-login.log'), 'utf8')]) {
-		assert.doesNotMatch(out, new RegExp(`${PASSWORD}|${USER}`));
-	}
-	assert.match(r.stdout, /Input text \*\*\*/);
+	assert.doesNotMatch(r.stdout + r.stderr, new RegExp(`${PASSWORD}|${USER}`));
+	assert.equal(r.stdout, '');
+	assert.doesNotMatch(r.stderr, /Input text|Running flow/);
+	assert.ok(!fs.existsSync(path.join(f.wt, '.dev-factory/qa-login.log')), 'no log of the run');
 	assert.match(r.stderr, /signed in as the QA account \(DF_REMOTE_STAGING_REVIEWER_USER\)/, 'the variable name, not its value');
 });
 
-test('the element ids can be overridden, and a failed flow is reported with the masked log', () => {
+test('the element ids and the app id are the settings, never the caller environment, and a failed flow is reported without what Maestro printed', () => {
 	const f = fixture();
-	assert.equal(f.run([], { MAESTRO_LOGIN_SUBMIT: 'btn-sign-in' }).status, 0);
+	fs.writeFileSync(
+		path.join(f.wt, '.devfactory/config.json'),
+		JSON.stringify({ mobile: { appId: 'com.example.app', login: { submit: 'btn-sign-in' } } }),
+	);
+	assert.equal(f.run([], { MAESTRO_LOGIN_SUBMIT: 'caller-submit', DF_APP_ID: 'com.example.other', MAESTRO_APP_ID: 'x' }).status, 0);
 	assert.match(f.menv(), /MAESTRO_LOGIN_SUBMIT=btn-sign-in/);
+	assert.match(f.menv(), /MAESTRO_APP_ID=com\.example\.app/);
+	assert.doesNotMatch(f.menv(), /caller-submit|com\.example\.other/);
+	assert.equal(f.run(['--app-id', 'com.android.chrome']).status, 2, 'no --app-id: the app is the settings');
 	const bad = fixture({ maestroExit: 3 });
 	const r = bad.run();
 	assert.equal(r.status, 1);
-	assert.match(r.stderr, /the login flow failed \(exit 3\)/);
+	assert.match(r.stderr, /the sign-in flow failed \(exit 3\)/);
+	assert.doesNotMatch(r.stdout + r.stderr, /Input text|Running flow/);
 	assert.doesNotMatch(r.stdout + r.stderr, new RegExp(PASSWORD));
 });
 
@@ -93,7 +105,8 @@ test('it refuses to run when it is not set up, and says what is missing by name'
 	assert.equal(r.status, 2);
 	assert.match(r.stderr, /DF_REMOTE_STAGING_REVIEWER_USER and DF_REMOTE_STAGING_REVIEWER_PASSWORD are not both set/);
 	assert.doesNotMatch(r.stderr, new RegExp(USER));
-	r = f.run([], { DF_APP_ID: '' });
+	fs.writeFileSync(path.join(f.home, 'empty.json'), '{}');
+	r = f.run([], { DF_CONFIG: path.join(f.home, 'empty.json') });
 	assert.equal(r.status, 2);
 	assert.match(r.stderr, /no app id/);
 	r = fixture({ remote: false }).run();

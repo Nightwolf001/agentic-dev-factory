@@ -428,3 +428,27 @@ test('report.mjs build and publish from the command line print one JSON line', (
 	assert.deepEqual(JSON.parse(p.stdout), { action: 'pr-comment', edit: null, file: '.dev-factory/evidence/TASK-7/run-2/report.md' });
 	assert.equal(run('nope').status, 1);
 });
+
+test('a run with a bench gets a Performance section; regressions are listed and never change the verdict', () => {
+	const benched = {
+		...current,
+		bench: {
+			base: 'aaaaaaa1111111',
+			baseline: { run: 1, head: 'aaaaaaa1111111' },
+			threshold: 1.25,
+			minMs: 200,
+			steps: { 'case login': 4000, 'probe orders-api 1': 1500 },
+			regressions: [{ step: 'probe orders-api 1', ms: 1500, baselineMs: 1000 }],
+		},
+	};
+	const r = buildReport({ key: 'TASK-7', runs: [benched] });
+	const perf = r.split('## Performance\n')[1].split('\n## ')[0];
+	assert.match(perf, /- probe orders-api 1: 1500 ms, 1000 ms at aaaaaaa \(\+50%\)/);
+	assert.match(perf, /never fails the gate/);
+	assert.match(r.split('## Verdict\n')[1], /^QA pass on run 2/);
+	const none = buildReport({ key: 'TASK-7', runs: [{ ...benched, bench: { ...benched.bench, regressions: [] } }] });
+	assert.match(none.split('## Performance\n')[1], /^No step is slower than at the merge base/);
+	const noBase = buildReport({ key: 'TASK-7', runs: [{ ...benched, bench: { ...benched.bench, baseline: null, regressions: [] } }] });
+	assert.match(noBase.split('## Performance\n')[1], /^No QA run at the merge base aaaaaaa to compare with; 2 steps timed/);
+	assert.doesNotMatch(buildReport({ key: 'TASK-7', runs: [current] }), /## Performance/, 'no bench, no section');
+});

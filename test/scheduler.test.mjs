@@ -480,6 +480,7 @@ if [ "$1" = -p ]; then
   echo "\${DF_USAGE_SLOTS-unset}" > "$HOME/slots"
   echo "\${DF_DISK_LOW-unset}" > "$HOME/disk-low"
   : > "$HOME/session-started"
+  env > "$HOME/session-env"
   [ -f "$HOME/pass-sleep" ] && sleep "$(cat "$HOME/pass-sleep")"
 fi
 cat "${out}"
@@ -1193,3 +1194,24 @@ test(
 		}
 	},
 );
+
+test('a pass starts Claude with no QA account value in its environment, though the state file holds them', () => {
+	const f = passFixture(
+		{ result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' },
+		{
+			config: {
+				qa: { accounts: [{ name: 'local-admin', env: 'local', userVar: 'QA_LOCAL_ADMIN_USER', passwordVar: 'QA_LOCAL_ADMIN_PASSWORD' }] },
+			},
+		},
+	);
+	// obviously fake values, in the file the pass loads
+	fs.writeFileSync(
+		path.join(f.state, '.env.local'),
+		'QA_LOCAL_ADMIN_USER=fake-qa-user\nQA_LOCAL_ADMIN_PASSWORD=fake-qa-pw-77\nDF_REMOTE_STAGING_REVIEWER_PASSWORD=fake-remote-pw-88\nOTHER_SETTING=kept\n',
+	);
+	const r = f.tick();
+	assert.ok(fs.existsSync(path.join(f.home, 'session-env')), `the pass started\n${r.stderr}${fs.readFileSync(f.env.DF_LOG, 'utf8')}`);
+	const seen = fs.readFileSync(path.join(f.home, 'session-env'), 'utf8');
+	assert.doesNotMatch(seen, /fake-qa-user|fake-qa-pw-77|fake-remote-pw-88/);
+	assert.match(seen, /^OTHER_SETTING=kept$/m, 'the rest of the file still reaches the pass');
+});

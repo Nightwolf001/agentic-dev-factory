@@ -32,6 +32,8 @@ trap 'df_usage_stop; df_lock_release "$STATE"' EXIT
 # the old pointer only; agent bindings stay, since interactive sessions share this folder (a binding expires on its own)
 rm -f "$STATE/active-run.json"
 cd "$REPO" || exit 1
+# the QA account values never reach the session (scripts/runtime.sh)
+df_strip_account_env
 STARTED="$(date -u +%FT%TZ)"
 echo "$STARTED pass start" >> "$LOG"
 alert() { node "$DIR/scripts/preflight-alert.mjs" "$@"; }

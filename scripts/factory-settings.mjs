@@ -11,9 +11,37 @@ import { get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
+import { accountVars } from './qa-accounts.mjs';
 import { writableWorktreeFolders } from './worktree.mjs';
 
-const BASE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'settings.factory.json');
+const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
+const BASE = path.join(SCRIPTS, '..', 'settings.factory.json');
+
+// The scripts that read the QA account values (from the state folder's .env.local, which the sandbox denies) run outside it, and
+// only as the plugin's own file: a pattern with a wildcard for the folder would let out any script of that name the agent wrote.
+// The path as the commands write it (CLAUDE_PLUGIN_ROOT) and as the disk resolves it, each bare and quoted.
+export function accountScriptExclusions(dir = SCRIPTS) {
+	const dirs = new Set([path.resolve(dir)]);
+	try {
+		dirs.add(fs.realpathSync(dir));
+	} catch {
+		// the folder as given
+	}
+	const out = [];
+	for (const d of dirs) for (const s of ['qa-env.sh', 'e2e-env.sh']) out.push(`bash ${d}/${s} *`, `bash "${d}/${s}" *`);
+	return out;
+}
+
+// The files that hold secrets, which no sandboxed command may read (sandbox.filesystem.denyRead, and sandbox.credentials.files for
+// the same files) and the Read tool may not open (a permissions deny rule: the sandbox does not cover Claude's own file tools): the
+// state folder's .env.local and the machine folder's, the repository's .env.local, and Maestro's own folder, where its logs keep
+// what a flow typed.
+export function secretFiles({ state, root }) {
+	const files = [path.join(state, '.env.local')];
+	if (path.basename(path.dirname(state)) === '.dev-factory') files.push(path.join(path.dirname(state), '.env.local'));
+	if (root) files.push(path.join(root, '.env.local'));
+	return [...new Set(files)];
+}
 
 // what the cleanup script and an agent under takeover run to see and stop host processes
 export const TAKEOVER_EXCLUDED = ['kill *', 'pkill *', 'killall *', 'lsof *', 'ps *', 'pgrep *', 'node *cleanup.mjs*', 'dev-factory cleanup*'];
@@ -59,31 +87,59 @@ export function build({
 	// and every agent writes in its task's worktree, which lives outside the repository (git.worktreeRoot): without it a builder's
 	// test file or a hand-off written from the shell failed, and the agent's retry with the sandbox off was refused
 	const worktrees = worktreeFolders ?? writableWorktreeFolders(root, get('git.worktreeRoot', { config: cfg }));
+	const secrets = secretFiles({ state, root });
 	out.sandbox.filesystem = {
 		...out.sandbox.filesystem,
 		allowWrite: [...new Set([...(out.sandbox.filesystem?.allowWrite ?? []), state, ...worktrees])],
+		denyRead: [...new Set([...(out.sandbox.filesystem?.denyRead ?? []), ...secrets, '~/.maestro'])],
+	};
+	// and the QA account variables are unset in every sandboxed command, should one reach the session some other way (the pass drops
+	// them before Claude starts: scripts/runtime.sh)
+	let names = [];
+	try {
+		names = accountVars(cfg);
+	} catch {
+		// a broken qa.accounts is reported by the settings check, not here
+	}
+	out.sandbox.credentials = {
+		...out.sandbox.credentials,
+		files: [...(out.sandbox.credentials?.files ?? []), ...secrets.map((p) => ({ path: p, mode: 'deny' }))],
+		envVars: [...(out.sandbox.credentials?.envVars ?? []), ...names.map((name) => ({ name, mode: 'deny' }))],
 	};
 	// and the session treats them as its own working directories, so a command that writes there is not a prompt (a pass has no one
 	// to answer one: it would be refused)
 	out.permissions = {
 		...out.permissions,
+		deny: [...new Set([...(out.permissions?.deny ?? []), ...secrets.map((p) => `Read(/${p})`)])],
 		additionalDirectories: [...new Set([...(out.permissions?.additionalDirectories ?? []), ...worktrees])],
 	};
 	// takeover: stopping a process or a session outside the sandbox needs those commands to run outside it (the guard still refuses the protected targets)
 	if (takeoverOn({ env })) out.sandbox.excludedCommands = [...new Set([...(out.sandbox.excludedCommands ?? []), ...TAKEOVER_EXCLUDED])];
-	out.sandbox.excludedCommands = withQuotedForms(out.sandbox.excludedCommands ?? []);
+	out.sandbox.excludedCommands = [...new Set([...anchorScripts(out.sandbox.excludedCommands ?? []), ...accountScriptExclusions()])];
 	out.permissions.allow = [...new Set([...out.permissions.allow, ...allowRules(mcpFile, [...wanted, ...external])])];
 	return out;
 }
 
-// The commands name a script by its quoted path (`node "${CLAUDE_PLUGIN_ROOT}/scripts/open-prs.mjs"`), and the sandbox's pattern
-// `node *open-prs.mjs*` does not match a quoted word, so the script ran inside the sandbox, where its own network calls fail ("fetch
-// failed": the open-PR count was unknown and the pass claimed nothing). Each `<program> *<script>*` pattern also gets its quoted forms.
-export function withQuotedForms(patterns) {
-	const out = [...patterns];
+// A `<program> *<script>*` entry declares one of the plugin's scripts that runs outside the sandbox (it reaches the tracker or GitHub).
+// The sandbox matches the whole call text, a `*` standing for anything, so the entry as written would let out any command that
+// merely names the script (`node ./open-prs.mjs`, `node /tmp/x.js open-prs.mjs`). Each is replaced by the plugin's own path, as the
+// commands write it (`node "${CLAUDE_PLUGIN_ROOT}/scripts/open-prs.mjs"`, the variable substituted) and as the disk resolves it,
+// bare and quoted, with or without arguments. Any other entry is kept as it is.
+export function anchorScripts(patterns, dir = SCRIPTS) {
+	const dirs = new Set([path.resolve(dir)]);
+	try {
+		dirs.add(fs.realpathSync(dir));
+	} catch {
+		// the folder as given
+	}
+	const out = [];
 	for (const p of patterns) {
-		const m = /^(\S+) \*([^*\s"]+)\*$/.exec(p);
-		if (m) out.push(`${m[1]} "*${m[2]}"`, `${m[1]} "*${m[2]}" *`);
+		const m = /^(\S+) \*([^*\s"/]+)\*$/.exec(p);
+		if (!m) {
+			out.push(p);
+			continue;
+		}
+		for (const d of dirs) out.push(`${m[1]} ${d}/${m[2]}`, `${m[1]} ${d}/${m[2]} *`, `${m[1]} "${d}/${m[2]}"`, `${m[1]} "${d}/${m[2]}" *`);
 	}
 	return [...new Set(out)];
 }
