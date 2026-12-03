@@ -243,14 +243,28 @@ test('with allowDecisions on it merges and carries the note', () => {
 	);
 });
 
-test('a stacked PR whose blocker merged but which still targets the blocker branch waits for the retarget', () => {
+test('a stacked PR whose blocker merged but which still targets the blocker branch is refused: rebase first', () => {
 	const body = 'This PR is stacked on PR #5 (branch `task/A-1-x`): review only the commits after it.';
 	for (const isDraft of [false, true]) {
 		const r = decide(withPr({ body, isDraft, baseRefName: 'task/A-1-x' }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } }));
-		assert.equal(r.action, 'wait', String(isDraft));
-		assert.equal(r.reasons.length, 1);
-		assert.match(r.reasons[0], /retarget/);
+		assert.equal(r.action, 'refused', String(isDraft));
+		assert.deepEqual(r.reasons, ['base is a merged branch; rebase first']);
 	}
+});
+
+test('a PR whose base branch is gone or belongs to a merged PR is refused, whatever the stack note says', () => {
+	const gone = decide(withPr({ baseRefName: 'task/A-1-x' }, { base: { name: 'task/A-1-x', exists: false } }));
+	assert.equal(gone.action, 'refused');
+	assert.deepEqual(gone.reasons, ['base branch task/A-1-x no longer exists; rebase first']);
+	const dead = decide(withPr({ baseRefName: 'task/A-1-x' }, { base: { name: 'task/A-1-x', exists: true, mergedPr: 5 } }));
+	assert.equal(dead.action, 'refused');
+	assert.deepEqual(dead.reasons, ['base is a merged branch (PR #5); rebase first']);
+	// a base that could not be read waits; one that is live, or was not asked about (a trunk), changes nothing
+	const unknown = decide(withPr({ baseRefName: 'task/A-1-x' }, { base: { name: 'task/A-1-x', unknown: true } }));
+	assert.equal(unknown.action, 'wait');
+	assert.deepEqual(unknown.reasons, ['base branch task/A-1-x state unknown']);
+	assert.equal(decide(withPr({ baseRefName: 'task/A-1-x' }, { base: { name: 'task/A-1-x', exists: true, mergedPr: null } })).action, 'merge');
+	assert.equal(decide(withPr({ baseRefName: 'develop' }, { base: undefined })).action, 'merge');
 });
 
 test('a retargeted stacked PR (base equals where the blocker merged) merges, and an unknown base does not block it', () => {

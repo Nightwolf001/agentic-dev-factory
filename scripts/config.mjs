@@ -622,6 +622,9 @@ export function validate(config, { env = process.env } = {}) {
 	}
 	const keepUpToDate = dig(config, 'pr.keepUpToDate');
 	if (keepUpToDate !== undefined && typeof keepUpToDate !== 'boolean') problems.push('pr.keepUpToDate must be true or false');
+	const shared = dig(config, 'pr.sharedBranches');
+	if (shared !== undefined && !(Array.isArray(shared) && shared.every((b) => typeof b === 'string' && /^[A-Za-z0-9._/-]+$/.test(b))))
+		problems.push('pr.sharedBranches must be a list of branch names');
 	const autoMergeOn = dig(config, 'autoMerge.enabled');
 	if (autoMergeOn !== undefined && typeof autoMergeOn !== 'boolean') problems.push('autoMerge.enabled must be true or false');
 	const allowDecisions = dig(config, 'autoMerge.allowDecisions');

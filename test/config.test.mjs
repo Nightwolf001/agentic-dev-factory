@@ -1015,6 +1015,18 @@ test('pr.keepUpToDate defaults to true and must be true or false', () => {
 	assert.deepEqual(validate({ ...c, pr: { ...c.pr, keepUpToDate: false } }), []);
 });
 
+test('pr.sharedBranches defaults to an empty list and must be a list of branch names', () => {
+	const c = load();
+	assert.deepEqual(c.pr.sharedBranches, []);
+	for (const bad of ['staging', [''], ['ok', 3], null, ['has space']]) {
+		assert.ok(
+			validate({ ...c, pr: { ...c.pr, sharedBranches: bad } }).some((p) => /pr\.sharedBranches must be a list of branch names/.test(p)),
+			JSON.stringify(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, pr: { ...c.pr, sharedBranches: ['staging', 'qa'] } }), []);
+});
+
 // ---- model and effort values ----
 
 const CONFIG_MJS = new URL('../scripts/config.mjs', import.meta.url).pathname;

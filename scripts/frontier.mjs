@@ -90,7 +90,9 @@ export function checksOf(rollup) {
 // other than the PR author after the latest commit, a comment with the fix phrase after it, or open Bugbot threads)
 // or null. A PR stacked on a blocker's PR also answers 'retarget' (the blocker merged), 'restack' (the blocker has new
 // commits) or 'abandoned' (the blocker was closed unmerged), all before a fix. With keepUpToDate, an open PR that GitHub
-// reports as CONFLICTING, and that is not stacked (its base moves through the stack steps), answers 'conflict' after those and before a fix: the base moved under it. UNKNOWN, which GitHub
+// reports as CONFLICTING, and that is not still on its blocker's branch (that base moves through the stack steps), answers 'conflict'
+// after those and before an approval or a fix: the base moved under it, and an approved PR is settled all the same. An approval
+// older than the PR's latest commit does not advance it: after a conflict or fix pass the PR is back in review at its new head. UNKNOWN, which GitHub
 // answers for a while after a push, and a missing field are not conflicts. A stacked PR merged into its blocker's
 // branch is neither reviewed nor done: only a later merge that reached pr.doneOnMergeInto counts. Any other comment is never a fix request: the text goes into a builder prompt, and a bot, CI, a question
 // or an LGTM would all start a paid pass. With fixFailedChecks (review.fixFailedChecks), an open PR whose checks (pr.checks, from
@@ -110,9 +112,10 @@ export function prNeedsAction(
 		if (!reviewedOn || pr.baseRefName === reviewedOn) return 'advance';
 		return null;
 	}
-	if (keepUpToDate && pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING' && !pr.stack) return 'conflict';
-	if (!reviewedOn && pr.reviewDecision === 'APPROVED') return 'advance';
+	// a stacked PR still on its blocker's branch moves through the stack steps; one already retargeted onto the live base is ordinary
+	if (keepUpToDate && pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING' && !isStacked(pr)) return 'conflict';
 	const after = (at) => Date.parse(at) > Date.parse(pr.headCommittedAt);
+	if (!reviewedOn && pr.reviewDecision === 'APPROVED' && !staleApproval(pr, after)) return 'advance';
 	// each reviewer's latest decision stands: a change request the same person later approved, or that was dismissed, is over
 	const latest = new Map();
 	for (const r of pr.reviews ?? []) {
@@ -125,6 +128,16 @@ export function prNeedsAction(
 	if (requested || asked || (bugbot && pr.bugbotOpen > 0)) return 'fix';
 	if (fixFailedChecks && pr.state === 'OPEN' && pr.checks?.failing?.length > 0 && pr.checks.pending === 0) return 'ci';
 	return null;
+}
+
+// An approval counts for the head it was given at: when no person approved the PR's current head (a conflict or fix pass pushed
+// since), the PR is back in review at its new head. The review's commit is compared with headRefOid, not the clock: a rebase keeps
+// old committer dates. A review without a commit (an older reader) falls back to its time. With no approvals to read, GitHub's
+// reviewDecision stands.
+function staleApproval(pr, after) {
+	const approvals = (pr.reviews ?? []).filter((r) => r.state === 'APPROVED' && r.author !== pr.author);
+	const current = (r) => (r.commit && pr.headRefOid ? r.commit === pr.headRefOid : after(r.submittedAt) || r.submittedAt === pr.headCommittedAt);
+	return approvals.length > 0 && !approvals.some(current);
 }
 
 const ACTION_TEXT = {
@@ -183,10 +196,15 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 
 // What decide() reads, from a task source: its list, the PR state from GitHub, and its comments when the source can read them
 // (local, github, jira and notion can; without them a reply is seen only when a pass runs for another reason).
-export function sourceDeps(source, { prState = (k, o) => prStateFor(k, undefined, o) } = {}) {
+// openPrs lists the repository's open PRs once, so a reviewed task without one is not read at all.
+export function sourceDeps(
+	source,
+	{ prState = (k, o) => prStateFor(k, undefined, o), gh = (args) => execFileSync('gh', args, { encoding: 'utf8' }) } = {},
+) {
 	return {
 		list: (f) => source.list(f),
 		prState,
+		openPrs: async () => JSON.parse(gh(['pr', 'list', '--state', 'open', '--json', 'number,title', '--limit', '1000'])),
 		comments: typeof source.comments === 'function' ? (k) => source.comments(k) : undefined,
 	};
 }
@@ -277,14 +295,28 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
 	}
-	// reviewed is the people's stage unless a merge into a later branch is what finishes a task, or its PR is stacked and
-	// its blocker moved: an approved dependent is retargeted all the same
-	if (opts.doneOn || opts.enabled) {
+	// reviewed is the people's stage unless a merge into a later branch is what finishes a task, its PR is stacked and its
+	// blocker moved (an approved dependent is retargeted all the same), or its open PR starts to conflict (pr.keepUpToDate: an
+	// approved PR gets the same conflict fix pass, once per head, and goes back to review at the new head)
+	if (opts.doneOn || opts.enabled || opts.keepUpToDate) {
+		// without pr.doneOnMergeInto only an open PR can need anything: one list of open PRs, and a reviewed task without one in it
+		// (merged long ago) is not read. A list that cannot be read reads every reviewed task, as before.
+		let open = null;
+		if (!opts.doneOn && typeof deps.openPrs === 'function') {
+			try {
+				open = (await deps.openPrs()).map((p) => String(p?.title ?? '').trimEnd());
+			} catch {
+				open = null;
+			}
+		}
+		const hasOpen = (key) => !open || open.some((title) => title.endsWith(`[${key}]`));
 		for (const t of await deps.list({ states: ['reviewed'] })) {
+			if (!hasOpen(t.key)) continue;
 			const pr = await readPr(t.key);
 			if (!pr) continue; // an approved PR that cannot be read this time is looked at again next pass
 			const action = prNeedsAction(pr, opts);
 			if (STACK_STEPS.includes(action)) steps.push({ key: t.key, action, token: stepToken(pr) });
+			else if (action === 'conflict') conflicts.push({ key: t.key, head: pr.headRefOid ?? '-' });
 			else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
 		}
 	}
@@ -498,7 +530,7 @@ export function prStateFor(
 		author: pr.author?.login,
 		baseRefName: pr.baseRefName,
 		headCommittedAt: last?.committedDate ?? last?.authoredDate,
-		reviews: (pr.reviews ?? []).map((r) => ({ state: r.state, submittedAt: r.submittedAt, author: r.author?.login })),
+		reviews: (pr.reviews ?? []).map((r) => ({ state: r.state, submittedAt: r.submittedAt, author: r.author?.login, commit: r.commit?.oid })),
 		comments: (pr.comments ?? []).map((c) => ({ createdAt: c.createdAt, author: c.author?.login, body: c.body })),
 		bugbotOpen,
 		reachedDone,

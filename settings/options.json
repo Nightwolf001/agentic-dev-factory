@@ -464,6 +464,12 @@
 			"type": "boolean",
 			"scopeHint": "project"
 		},
+		"pr.sharedBranches": {
+			"group": "Git and pull requests",
+			"title": "Long-lived shared branches",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"pr.sizeLabels": {
 			"group": "Git and pull requests",
 			"title": "PR size labels",

@@ -19,6 +19,8 @@ import { EXIT, changedLines, decide, mergeArgs, scope } from './automerge-lib.mj
 import { load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
+import { isProtectedBranch, protectedFrom } from './stack-lib.mjs';
+import { validName } from './worktree.mjs';
 
 const VIEW_FIELDS =
 	'number,state,isDraft,headRefOid,headRefName,baseRefName,mergeStateStatus,reviewDecision,additions,deletions,body,statusCheckRollup,title,labels';
@@ -123,6 +125,28 @@ function bugbotFacts(gh, pr, number, author) {
 	};
 }
 
+// Whether the PR's base is a dead branch: gone from origin, or still at the head of a PR that merged from it (a stack base whose
+// blocker merged and was not rebased away from). A trunk, release or configured shared branch is not asked about (undefined): a
+// long-lived branch is often the head of a merged PR. A read that fails is { unknown }, which waits; a 404 is a branch that is gone.
+function baseFacts(gh, name, cfg) {
+	if (typeof name !== 'string' || name === '' || isProtectedBranch(name, protectedFrom(cfg))) return undefined;
+	if (!validName(name)) return { name, unknown: true };
+	let sha;
+	try {
+		sha = gh(['api', `repos/{owner}/{repo}/git/ref/heads/${name}`, '--jq', '.object.sha']).trim();
+	} catch (e) {
+		if (/\b404\b|not found/i.test(`${e?.stderr ?? ''} ${e?.message ?? ''}`)) return { name, exists: false };
+		return { name, unknown: true };
+	}
+	try {
+		const merged = JSON.parse(gh(['pr', 'list', '--state', 'merged', '--head', name, '--json', 'number,headRefOid', '--limit', '20']));
+		const dead = (Array.isArray(merged) ? merged : []).find((p) => p?.headRefOid && p.headRefOid === sha);
+		return { name, exists: true, mergedPr: dead ? dead.number : null };
+	} catch {
+		return { name, unknown: true };
+	}
+}
+
 export async function run(argv, deps = {}) {
 	let number = null;
 	try {
@@ -195,6 +219,7 @@ export async function run(argv, deps = {}) {
 				review,
 				bugbot,
 				blocker,
+				base: baseFacts(gh, pr.baseRefName, cfg),
 				readiedHead: readiedHead(a.worktree, number),
 				decisions: recordedDecisions(a.worktree),
 			});
