@@ -164,6 +164,9 @@ export function protectedFrom(cfg) {
 	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto].filter((b) => typeof b === 'string' && b);
 }
 
+// A trunk, release or configured shared branch (`also`, from protectedFrom): never a ticket branch.
+export const isProtectedBranch = (branch, also = []) => PROTECTED.has(branch) || also.includes(branch) || String(branch).startsWith('release/');
+
 // The checked-out branch, when it is one the factory may push: not detached, a usable name, not a trunk, release or
 // configured shared branch. Throws otherwise, so a caller asks before it merges anything.
 export function pushableBranch({ repo, also = [] }) {
@@ -174,8 +177,7 @@ export function pushableBranch({ repo, also = [] }) {
 		throw new Error('HEAD is detached: there is no branch to push');
 	}
 	if (!validName(branch)) throw new Error(`'${branch}' is not a usable branch name`);
-	if (PROTECTED.has(branch) || also.includes(branch) || branch.startsWith('release/'))
-		throw new Error(`branch ${branch} is protected: the factory does not push it`);
+	if (isProtectedBranch(branch, also)) throw new Error(`branch ${branch} is protected: the factory does not push it`);
 	return branch;
 }
 
