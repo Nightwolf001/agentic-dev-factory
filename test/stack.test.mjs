@@ -15,6 +15,8 @@ import {
 	protectedFrom,
 	pushableBranch,
 	pushBranch,
+	pushRebased,
+	rebaseBranch,
 	retargetable,
 	stackAction,
 	stackNote,
@@ -741,4 +743,116 @@ test("stack.mjs sync refuses to merge a branch into itself, so a stack base's ow
 	assert.equal(r.status, 1);
 	assert.match(r.stderr, /is the branch being stacked on/);
 	assert.equal(sh(origin, 'rev-parse', 'jo/A-1-billing'), before, 'nothing pushed to it');
+});
+
+// ---- a chained stack is rebased onto where its blocker merged, never merged into a branch that is gone
+const configured = (dir) => {
+	for (const [k, v] of [
+		['user.email', 'o@example.com'],
+		['user.name', 'o'],
+		['commit.gpgsign', 'false'],
+	])
+		sh(dir, 'config', k, v);
+};
+
+// someone else pushes a commit to task/b on origin
+function theirCommit({ origin, dir }) {
+	const other = path.join(dir, 'other');
+	execFileSync('git', ['clone', '-q', '-b', 'task/b', origin, other], { stdio: 'ignore' });
+	configured(other);
+	fs.writeFileSync(path.join(other, 'theirs.txt'), 'theirs\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'theirs');
+	sh(other, 'push', '-q', 'origin', 'task/b');
+	return sh(origin, 'rev-parse', 'task/b');
+}
+
+// task/b stacked on task/a; task/a squash-merged into develop and its branch deleted on origin
+function squashed() {
+	const f = fixture();
+	const { w, write, commit } = f;
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a/one.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b/dep.txt', 'depends on a\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	const blockerHead = sh(w, 'rev-parse', 'task/a');
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '--squash', 'task/a');
+	commit('Squashed A');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'push', '-q', 'origin', '--delete', 'task/a');
+	sh(w, 'checkout', '-q', 'task/b');
+	return { ...f, blockerHead };
+}
+
+test("rebaseBranch moves only the dependent's own commits onto the new base", () => {
+	const { w, origin, blockerHead } = squashed();
+	const lease = sh(origin, 'rev-parse', 'task/b');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'rebased');
+	assert.equal(r.lease, lease);
+	assert.equal(sh(w, 'rev-parse', 'HEAD~1'), sh(w, 'rev-parse', 'origin/develop'), 'one commit on top of the new base');
+	assert.equal(sh(w, 'diff', '--name-only', 'origin/develop...HEAD'), 'b/dep.txt');
+	// a second run (the push failed in between) finds it done, with the same lease: origin still has the old tip
+	assert.deepEqual(rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' }), { status: 'current', lease });
+});
+
+test('rebaseBranch never resolves a conflict: it aborts, names the files and leaves the branch as it was', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('base.txt', 'one\nDEPENDENT\nthree\n');
+	commit('b1');
+	const before = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'develop');
+	write('base.txt', 'one\nTRUNK\nthree\n');
+	commit('trunk change');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'conflict');
+	assert.deepEqual(r.files, ['base.txt']);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
+	assert.equal(sh(w, 'symbolic-ref', '--short', 'HEAD'), 'task/b');
+	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+test('rebaseBranch refuses a worktree that lacks commits origin has: a force-push would lose them', () => {
+	const f = squashed();
+	theirCommit(f);
+	const before = sh(f.w, 'rev-parse', 'HEAD');
+	assert.throws(() => rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' }), /origin has commits/);
+	assert.equal(sh(f.w, 'rev-parse', 'HEAD'), before);
+});
+
+test('pushRebased force-pushes with a lease: a branch origin moved since is never overwritten', () => {
+	const f = squashed();
+	const r = rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' });
+	const theirs = theirCommit(f);
+	assert.throws(() => pushRebased({ repo: f.w, lease: r.lease }));
+	assert.equal(sh(f.origin, 'rev-parse', 'task/b'), theirs);
+});
+
+test('pushRebased pushes the rebased branch, and nothing when origin already has it', () => {
+	const { w, origin, blockerHead } = squashed();
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.deepEqual(pushRebased({ repo: w, lease: r.lease }), { pushed: true, branch: 'task/b' });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+	assert.deepEqual(pushRebased({ repo: w, lease: sh(origin, 'rev-parse', 'task/b') }), { pushed: false, branch: 'task/b' });
+});
+
+test('pushRebased refuses a protected branch and a missing lease', () => {
+	const { w } = fixture();
+	assert.throws(() => pushRebased({ repo: w, lease: 'abc' }), /protected/);
+	sh(w, 'checkout', '-q', '-b', 'task/x');
+	assert.throws(() => pushRebased({ repo: w, lease: '' }), /lease/);
+	sh(w, 'checkout', '-q', '-B', 'staging');
+	assert.throws(() => pushRebased({ repo: w, lease: 'abc', also: ['staging'] }), /protected/);
 });
