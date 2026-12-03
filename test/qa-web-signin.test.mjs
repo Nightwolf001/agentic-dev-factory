@@ -202,6 +202,7 @@ test('only network git with hooks off, and only the plugin’s own scripts, run 
 		'git -C /w commit -m "push it"',
 		'git -C /w push origin b',
 		'git push origin b',
+		'git -c core.hooksPath=/dev/null -C /w push origin b',
 		'yarn test',
 		'yarn install',
 		'yarn',
@@ -212,13 +213,19 @@ test('only network git with hooks off, and only the plugin’s own scripts, run 
 		`node "${SCRIPTS}/open-prs.mjs"`,
 		`node "${SCRIPTS}/automerge.mjs" --run`,
 		`node ${SCRIPTS}/open-prs.mjs --json`,
-		'git -c core.hooksPath=/dev/null -C /w push origin b',
-		'git -c core.hooksPath=/dev/null -C /w fetch --quiet origin main',
+		'git -c core.hooksPath=/dev/null push origin b',
+		'git -c core.hooksPath=/dev/null fetch --quiet origin main',
+		'git -c core.hooksPath=/dev/null pull --ff-only',
 		'git -c core.hooksPath=/dev/null ls-remote origin',
 		'git -c core.hooksPath=/dev/null push -u origin b',
 	])
 		assert.ok(out(c).length, c);
 	assert.ok(!ex.some((p) => /^(git|yarn) \*$/.test(p) || /\*[a-z-]+\.mjs\*/.test(p)), ex.join('\n'));
+	// exactly the four network commands, with no -C form (the sandbox keeps a git -C call inside it anyway)
+	assert.deepEqual(
+		ex.filter((p) => p.startsWith('git ')),
+		['push', 'fetch', 'pull', 'ls-remote'].map((s) => `git -c core.hooksPath=/dev/null ${s} *`),
+	);
 });
 
 test('the guard keeps git from running a program of the agent’s choosing, and allows hooks switched off', () => {
@@ -233,20 +240,24 @@ test('the guard keeps git from running a program of the agent’s choosing, and 
 		'GIT_COMMON_DIR=/tmp/evil git status',
 		'git --git-dir=/tmp/evil log',
 		'git --git-dir /tmp/evil log',
-		'git -c core.hooksPath=/dev/null -C /w fetch --upload-pack=/tmp/x origin',
+		'git -c core.hooksPath=/dev/null fetch --upload-pack=/tmp/x origin',
+		'git -c core.hooksPath=/dev/null -C /w push origin task/APP-1-x',
+		'cd /w && git -c core.hooksPath=/dev/null push origin task/APP-1-x',
+		'git -c core.hooksPath=/dev/null push',
 		'git -C /w ls-remote --upload-pack /tmp/x origin',
 		'git config include.path /tmp/x',
 		'GIT_CONFIG_GLOBAL=/tmp/x git status',
 	])
 		assert.equal(evaluate(c, ctx).deny, true, c);
 	for (const c of [
-		'git -c core.hooksPath=/dev/null -C /w push origin task/APP-1-x',
-		'git -c core.hooksPath=/dev/null -C /w fetch --quiet origin main',
+		'git -c core.hooksPath=/dev/null push origin task/APP-1-x',
+		'git -c core.hooksPath=/dev/null fetch --quiet origin main',
 		'git -C /w log --oneline',
 		'cat /w/.git',
 		'git -C /w commit -m "fix: thing"',
 	])
 		assert.equal(evaluate(c, ctx).deny, false, `${c}: ${evaluate(c, ctx).reason ?? ''}`);
+	assert.match(evaluate('git -c core.hooksPath=/dev/null -C /w push origin task/APP-1-x', ctx).reason, /as a call of its own/);
 });
 
 test('the instructions run network git with hooks off, so it matches the sandbox exclusion and runs no repository hook', () => {
@@ -260,6 +271,7 @@ test('the instructions run network git with hooks off, so it matches the sandbox
 	];
 	for (const f of files) {
 		const text = fs.readFileSync(path.join(PLUGIN, f), 'utf8');
-		for (const m of text.matchAll(/`git (?:-C \S+ )?(push|fetch|pull|ls-remote)\b/g)) assert.fail(`${f}: ${text.slice(m.index, m.index + 60)}`);
+		for (const m of text.matchAll(/`git (?:-C \S+ )?(push|fetch|pull|ls-remote)\b|`git -c core\.hooksPath=\/dev\/null -C /g))
+			assert.fail(`${f}: ${text.slice(m.index, m.index + 60)}`);
 	}
 });

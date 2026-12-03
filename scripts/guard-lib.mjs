@@ -398,6 +398,9 @@ function denyGit(args, ctx, seg) {
 		if (/^--(git-dir|exec-path|config-env)(=|$)/.test(globals[i]))
 			return `git ${globals[i].split('=')[0]} is not allowed: a run uses its worktree's own repository`;
 	}
+	// network git runs outside the sandbox only as a call of its own from the worktree: `-C` keeps it inside, where it fails
+	if (ctx.factory && NETWORK_GIT.has(sub) && (globals.includes('-C') || ctx.cdChained))
+		return `git -C, or a cd in the same call, keeps a ${sub} inside the sandbox, where it fails: run \`git -c core.hooksPath=/dev/null ${sub} ...\` as a call of its own (the worktrees share the repository's branches: a push names its branch, \`git -c core.hooksPath=/dev/null push origin <branch>\`)`;
 	// the program git runs on the other side of a fetch, pull, clone or ls-remote
 	if (['fetch', 'pull', 'clone', 'ls-remote'].includes(sub) && rest.some((a) => /^(--upload-pack|--exec)(=|$)|^-u$/.test(a)))
 		return `git ${sub} --upload-pack runs a program of the run's choosing; it is not allowed`;
@@ -426,6 +429,8 @@ function denyGit(args, ctx, seg) {
 			if (name !== ctx.branch) return `only the ticket branch ${ctx.branch} may be pushed (got ${name})`;
 		}
 		if (!refspecs.length && PROTECTED.has(ctx.branch)) return `current branch ${ctx.branch} is protected`;
+		if (!refspecs.length && ctx.factory && globals.some((g) => g === 'core.hooksPath=/dev/null'))
+			return `name the branch: \`git -c core.hooksPath=/dev/null push origin ${ctx.branch}\` (this call runs from the session's own directory, whose current branch is not the ticket's)`;
 	}
 	// configuration and remotes decide what program git runs and where it sends things: a run does not change them
 	if (sub === 'config') {
@@ -1990,7 +1995,12 @@ function judge(command, ctx) {
 		}
 		const body = [cmd, ...args].join(' ');
 		let reason = null;
-		if (cmd === 'git') reason = denyGit(args, ctx, seg);
+		if (cmd === 'git')
+			reason = denyGit(
+				args,
+				{ ...ctx, factory: FACTORY_ROLES.has(ctx.role), cdChained: segs.some((x) => /^\s*(cd|pushd)(\s|$)/.test(x)) },
+				seg,
+			);
 		// the graphql exception is for gh as the first word (quotes or a backslash around the name are fine: bash runs the same
 		// binary), typed at the top of a command that does not change the shell. A nested call is read by another shell, and a
 		// variable, a function or a wrapper (env GH_HOST=x gh) can send the request to another host or as another account.

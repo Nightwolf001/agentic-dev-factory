@@ -353,7 +353,7 @@ test('git is judged by its subcommand whatever global option or wrapper precedes
 		'git -c advice.detachedHead=false checkout feature/APP-1-x',
 		'/usr/bin/git log --oneline -3',
 		'command git diff',
-		'git -C /w push -u origin feature/APP-1-x',
+		'git -c core.hooksPath=/dev/null push -u origin feature/APP-1-x',
 		'cmd 2>&1 | tee /tmp/log',
 		'git commit -m "fix git push handling"',
 	])
@@ -1683,7 +1683,8 @@ test('substitutions and env files are still found where the shell would see them
 
 test('a push of the ticket branch with its output redirected is the ticket branch, not a push of "2>&1"', () => {
 	const b = (c) => evaluate(c, { role: 'builder', branch: 'feature/APP-1-x' }).deny;
-	assert.equal(b('git -C /w/APP-1 push --no-verify -u origin feature/APP-1-x 2>&1 | tail -5'), false);
+	assert.equal(b('git -c core.hooksPath=/dev/null push --no-verify -u origin feature/APP-1-x 2>&1 | tail -5'), false);
+	assert.equal(b('git -C /w/APP-1 push -u origin feature/APP-1-x'), true, '-C keeps a push inside the sandbox, where it fails');
 	assert.equal(b('git push -u origin feature/APP-1-x >/dev/null 2>&1'), false);
 	assert.equal(b('git push -u origin main 2>&1'), true, 'another branch is still refused');
 	assert.equal(b('git push -u origin feature/APP-1-x:main 2>&1'), true);
