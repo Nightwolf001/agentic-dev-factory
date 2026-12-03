@@ -15,6 +15,7 @@ import {
 	markNa,
 	noBehaviourGlobsFor,
 	nonUiGlobsFor,
+	qaRetries,
 	record,
 	start,
 	uiGlobsFor,
@@ -1604,6 +1605,45 @@ test('the CLI takes the fix budget from caps.maxQaFixAttempts', () => {
 	const refusedRun = cli();
 	assert.equal(refusedRun.status, 4);
 	assert.match(refusedRun.stderr, /fix budget/);
+});
+
+// The budget runs across passes; each pass reports what it spent of it.
+test('qaRetries counts the failed runs of this pass and of the whole worktree', () => {
+	const root = makeRepo();
+	failedRun(root, 'APP-1');
+	const files = fs.readdirSync(path.join(root, '.dev-factory/qa'));
+	// the first failure belongs to an earlier pass
+	const first = path.join(root, '.dev-factory/qa', files[0]);
+	const m = JSON.parse(fs.readFileSync(first, 'utf8'));
+	m.startedAt = '2026-01-01T00:00:00.000Z';
+	fs.writeFileSync(first, JSON.stringify(m));
+	const since = new Date(Date.now() - 1000).toISOString();
+	failedRun(root, 'APP-1');
+	failedRun(root, 'APP-1');
+	assert.deepEqual(qaRetries({ root, key: 'APP-1', since }), { pass: 2, total: 3 });
+	assert.deepEqual(qaRetries({ root, key: 'APP-1' }), { pass: 3, total: 3 }, 'without a pass start every run is this pass');
+	assert.deepEqual(qaRetries({ root, key: 'APP-2', since }), { pass: 0, total: 0 });
+});
+
+test('the CLI prints the retries since the pass start in run.json, passStartedAt before startedAt', () => {
+	const root = makeRepo();
+	failedRun(root, 'APP-1');
+	const later = new Date(Date.now() + 60_000).toISOString();
+	const cli = () =>
+		JSON.parse(
+			execFileSync('node', [QA, 'retries', '--worktree', root, '--key', 'APP-1'], {
+				cwd: root,
+				encoding: 'utf8',
+				env: { ...process.env, DF_STATE_DIR: `${root}-state` },
+			}),
+		);
+	fs.writeFileSync(path.join(root, '.dev-factory/run.json'), JSON.stringify({ key: 'APP-1', startedAt: '2026-01-01T00:00:00.000Z' }));
+	assert.deepEqual(cli(), { pass: 1, total: 1 });
+	fs.writeFileSync(
+		path.join(root, '.dev-factory/run.json'),
+		JSON.stringify({ key: 'APP-1', startedAt: '2026-01-01T00:00:00.000Z', passStartedAt: later }),
+	);
+	assert.deepEqual(cli(), { pass: 0, total: 1 }, 'a resumed pass counts from its own start');
 });
 
 // A ticket with a passing QA run at HEAD, and the sha a builder writes into build.done.

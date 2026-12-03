@@ -7,6 +7,7 @@
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
+//   qa.mjs retries --key KEY [--since ISO]   {pass, total}: failed runs since the pass start (run.json passStartedAt, else startedAt) and in all
 //   qa.mjs mark-na --key KEY --profile web|mobile|service --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
 //   qa.mjs verify  --head SHA (--key KEY | --run N) [--require-review true]   --key finds the run made at that head, or the not-applicable record
 //          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
@@ -255,9 +256,11 @@ export function caseSummary(cases) {
 // never be closed (HEAD moved, or its cases changed). Each such run is followed by one fix attempt, so this is also the number of
 // fix attempts the next run would be checking. A run file that cannot be read is skipped: it is no evidence of a failure, and a
 // corrupt file must not stop every later start.
-function failedRunCount(root, key) {
+// `since` (an ISO time) counts only the runs started at or after it.
+function failedRunCount(root, key, since = null) {
 	const dir = stateDir(root);
 	if (!fs.existsSync(dir)) return 0;
+	const from = since == null ? null : Date.parse(since);
 	let failed = 0;
 	for (const f of fs.readdirSync(dir).filter((name) => /^run-\d+\.json$/.test(name))) {
 		let m;
@@ -267,9 +270,27 @@ function failedRunCount(root, key) {
 			continue;
 		}
 		if (m?.key !== key) continue;
+		if (Number.isFinite(from) && !(Date.parse(m.startedAt) >= from)) continue;
 		if (m.verdict === 'fail' || (Array.isArray(m.cases) && m.cases.some((c) => c?.status === 'fail'))) failed++;
 	}
 	return failed;
+}
+
+// How the ticket is spending its QA fix budget: the failed runs since `since` (the start of this pass) and in all. The budget itself
+// is per worktree and runs across passes: a fresh budget each pass would let a failing ticket retry forever, and the repeated-failure
+// fingerprint relies on the count carrying over. Without `since` every run counts as this pass's.
+export function qaRetries({ root, key, since = null }) {
+	return { pass: failedRunCount(root, key, since), total: failedRunCount(root, key) };
+}
+
+// The start of the pass now working in the tree: run.json passStartedAt (written on a resume), else startedAt (the claim).
+export function passStart(root) {
+	try {
+		const run = readJson(path.join(root, '.dev-factory', 'run.json'));
+		return run.passStartedAt ?? run.startedAt ?? null;
+	} catch {
+		return null;
+	}
 }
 
 const SHIPPED_CONFIG = fileURLToPath(new URL('../config.json', import.meta.url));
@@ -1159,6 +1180,7 @@ function debugCommand({ root, args, a }) {
 // The sub-commands that read or write a tree (every one that uses `root` below); the others take a file and need no worktree.
 const READS_TREE = new Set([
 	'start',
+	'retries',
 	'build-ready',
 	'record',
 	'probe',
@@ -1184,6 +1206,10 @@ async function main() {
 		switch (cmd) {
 			case 'start':
 				result = start({ root, key: a.key, profile: a.profile, maxFixAttempts: fixBudget(cfg().caps?.maxQaFixAttempts) });
+				break;
+			case 'retries':
+				if (!a.key) throw new QaError('retries needs --key');
+				result = qaRetries({ root, key: a.key, since: a.since ?? passStart(root) });
 				break;
 			case 'build-ready': {
 				// read-only; one JSON line, exit 0 only when the hand-off is ready
@@ -1335,7 +1361,7 @@ async function main() {
 				break;
 			default:
 				console.error(
-					'usage: qa.mjs start|record|done|mark-na|verify|build-ready|show|review|learnings|promote|scrub|debug|ticket (see header of this file)',
+					'usage: qa.mjs start|retries|record|done|mark-na|verify|build-ready|show|review|learnings|promote|scrub|debug|ticket (see header of this file)',
 				);
 				process.exit(3);
 		}
