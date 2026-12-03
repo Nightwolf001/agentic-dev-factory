@@ -23,6 +23,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { adfToText, textToAdf } from './adf.mjs';
 import { get, load } from './config.mjs';
+import { uploadName } from './evidence-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { parseStatus } from './status-lib.mjs';
@@ -253,12 +254,14 @@ export function makeTools({ site, email, token, fetchImpl = fetch, roots = null 
 				if (!file.startsWith(dir + path.sep)) throw new Error('that file is not inside the run’s evidence folder');
 				const size = fs.statSync(file).size;
 				if (size > MAX_UPLOAD_BYTES) throw new Error(`the file is ${size} bytes; Jira takes at most ${MAX_UPLOAD_BYTES}`);
+				// attached as <KEY>-run-<N>-<name>, so a later run's file of the same name and size is a new attachment
+				const upload = uploadName({ key: k, run, name: fileName });
 				const have = (await call('GET', `/issue/${k}?fields=attachment`))?.fields?.attachment ?? [];
-				if (have.some((a) => a.filename === fileName && a.size === size)) return { skipped: 'already attached', fileName, size };
+				if (have.some((a) => a.filename === upload && a.size === size)) return { skipped: 'already attached', fileName: upload, size };
 				const form = new FormData();
-				form.append('file', new Blob([fs.readFileSync(file)]), fileName);
+				form.append('file', new Blob([fs.readFileSync(file)]), upload);
 				await call('POST', `/issue/${k}/attachments`, null, { form, headers: { 'X-Atlassian-Token': 'no-check' } });
-				return { attached: fileName, size };
+				return { attached: upload, size };
 			},
 		},
 	};

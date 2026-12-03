@@ -6,9 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { done, record, start } from '../bin/qa.mjs';
-import { diffDigest, listEvidence, summaryText } from '../scripts/evidence-lib.mjs';
+import { KEY_HUNK_SKIP, diffDigest, listEvidence, summaryText, uploadName } from '../scripts/evidence-lib.mjs';
 import { plan } from '../scripts/evidence.mjs';
 import { load, merge, validate } from '../scripts/config.mjs';
+import { scrubSections, updateStatus } from '../scripts/status-lib.mjs';
 
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();
 
@@ -201,4 +202,134 @@ test('plan works for a run that attached nothing: the folder for summary.md is m
 	fs.rmSync(path.join(f.root, '.dev-factory/evidence'), { recursive: true, force: true });
 	const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
 	assert.ok(fs.existsSync(path.join(f.root, p.summary)));
+});
+
+// ---- upload names, shows lines and key hunks ----
+
+test('upload names carry key, run, case and step', () => {
+	assert.equal(uploadName({ key: 'APP-1', run: 2, name: 'login-1.png' }), 'APP-1-run-2-login-1.png');
+	assert.equal(uploadName({ key: 'APP-1', run: 2, name: 'send-mail.worker-1.worker.txt' }), 'APP-1-run-2-send-mail.worker-1.worker.txt');
+	assert.equal(uploadName({ key: 'APP-1', run: 2, name: 'summary.md' }), 'APP-1-run-2-summary.md');
+	// a key that could carry a path or another key, a run that is not a number, or a name that is not bare, is refused
+	for (const key of ['../APP-1', 'APP-1/x', 'APP 1', '', '-APP-1', 'APP-1.png'])
+		assert.throws(() => uploadName({ key, run: 1, name: 'a-1.png' }), /key/, JSON.stringify(key));
+	for (const run of [0, -1, 1.5, '1', null]) assert.throws(() => uploadName({ key: 'APP-1', run, name: 'a-1.png' }), /run/, String(run));
+	for (const name of ['../a-1.png', 'a/b-1.png', 'a\\b.png', '..', '.hidden', '', 'a b\n.png'])
+		assert.throws(() => uploadName({ key: 'APP-1', run: 1, name }), /bare file name/, JSON.stringify(name));
+});
+
+test('a long case slug is shortened to 120 characters with the extension kept', () => {
+	const long = `${'checkout-with-a-very-long-descriptive-name-'.repeat(4)}x`;
+	const a = uploadName({ key: 'APP-1', run: 12, name: `${long}-3.png` });
+	assert.ok(a.length <= 120, `${a.length}`);
+	assert.ok(a.startsWith('APP-1-run-12-checkout-with'), a);
+	assert.ok(a.endsWith('-3.png'), a);
+	assert.match(a, /^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+	// two long slugs that share their start stay apart, and the same name always gives the same upload
+	const b = uploadName({ key: 'APP-1', run: 12, name: `${long}y-3.png` });
+	assert.notEqual(a, b);
+	assert.equal(uploadName({ key: 'APP-1', run: 12, name: `${long}-3.png` }), a);
+	assert.ok(uploadName({ key: 'APP-1', run: 12, name: `${long}-probe-2.json` }).endsWith('-probe-2.json'));
+});
+
+test("every listed file has a shows line from its case's assertion", () => {
+	const f = finished();
+	const l = listEvidence({ root: f.root, run: f.run });
+	const byName = Object.fromEntries(l.attach.map((a) => [a.name, a]));
+	assert.equal(byName['login-1.png'].upload, 'APP-1-run-1-login-1.png');
+	assert.equal(byName['login-1.png'].step, 1);
+	assert.equal(byName['login-1.png'].shows, 'login: the login screen shows');
+	assert.equal(byName['send-mail.worker-1.worker.txt'].shows, 'send-mail.worker: the worker mailed the receipt');
+	const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+	assert.deepEqual(
+		p.attach.find((a) => a.name === 'summary.md'),
+		{
+			name: 'summary.md',
+			upload: 'APP-1-run-1-summary.md',
+			step: null,
+			shows: 'the QA summary',
+			bytes: p.attach.find((a) => a.name === 'summary.md').bytes,
+			type: 'summary',
+			case: null,
+		},
+	);
+	assert.ok(p.attach.every((a) => a.upload && a.shows));
+});
+
+test('the summary lists each upload name with what it shows', () => {
+	const f = finished();
+	const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+	const text = fs.readFileSync(path.join(f.root, p.summary), 'utf8');
+	assert.match(
+		text,
+		/Files\n- APP-1-run-1-login-1\.png: login: the login screen shows\n- APP-1-run-1-send-mail\.worker-1\.worker\.txt: send-mail\.worker: the worker mailed the receipt/,
+	);
+});
+
+test('key hunks skip a lockfile and a snapshot that are bigger than the code change', () => {
+	const f = finished();
+	fs.writeFileSync(path.join(f.root, 'package-lock.json'), Array.from({ length: 200 }, (_, i) => `"dep${i}": "1.0.${i}",`).join('\n'));
+	fs.mkdirSync(path.join(f.root, 'src/__snapshots__'), { recursive: true });
+	fs.writeFileSync(path.join(f.root, 'src/__snapshots__/view.test.js.snap'), Array.from({ length: 150 }, (_, i) => `line ${i}`).join('\n'));
+	fs.writeFileSync(path.join(f.root, 'yarn.lock'), Array.from({ length: 120 }, (_, i) => `y${i}`).join('\n'));
+	fs.writeFileSync(path.join(f.root, 'dist.min.js'), Array.from({ length: 120 }, (_, i) => `m${i}`).join('\n'));
+	g(f.root, 'add', '-A');
+	g(f.root, 'commit', '-qm', 'generated');
+	const d = diffDigest({ root: f.root, base: 'origin/develop' });
+	for (const file of ['package-lock.json', 'view.test.js.snap', 'yarn.lock', 'dist.min.js'])
+		assert.match(d.stat, new RegExp(file.replace(/\./g, '\\.')), `${file} stays in the stat`);
+	assert.match(d.hunks, /--- app\.js/);
+	assert.doesNotMatch(d.hunks, /package-lock|__snapshots__|yarn\.lock|min\.js/);
+	for (const glob of [
+		'**/*.lock',
+		'**/package-lock.json',
+		'**/yarn.lock',
+		'**/pnpm-lock.yaml',
+		'**/*.snap',
+		'**/__snapshots__/**',
+		'**/*.min.js',
+		'**/*.min.css',
+		'**/*.map',
+	])
+		assert.ok(KEY_HUNK_SKIP.includes(glob), glob);
+});
+
+test('the summary and evidence sections the tick writes from a plan pass the status scrub rule and fit the bound', () => {
+	const f = finished();
+	process.env.QA_ACCT_PASSWORD = 'Tr0ub4dor&3xyz';
+	fs.writeFileSync(path.join(f.root, '.dev-factory/env.json'), JSON.stringify({ secretEnv: ['QA_ACCT_PASSWORD'] }));
+	try {
+		const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+		const sections = {
+			summary: `PR https://github.com/o/r/pull/7: QA run ${f.run}, ${p.verdict}\n${fs.readFileSync(path.join(f.root, p.summary), 'utf8')}`,
+			evidence: p.attach.map((a) => `- ${a.upload}: ${a.shows}`).join('\n'),
+		};
+		assert.doesNotThrow(() => scrubSections(sections));
+		const next = updateStatus([], { key: 'APP-1', runId: '9', phase: 'ship done head=abc1234', sections, maxBody: 32767 });
+		assert.ok(next.body.length <= 32767);
+		assert.match(next.body, /APP-1-run-1-login-1\.png: login: the login screen shows/);
+		// an assertion that carried a secret is redacted in the shows line, so the section still passes
+		const m = JSON.parse(fs.readFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), 'utf8'));
+		m.cases[0].assertion = 'logged in with Tr0ub4dor&3xyz as jane.doe@example.com';
+		fs.writeFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), JSON.stringify(m));
+		const leaky = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+		const ev = leaky.attach.map((a) => `- ${a.upload}: ${a.shows}`).join('\n');
+		assert.doesNotMatch(ev, /Tr0ub4dor|jane\.doe/);
+		assert.doesNotThrow(() => scrubSections({ evidence: ev }));
+	} finally {
+		delete process.env.QA_ACCT_PASSWORD;
+	}
+});
+
+test('a shows line is redacted before it is cut, so a secret across the cut does not survive as a prefix', () => {
+	const f = finished();
+	const m = JSON.parse(fs.readFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), 'utf8'));
+	m.cases[0].assertion = `${'x'.repeat(270)} token sk_live_abcdefghijklmnop1234 end`;
+	fs.writeFileSync(path.join(f.root, `.dev-factory/qa/run-${f.run}.json`), JSON.stringify(m));
+	const p = plan({ root: f.root, run: f.run, base: 'origin/develop' });
+	const shows = p.attach.find((a) => a.name === 'login-1.png').shows;
+	assert.ok(shows.length <= 300, String(shows.length));
+	assert.doesNotMatch(shows, /sk_live|abcdefghij/);
+	const text = fs.readFileSync(path.join(f.root, p.summary), 'utf8');
+	assert.doesNotMatch(text, /sk_live|abcdefghij/);
 });

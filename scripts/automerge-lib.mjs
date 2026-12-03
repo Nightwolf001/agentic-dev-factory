@@ -8,9 +8,11 @@
 //   ready    eligible, but still a draft: mark it ready for review first
 //   merge    eligible and ready: merge it at exactly this commit
 //
-// Stacked PRs and PRs with a "Decisions made without a person" section are never refused for that; they produce `notes`, and a
-// stacked PR waits until its blocker PR is merged and it has been retargeted onto the branch the blocker merged into (the
-// caller passes the blocker as `blocker: { pr, state, base? }`, base being the branch the blocker's PR targets).
+// A stacked PR is never refused for that; it produces a note, and waits until its blocker PR is merged and it has been retargeted
+// onto the branch the blocker merged into (the caller passes the blocker as `blocker: { pr, state, base? }`, base being the
+// branch the blocker's PR targets). A PR that carries decisions an agent made without a person (a "Decisions made without a
+// person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
+// `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge.
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -58,6 +60,9 @@ export function decide(input = {}) {
 	const labelled = via === 'label';
 	const body = String(pr.body ?? '');
 	const stack = /stacked on PR #(\d+)/i.exec(body);
+	// the heading as markdown (## ...) or as a bold line (**...** or __...__)
+	const decided = /^\s*(?:#{1,6}\s*|\*\*\s*|__\s*)decisions made without a person\b/im.test(body) || Number(input.decisions) > 0;
+	const allowDecisions = cfg.autoMerge.allowDecisions === true;
 
 	const refused = [];
 	if (lines === 0) refused.push('no changed lines');
@@ -71,6 +76,7 @@ export function decide(input = {}) {
 	if (have.has(norm(cfg.tasks?.blockedLabel)) || have.has(norm(cfg.tasks?.questionLabel))) refused.push('the task is parked');
 	if (pr.mergeStateStatus === 'DIRTY') refused.push('the branch has conflicts');
 	if (pr.isDraft && readiedHead && readiedHead === pr.headRefOid) refused.push('it was made a draft again by a person');
+	if (decided && !allowDecisions) refused.push('carries decisions made without a person (autoMerge.allowDecisions is off)');
 	if (refused.length > 0) return result('refused', via, refused);
 
 	const waiting = [];
@@ -100,7 +106,7 @@ export function decide(input = {}) {
 
 	const notes = [];
 	if (stack) notes.push(`stacked on PR #${stack[1]}`);
-	if (/^#{1,6}\s*decisions made without a person\b/im.test(body)) notes.push('carries decisions made without a person');
+	if (decided) notes.push('carries decisions made without a person');
 	if (labelled && lines > bound) notes.push(`labelled task, ${lines} changed lines`);
 	return result(pr.isDraft ? 'ready' : 'merge', via, [], notes);
 }

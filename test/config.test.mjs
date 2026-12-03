@@ -801,14 +801,19 @@ test('write-from-env reports a file it wrote on stdout even when another one was
 	assert.doesNotMatch(r.stderr, /wrote/);
 });
 
-test('autoMerge defaults to off, the auto-merge label, the small bucket and squash', () => {
+test('autoMerge defaults to off, the auto-merge label, the small bucket and squash, and refuses decisions', () => {
 	const c = load();
-	assert.deepEqual(c.autoMerge, { enabled: false, label: 'auto-merge', maxSize: 'small', method: 'squash' });
+	assert.deepEqual(c.autoMerge, { enabled: false, label: 'auto-merge', maxSize: 'small', method: 'squash', allowDecisions: false });
 	assert.deepEqual(validate(c), []);
 });
 
 test('autoMerge settings are validated', () => {
 	assert.ok(withSetting('autoMerge.enabled', 'yes').some((p) => /autoMerge\.enabled must be true or false/.test(p)));
+	for (const bad of ['yes', 'true', 1, null])
+		assert.ok(
+			withSetting('autoMerge.allowDecisions', bad).some((p) => /autoMerge\.allowDecisions must be true or false/.test(p)),
+			String(bad),
+		);
 	assert.ok(withSetting('autoMerge.method', 'fast-forward').some((p) => /autoMerge\.method must be one of squash, merge, rebase/.test(p)));
 	assert.ok(withSetting('autoMerge.maxSize', 'huge').some((p) => /autoMerge\.maxSize must name a pr\.sizeLabels bucket/.test(p)));
 	assert.ok(

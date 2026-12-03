@@ -460,6 +460,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"autoMerge.allowDecisions": {
+			"group": "Git and pull requests",
+			"title": "Auto-merge PRs that carry agent decisions",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
 		"environment.type": {
 			"group": "Environment",
 			"title": "Environment type",
