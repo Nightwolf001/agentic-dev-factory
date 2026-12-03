@@ -63,6 +63,21 @@ if [ -z "$MODEL" ] || [ -z "$EFFORT" ]; then
 fi
 git fetch origin "$(node "$DIR/scripts/worktree.mjs" default-branch)" --quiet >> "$LOG" 2>&1 || true
 
+# the merged-only clean-up and the disk check, on every pass: the worktrees whose PR is merged go first (cleanup.mergedWorktrees),
+# then the free space on the volume of the worktree folder is read against cleanup.minFreeGb. Below it, the pass finishes what is in
+# flight and claims no new task. A check that cannot run, or a space that cannot be read, never stops a pass.
+DISK_LOW=0
+disk="$(node "$DIR/scripts/cleanup.mjs" --disk --repo "$REPO" 2>> "$LOG")"
+printf '%s\n' "$disk" >> "$LOG"
+disk_state="$(DISK_JSON="$disk" node -e 'try { const d = JSON.parse(process.env.DISK_JSON); process.stdout.write(d.freeGb == null ? "unknown" : d.low === true ? `low ${d.freeGb} ${d.minFreeGb}` : "ok") } catch { process.stdout.write("unknown") }' 2>/dev/null)"
+case "$disk_state" in
+  low\ *)
+    DISK_LOW=1
+    set -- $disk_state
+    echo "$(date -u +%FT%TZ) disk: $2 GB free, below cleanup.minFreeGb $3: no new task this pass" >> "$LOG" ;;
+  unknown) echo "$(date -u +%FT%TZ) disk: free space unknown, the pass goes on" >> "$LOG" ;;
+esac
+
 # cheap preflight: a session starts only when the check says there is work, so a tracker or gh failure costs nothing
 . "$DIR/scripts/preflight.sh"
 if [ "${DF_PREFLIGHT:-on}" != off ]; then
@@ -92,6 +107,8 @@ if ! df_usage_gate "$STATE" "$LOG"; then
   echo "$(date -u +%FT%TZ) pass end: deferred" >> "$LOG"
   exit 0
 fi
+# a disk below cleanup.minFreeGb: no new slots, and the session is told why (DF_DISK_LOW), so its result line says so
+if [ "$DISK_LOW" = 1 ]; then DF_USAGE_SLOTS=0; DF_DISK_LOW=1; export DF_USAGE_SLOTS DF_DISK_LOW; fi
 USAGE_START=""
 if [ "$DF_USAGE_ON" = 1 ]; then USAGE_START="$(df_usage_read)"; df_usage_refresher "$LOG"; fi
 
@@ -109,6 +126,18 @@ mkdir -p "$STATE/passes"
 STREAM="$STATE/passes/$STARTED.jsonl"
 : > "$STREAM"
 df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
+# the builder's auto-compact window (models.builderContextWindow): Claude Code sets one per session or per fixed agent definition,
+# never per Agent-tool call, so it is the pass session's window and every agent the pass dispatches inherits it. null: Claude Code's own.
+# The flag is asked about once per pass: an older claude without it would refuse the whole session, so the pass then goes on
+# without it. CLAUDE_CODE_AUTO_COMPACT_WINDOW, when set, wins over the flag (Claude Code's own precedence), and the log says so.
+WINDOW_ARGS=()
+WINDOW="$(df_setting models.builderContextWindow "")"
+if [ -n "$WINDOW" ]; then
+  if df_autocompact_supported; then WINDOW_ARGS=(--autocompact "$WINDOW")
+  else echo "$(date -u +%FT%TZ) this claude has no --autocompact: models.builderContextWindow $WINDOW is not applied (update Claude Code)" >> "$LOG"; fi
+  [ -n "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" ] &&
+    echo "$(date -u +%FT%TZ) CLAUDE_CODE_AUTO_COMPACT_WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW is set and overrides models.builderContextWindow" >> "$LOG"
+fi
 claude -p "/dev-factory:tick" \
   --plugin-dir "$DIR" \
   ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
@@ -116,6 +145,7 @@ claude -p "/dev-factory:tick" \
   --permission-prompts none \
   --model "$MODEL" \
   --effort "$EFFORT" \
+  ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} \
   --max-budget-usd "$BUDGET" \
   --output-format stream-json --verbose \
   --no-session-persistence > "$STREAM" 2>> "$LOG"

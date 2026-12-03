@@ -452,8 +452,12 @@ function modelProblems(config, env, ls) {
 		const source = sourceFrom(ls, dotted, { DF_CONFIG: env.DF_CONFIG });
 		return source === 'default' ? ' (default)' : ` (${source})`;
 	};
-	const known = [...MODEL_KEYS, 'effort', 'efforts'];
+	const known = [...MODEL_KEYS, 'effort', 'efforts', 'builderContextWindow'];
 	for (const k of Object.keys(models)) if (!known.includes(k)) problems.push(`models.${k} is not a setting (models takes ${known.join(', ')})`);
+	// the auto-compact window the pass session starts with (claude --autocompact); Claude Code takes 100000 tokens or more
+	const win = models.builderContextWindow;
+	if (win != null && !(Number.isInteger(win) && win >= 100000))
+		problems.push(`models.builderContextWindow must be null or a whole number of tokens, 100000 or more (it is ${show(win)})`);
 	for (const k of MODEL_KEYS) {
 		const v = models[k];
 		if (v == null) continue; // a missing key is reported by the required list
@@ -693,6 +697,11 @@ export function validate(config, { env = process.env } = {}) {
 	const cports = dig(config, 'cleanup.ports');
 	if (cports !== undefined && !(Array.isArray(cports) && cports.every((p) => Number.isInteger(p) && p > 0 && p < 65536)))
 		problems.push('cleanup.ports must be a list of port numbers');
+	const minFree = dig(config, 'cleanup.minFreeGb');
+	if (minFree !== undefined && !(typeof minFree === 'number' && Number.isFinite(minFree) && minFree >= 0))
+		problems.push('cleanup.minFreeGb must be a number of GB, 0 or more (0 turns the disk check off)');
+	const mergedWt = dig(config, 'cleanup.mergedWorktrees');
+	if (mergedWt !== undefined && typeof mergedWt !== 'boolean') problems.push('cleanup.mergedWorktrees must be true or false');
 	const preCommit = dig(config, 'environment.preCommit');
 	if (preCommit != null && (typeof preCommit !== 'string' || !preCommit)) problems.push('environment.preCommit must be a command or null');
 	const type = dig(config, 'environment.type');

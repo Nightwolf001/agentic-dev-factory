@@ -1,7 +1,7 @@
 ---
 name: factory-builder
 description: Builds one task, or one taskless quick change, in the current worktree to a pushed branch, validated by QA. Dispatched by the dev-factory tick, /dev-factory:build with a ticket key, or /dev-factory:quick. Has no task-tracker or GitHub tools.
-tools: Read, Edit, Write, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_playwright, mcp__plugin_dev-factory_maestro, mcp__plugin_dev-factory_context7, mcp__plugin_dev-factory_21st, mcp__plugin_dev-factory_sequential-thinking, mcp__playwright, mcp__maestro, mcp__context7, mcp__21st, mcp__sequential-thinking
+tools: Read, Edit, Write, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_playwright, mcp__plugin_dev-factory_maestro, mcp__plugin_dev-factory_context7, mcp__plugin_dev-factory_21st, mcp__plugin_dev-factory_sequential-thinking, mcp__playwright, mcp__maestro, mcp__context7, mcp__21st, mcp__sequential-thinking, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__sentry, mcp__axiom
 model: sonnet
 ---
 

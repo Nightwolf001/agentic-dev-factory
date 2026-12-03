@@ -273,6 +273,12 @@
 			"type": "map",
 			"scopeHint": "user"
 		},
+		"models.builderContextWindow": {
+			"group": "Models",
+			"title": "Builder auto-compact window (tokens)",
+			"type": "number",
+			"scopeHint": "user"
+		},
 		"caps.maxOpenPrs": {
 			"group": "Caps and budgets",
 			"title": "Open factory PRs at once",
@@ -1032,6 +1038,18 @@
 			"group": "Runtime",
 			"title": "Extra ports a takeover frees",
 			"type": "list",
+			"scopeHint": "project"
+		},
+		"cleanup.minFreeGb": {
+			"group": "Runtime",
+			"title": "Free disk a pass needs before it claims (GB)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"cleanup.mergedWorktrees": {
+			"group": "Runtime",
+			"title": "Remove merged worktrees at the start of each pass",
+			"type": "boolean",
 			"scopeHint": "project"
 		}
 	}

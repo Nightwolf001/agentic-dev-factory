@@ -401,7 +401,12 @@ test('install --apply syncs the MCP servers after it writes the launcher, so a j
 	const jira = adds().find((l) => / -s user jira /.test(l));
 	assert.ok(jira, adds().join('\n'));
 	assert.ok(jira.includes(path.join(f.home, 'state/bin/dev-factory')), 'through the launcher install just wrote');
-	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.home, 'state/managed.json'), 'utf8')).mcp.user.sort(), ['jira', 'playwright']);
+	assert.deepEqual(
+		JSON.parse(fs.readFileSync(path.join(f.home, 'state/managed.json'), 'utf8'))
+			.mcp.user.map((r) => r.id)
+			.sort(),
+		['jira', 'playwright'],
+	);
 });
 
 test('install outside a repository is a machine-only setup: launcher, env file and plugins, no scheduler', () => {
@@ -460,7 +465,7 @@ case "$1 $2" in
   "plugin list") echo "superpowers@claude-plugins-official frontend-design@claude-plugins-official code-simplifier@claude-plugins-official dev-factory@dev-factory"; exit 0 ;;
   "plugin marketplace") exit 0 ;;
 esac
-case "$1" in --version) echo "9.9.9"; exit 0 ;; esac
+case "$1" in --version) echo "9.9.9"; exit 0 ;; --help) echo help >> "$HOME/help-calls"; cat "$HOME/claude-help" 2>/dev/null || echo "  --autocompact <auto|tokens>"; exit 0 ;; esac
 for a in "$@"; do
   if [ "$a" = "--input-format" ]; then
     read -r line
@@ -473,6 +478,7 @@ done
 printf '%s\\n' "$@" > "${path.join(f.home, 'claude-args')}"
 if [ "$1" = -p ]; then
   echo "\${DF_USAGE_SLOTS-unset}" > "$HOME/slots"
+  echo "\${DF_DISK_LOW-unset}" > "$HOME/disk-low"
   : > "$HOME/session-started"
   [ -f "$HOME/pass-sleep" ] && sleep "$(cat "$HOME/pass-sleep")"
 fi
@@ -523,6 +529,30 @@ test('a pass that ended with "tick: aborted" discards the frontier it was about 
 		.map((l) => JSON.parse(l));
 	assert.equal(runs.at(-1).subtype, 'success');
 	assert.equal(typeof runs.at(-1).wallMs, 'number');
+});
+
+// ---- the disk check at pass start ----
+
+test('a pass on a disk below cleanup.minFreeGb starts with no new slots and tells the session; enough space changes nothing', () => {
+	// the real free space of the test machine, against a threshold no disk meets and one every disk meets
+	const pass = (minFreeGb) => {
+		const f = passFixture(
+			{ result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0 skipped=0', is_error: false, subtype: 'success' },
+			{ config: { cleanup: { minFreeGb } } },
+		);
+		f.tick();
+		const read = (name) => fs.readFileSync(path.join(f.home, name), 'utf8').trim();
+		return { slots: read('slots'), low: read('disk-low'), log: fs.readFileSync(f.env.DF_LOG, 'utf8') };
+	};
+	const low = pass(1e9);
+	assert.equal(low.low, '1', low.log);
+	assert.equal(low.slots, '0');
+	assert.match(low.log, /disk: [\d.]+ GB free, below cleanup\.minFreeGb 1000000000: no new task this pass/);
+	assert.match(low.log, /"cleaned"/, 'the merged clean-up ran');
+	const fine = pass(0);
+	assert.equal(fine.low, 'unset', fine.log);
+	assert.notEqual(fine.slots, '0');
+	assert.match(fine.log, /"cleaned"/, 'the merged clean-up runs on every pass, not only on a low disk');
 });
 
 // ---- the pass starts from the generated MCP config ----
@@ -751,6 +781,40 @@ for (const script of ['tick', 'improve']) {
 		assert.equal(at('--model'), script === 'tick' ? 'opus[1m]' : 'sonnet', log);
 		assert.equal(at('--effort'), script === 'tick' ? 'max' : 'medium', log);
 	});
+
+	// Claude Code sets an auto-compact window per session (--autocompact) or per agent definition (a fixed autoCompactWindow), never
+	// per Agent-tool call, so models.builderContextWindow reaches the builder through the pass session it runs in.
+	if (script === 'tick')
+		test('tick.sh starts claude with --autocompact from models.builderContextWindow, and with none when it is null', () => {
+			const write = (models) =>
+				fs.writeFileSync(
+					path.join(f.repo, 'dev-factory.config.json'),
+					JSON.stringify({ tasks: { source: 'local' }, sources: { local: { dir: '.factory/tasks' } }, models }),
+				);
+			const f = passFixture(RESULT);
+			f.env.DF_LOG = path.join(f.home, 'tick.log');
+			write({});
+			let { args, log } = runPass(f, 'tick');
+			assert.equal(args[args.indexOf('--autocompact') + 1], '400000', log);
+			write({ builderContextWindow: 250000 });
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args[args.indexOf('--autocompact') + 1], '250000', log);
+			write({ builderContextWindow: null });
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args.includes('--autocompact'), false, 'null leaves the window to Claude Code');
+			// an older claude without the flag: the pass still starts, without it, and the log says why
+			write({});
+			fs.writeFileSync(path.join(f.home, 'claude-help'), '  --model <model>\n');
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args.includes('-p'), true, log);
+			assert.equal(args.includes('--autocompact'), false);
+			assert.match(log, /this claude has no --autocompact: models\.builderContextWindow 400000 is not applied/);
+			// the variable overrides the flag: the pass says so
+			fs.rmSync(path.join(f.home, 'claude-help'));
+			f.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '200000';
+			({ args, log } = runPass(f, 'tick'));
+			assert.match(log, /CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 is set and overrides models\.builderContextWindow/);
+		});
 
 	test(`${script}.sh refuses to start claude on an invalid model or effort and logs why`, () => {
 		const plugin = pluginWithoutDoctor();

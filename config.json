@@ -155,6 +155,7 @@
 		"improver": "sonnet",
 		"promoter": "sonnet",
 		"effort": "high",
+		"builderContextWindow": 400000,
 		"efforts": {
 			"debugger": "high",
 			"researcher": "low",
@@ -213,7 +214,9 @@
 		"trackerHosts": []
 	},
 	"cleanup": {
-		"ports": []
+		"ports": [],
+		"minFreeGb": 10,
+		"mergedWorktrees": true
 	},
 	"mobile": {
 		"appDir": null,
@@ -255,7 +258,7 @@
 	"telemetry": {
 		"maxRows": 200,
 		"maxWindowDays": 14,
-		"allowedRoles": [],
+		"allowedRoles": ["debugger"],
 		"scrubPatterns": []
 	},
 	"debug": {

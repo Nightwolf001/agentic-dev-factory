@@ -1,7 +1,7 @@
 ---
 name: factory-improver
 description: Implements one improvement to the dev-factory itself in its own worktree, test-first, and opens a draft PR for a person to review. Edits only the factory's own files and never the files that enforce the factory's own limits. Dispatched by /dev-factory:improve, never by a ticket run.
-tools: Read, Edit, Write, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_context7, mcp__context7
+tools: Read, Edit, Write, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_context7, mcp__context7, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__sentry, mcp__axiom
 model: sonnet
 ---
 

@@ -183,7 +183,10 @@ test('the main session and a non-factory agent are unaffected', () => {
 		assert.equal(push.status, 2);
 		assert.match(push.stderr, /the scheduler does not push/);
 		assert.equal(edit(env, repo, who, path.join(repo, 'notes.md')).status, 0);
-		assert.equal(mcp(env, repo, who).status, 0);
+		// telemetry inside a run is for the roles telemetry.allowedRoles lists, by default the debugger alone
+		const sentry = mcp(env, repo, who);
+		assert.equal(sentry.status, 2);
+		assert.match(sentry.stderr, /may not read telemetry \(telemetry\.allowedRoles: debugger\)/);
 		// the bind command is nothing special for them: the hook records nothing
 		bash(env, repo, who, bindCmd(one));
 		assert.deepEqual(listBindings(env), []);
@@ -253,6 +256,9 @@ test('a builder bound to a run with no role is judged by the builder limits', ()
 
 test('a hook that fails on a factory agent refuses rather than allows', () => {
 	const { repo, env, one } = fixture();
+	// every role may read here, so the fault in judging the call is what is reached
+	fs.mkdirSync(env.DF_STATE_DIR, { recursive: true });
+	fs.writeFileSync(path.join(env.DF_STATE_DIR, 'config.json'), JSON.stringify({ telemetry: { allowedRoles: [] } }));
 	const who = agent(BUILDER, 'f1');
 	assert.equal(bash(env, repo, who, bindCmd(one)).status, 0);
 	// tool inputs the hooks do not expect, which make them throw while judging

@@ -39,6 +39,14 @@ if [ "$gid" = " <>" ]; then bad "git user.name and user.email are not set: commi
 elif printf '%s' "$gid" | grep -qiE 'claude|anthropic'; then bad "git identity is an agent ($gid): set your own user.name and user.email"
 else ok "commits are made as $gid"; fi
 command -v claude >/dev/null && ok "claude $(claude --version 2>/dev/null | head -1)" || bad "claude not installed"
+# models.builderContextWindow reaches the pass through claude --autocompact, which an older Claude Code does not have
+window="$(df_setting models.builderContextWindow "")"
+if [ -n "$window" ] && command -v claude >/dev/null; then
+  if df_autocompact_supported; then ok "claude takes --autocompact (models.builderContextWindow $window)"
+  else warn "this claude has no --autocompact: models.builderContextWindow is not applied (update Claude Code)"; fi
+  [ -n "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" ] &&
+    warn "CLAUDE_CODE_AUTO_COMPACT_WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW is set and overrides models.builderContextWindow"
+fi
 # one retry: a scheduled pass that starts while the network is still waking would otherwise fail on a blip
 if gh auth status >/dev/null 2>&1 || { sleep "${DF_GH_RETRY_SECONDS:-2}"; gh auth status >/dev/null 2>&1; }; then ok "gh authenticated (pull requests)"; else bad "gh not authenticated (gh auth login)"; fi
 
