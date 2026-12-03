@@ -796,3 +796,18 @@ test('tick: with tasks.stackOnAnyPr a PR the factory only stacks on is a personâ
 	assert.match(line, /With `tasks\.stackOnAnyPr` on \(it needs `tasks\.unblockOnPr`\)/);
 	assert.match(line, /never push to it, retarget, fix or auto-merge it/);
 });
+
+test('tick runs the peer step only when review.peer.enabled is true and records a skip with the reason when the prompts are missing', () => {
+	const tick = read('tick.md');
+	const step = tick.split('\n').find((l) => l.trimStart().startsWith('2b. The peer step')) ?? '';
+	assert.match(step, /config\.mjs" get review\.peer\.enabled` prints `true`/);
+	assert.match(step, /off, skip this sub-step entirely/);
+	assert.match(step, /peer-lib\.mjs" prompts --worktree <worktree>/);
+	assert.match(step, /ok:false[^\n]*review skip --axis peer --head <HEAD> --reason "<reason>" --worktree <worktree>/);
+	assert.match(step, /`stage` \(`find`, then `verify`, then `recheck`\)/);
+	assert.match(step, /peer:find`, then `peer:verify`, then `review:peer`/);
+	assert.match(step, /Only confirmed Critical and High peer findings block/);
+	// build and quick run the review exactly as the tick does, so they carry the peer step with it
+	for (const f of ['build.md', 'quick.md']) assert.match(read(f), /review/i, f);
+	assert.match(read('build.md'), /exactly as `commands\/tick\.md` section 4 step 6 describes/);
+});

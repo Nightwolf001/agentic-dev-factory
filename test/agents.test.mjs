@@ -73,3 +73,17 @@ test('the researcher knows the criteria purpose and the criteria.md format, and 
 	assert.match(ship, /Assumed criterion:[^\n]*Decisions made without a person|Decisions made without a person[^\n]*Assumed criterion:/);
 	assert.match(ship, /tasks\.confirmLabel/);
 });
+
+test('the reviewer names the peer axis and its three stages, reads the stage prompt, and never records a skip', () => {
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/review/SKILL.md', import.meta.url), 'utf8');
+	assert.match(reviewer, /^description:[^\n]*peer step[^\n]*find, verify and recheck/m);
+	assert.match(reviewer, /Axis `peer`[^\n]*stage \(`find`, `verify` or `recheck`\)[^\n]*prompt file/);
+	assert.match(reviewer, /review run --worktree <worktree> --head <sha> -- <program> <args>/);
+	assert.match(reviewer, /the scheduler records the skip, you never do/);
+	assert.match(skill, /Only the recheck stage records the axis/);
+	assert.match(skill, /Only a confirmed Critical or High finding blocks/);
+	assert.match(skill, /Only the scheduler skips the step/);
+	for (const stage of ['find', 'verify', 'recheck'])
+		assert.ok(fs.statSync(new URL(`../skills/review/peer/${stage}.md`, import.meta.url)).size > 200, stage);
+});

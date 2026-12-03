@@ -24,6 +24,18 @@ Specialist steps run after step 2 only when the diff touches matching paths (`re
 | `infra`    | Workflows, Terraform, compose, devcontainers, process managers | Secrets never in the file or logs; pinned versions; health checks and restart behaviour; a change to a production pipeline is flagged for a person, not approved                                                                        |
 | `security` | Auth, secret and token code                                    | Authn and authz on every new path; token and secret handling and logging; input validation at the edge; no sensitive value in a test fixture                                                                                            |
 
+## The peer step (review.peer)
+
+When `review.peer.enabled` is on, one more step runs after every specialist step is clean, as three fresh reviewers in turn, each with its stage's prompt (`skills/review/peer/`, or the folder `review.peer.promptsFrom` names inside the repository):
+
+| Stage     | Does                                                                                                    | Ends on                                                    |
+| --------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `find`    | Lists candidate defects, each with the command that would show it                                       | `qa.mjs review stage --worktree <worktree> --stage find`   |
+| `verify`  | Runs each claim's command through `qa.mjs review run` and marks it `confirmed` only when a run shows it | `qa.mjs review stage --worktree <worktree> --stage verify` |
+| `recheck` | Re-reads each confirmed finding against the code and the run log, drops what the log does not support   | `qa.mjs review record --worktree <worktree> --axis peer`   |
+
+Three rules hold it together. Only the recheck stage records the axis. Only a confirmed Critical or High finding blocks, and a finding counts as confirmed only when it cites runs made through `qa.mjs review run` at the same commit: executing code settles a claim, reading does not. Only the scheduler skips the step (when the prompts cannot be read), with the reason; a reviewer never does. `qa.mjs review run` takes the program and its arguments as separate words and runs them without a shell, inside the worktree, under the reviewer's own shell rules, with a time limit, and logs each command, its exit code and a redacted tail of its output.
+
 Any new commit (a fix, a QA case change) invalidates both records: review starts again from step 1 at the new head. After the configured number of fix rounds (`caps.maxFixRounds`) a ticket that is still not clean is blocked for a person.
 
 ## Finding format
