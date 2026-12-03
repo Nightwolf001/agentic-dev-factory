@@ -523,6 +523,9 @@ export function writeRun(worktree, patch, env = process.env) {
 	if (typeof merged.key !== 'string' || !merged.key) throw new Error('run.json needs a key (the task key): none given and none in the file');
 	if (merged.role !== undefined && !ROLES.includes(merged.role))
 		throw new Error(`role must be one of ${ROLES.join(', ')} (got ${JSON.stringify(merged.role)})`);
+	// qaSince: when the scheduler took the run up again; bin/qa.mjs counts a repeated QA failure only in runs started after it
+	if (merged.qaSince !== undefined && (typeof merged.qaSince !== 'string' || !Number.isFinite(Date.parse(merged.qaSince))))
+		throw new Error(`qaSince must be an ISO 8601 time (got ${JSON.stringify(merged.qaSince)})`);
 	if (merged.decisions !== undefined) {
 		checkDecisions(merged.decisions);
 		// a pass that writes the earlier decisions with new ones (a claim taken up again) keeps each once, the first in place

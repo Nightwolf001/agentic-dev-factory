@@ -302,6 +302,9 @@ function repeatedFailures(root, key) {
 	const out = new Map();
 	const dir = stateDir(root);
 	if (!fs.existsSync(dir)) return out;
+	// a resume (the scheduler writes run.json qaSince when it takes the run up again, after a person cleared a block) starts the count
+	// again: the runs before it stay on record, and only later ones count
+	const since = Date.parse(runJson(root)?.qaSince);
 	for (const f of fs.readdirSync(dir).filter((name) => /^run-\d+\.json$/.test(name))) {
 		let m;
 		try {
@@ -310,6 +313,7 @@ function repeatedFailures(root, key) {
 			continue;
 		}
 		if (m?.key !== key || !Array.isArray(m.cases)) continue;
+		if (Number.isFinite(since) && !(Date.parse(m.startedAt) >= since)) continue;
 		const fps = new Set(
 			m.cases.filter((c) => c?.status === 'fail' && typeof c.fingerprint === 'string').map((c) => `${c.fingerprint} ${c.slug}`),
 		);

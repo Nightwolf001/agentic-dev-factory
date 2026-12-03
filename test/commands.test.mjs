@@ -828,3 +828,9 @@ test('the scheduler clears the run role before it records a peer skip', () => {
 		/run-context\.mjs write` with `role`, `axis` and `stage` null[^\n]*then `node "\$\{CLAUDE_PLUGIN_ROOT\}\/bin\/qa\.mjs" review skip/,
 	);
 });
+
+test('a resume writes qaSince, so a repeated QA failure a person cleared does not stop the resumed run', () => {
+	const tick = read('tick.md');
+	const resume = tick.split('\n').find((l) => l.startsWith('-   Worktree `<worktrees>/<KEY>` exists')) ?? '';
+	assert.match(resume, /`qaSince`/);
+});

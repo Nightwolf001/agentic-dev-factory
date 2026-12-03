@@ -2636,3 +2636,32 @@ test('qa.mjs review skip is refused while run.json names a role, in any word ord
 	assert.equal(ok.status, 0, ok.stderr);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`), 'utf8')).by, 'scheduler');
 });
+
+test('a resumed ticket starts its QA again: only runs started after run.json qaSince count toward a repeated failure', () => {
+	const root = makeRepo();
+	for (const n of [1, 2]) failingRun(root, `login answered 500 on port 300${n}`, n)();
+	assert.throws(failingRun(root, 'login answered 500 on port 3003', 3), /QA failure repeats/);
+	assert.throws(() => start({ root, key: 'APP-1', profile: 'web' }), /QA failure repeats/);
+	// a person unblocked it and the scheduler resumed the run, writing when
+	const run = path.join(root, '.dev-factory', 'run.json');
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', role: 'builder', qaSince: new Date(Date.now() + 5).toISOString() }));
+	const until = Date.now() + 10;
+	while (Date.now() < until);
+	const again = start({ root, key: 'APP-1', profile: 'web' });
+	assert.equal(again.run, 4, 'the old runs stay on record');
+	// it counts from there: two more of the same pass, a third is refused again
+	record({ root, run: again.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible', screenshot: png(root, 'arm4', 70) });
+	record({
+		root,
+		run: again.run,
+		caseSlug: 'login',
+		status: 'fail',
+		assertion: 'login answered 500 on port 3004',
+		screenshot: png(root, 'login4', 71),
+	});
+	failingRun(root, 'login answered 500 on port 3005', 5)();
+	assert.throws(failingRun(root, 'login answered 500 on port 3006', 6), /QA failure repeats: login failed the same way in 3 runs/);
+	// a qaSince that is not a time counts every run (the safe side)
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', qaSince: 'soon' }));
+	assert.throws(() => start({ root, key: 'APP-1', profile: 'web' }), /QA failure repeats: login failed the same way in [0-9]+ runs/);
+});

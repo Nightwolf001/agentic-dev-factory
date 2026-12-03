@@ -141,6 +141,18 @@ function clearMarkers(worktree) {
 			cleared.push(m);
 		}
 	}
+	// a block a person cleared: the run's QA failures count again from now (bin/qa.mjs reads qaSince), or the same repeated failure
+	// would refuse the first QA run of the resumed pass
+	if (cleared.includes('blocked.json')) {
+		const file = path.join(worktree, '.dev-factory', 'run.json');
+		try {
+			const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+			if (run && typeof run === 'object' && !Array.isArray(run))
+				fs.writeFileSync(file, JSON.stringify({ ...run, qaSince: new Date().toISOString() }, null, 2) + '\n');
+		} catch {
+			/* no run.json: nothing is counted yet */
+		}
+	}
 	return cleared;
 }
 

@@ -659,3 +659,11 @@ test('a decisions write keeps each decision once, the first in place', () => {
 	assert.equal(write(env, worktree, { decisions: [a, { ...a, why: 'other' }] }).status, 0);
 	assert.equal(readRun(worktree).decisions.length, 2);
 });
+
+import { writeRun } from '../scripts/run-context.mjs';
+test('run.json qaSince must be a time', () => {
+	const w = fs.mkdtempSync(path.join(os.tmpdir(), 'df-qasince-'));
+	assert.throws(() => writeRun(w, { key: 'APP-1', qaSince: 'soon' }), /qaSince must be an ISO 8601 time/);
+	writeRun(w, { key: 'APP-1', qaSince: '2026-12-03T10:00:00.000Z' });
+	assert.equal(JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8')).qaSince, '2026-12-03T10:00:00.000Z');
+});
