@@ -201,7 +201,7 @@ test('a block the stop gate wrote and a spent QA fix budget are factory blocks, 
 	const tick = read('tick.md');
 	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
 	const exclusions = section6.slice(0, section6.indexOf('settle it instead of blocking'));
-	for (const kind of ['the stop gate let the run go', 'QA fix budget spent']) {
+	for (const kind of ['the stop gate let the run go', 'QA fix budget spent', 'QA failure repeats']) {
 		assert.ok(exclusions.includes(kind), `${kind} is excluded from blocked.agentDecides`);
 		assert.match(section6, new RegExp(`${kind}[^\\n]*--kind factory|--kind factory[^\\n]*${kind}`), `${kind} is a factory block`);
 	}

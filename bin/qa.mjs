@@ -3,7 +3,8 @@
 // thing that turns that walk into a verdict, and it refuses anything that is not fresh evidence
 // for this run at this commit.
 //
-//   qa.mjs start   --key KEY --profile web|mobile|service   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts
+//   qa.mjs start   --key KEY --profile web|mobile|service   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts,
+//                                                        or once one failure (same case, same normalised assertion) is in 3 runs
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
@@ -282,6 +283,50 @@ function failedRunCount(root, key) {
 	return failed;
 }
 
+// A failing case's fingerprint: its slug and its assertion with what changes from run to run taken out (ids of 7 or more hex characters with
+// a digit in them, runs of digits such as ports and times, quotes, letter case and spacing), so the same failure seen again is recognised.
+export function failureFingerprint(slug, assertion) {
+	const normalised = String(assertion ?? '')
+		.toLowerCase()
+		.replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b/g, '#')
+		.replace(/\d+/g, '#')
+		.replace(/["'`]/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return createHash('sha256').update(`${slug}\n${normalised}`).digest('hex');
+}
+
+// How many runs of this ticket failed with each fingerprint. Only failures recorded with a fingerprint count: a run written before
+// fingerprints existed is left out, so an upgrade never stops a ticket on failures nobody counted then. -> Map<fingerprint, {slug, runs}>
+function repeatedFailures(root, key) {
+	const out = new Map();
+	const dir = stateDir(root);
+	if (!fs.existsSync(dir)) return out;
+	for (const f of fs.readdirSync(dir).filter((name) => /^run-\d+\.json$/.test(name))) {
+		let m;
+		try {
+			m = readJson(path.join(dir, f));
+		} catch {
+			continue;
+		}
+		if (m?.key !== key || !Array.isArray(m.cases)) continue;
+		const fps = new Set(
+			m.cases.filter((c) => c?.status === 'fail' && typeof c.fingerprint === 'string').map((c) => `${c.fingerprint} ${c.slug}`),
+		);
+		for (const both of fps) {
+			const [fp, slug] = both.split(' ');
+			const had = out.get(fp) ?? { slug, runs: 0 };
+			had.runs++;
+			out.set(fp, had);
+		}
+	}
+	return out;
+}
+
+export const MAX_SAME_FAILURE_RUNS = 3;
+const repeatsMessage = (slug, runs) =>
+	`QA failure repeats: ${slug} failed the same way in ${runs} runs; write .dev-factory/blocked.json with a reason starting "QA failure repeats" naming the case, the assertion and the evidence, and a decision saying what a person should look at (fixing the same thing again is not working)`;
+
 const SHIPPED_CONFIG = fileURLToPath(new URL('../config.json', import.meta.url));
 
 // caps.maxQaFixAttempts as start may use it: a non-negative integer. Anything else (-1 refused even the first walk, "five" turned the
@@ -311,6 +356,9 @@ export function start({ root, key, profile, maxFixAttempts = null }) {
 				4,
 			);
 	}
+	// the same failure, seen in three runs, is not fixed by a fourth: a person looks at it (independent of the fix budget above)
+	for (const { slug, runs } of repeatedFailures(root, key).values())
+		if (runs >= MAX_SAME_FAILURE_RUNS) throw new QaError(repeatsMessage(slug, runs), 4);
 	const dirty = dirtyFiles(root);
 	if (dirty.length) throw new QaError(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
 	ensureProjectDir(root); // the folder the cases are written in keeps itself out of git, whoever made it
@@ -548,7 +596,14 @@ export function record({
 	c.assertions = [...(Array.isArray(c.assertions) ? c.assertions : []), { step, assertion: assertion.trim(), at }];
 	c.assertion = assertion.trim();
 	c.recordedAt = at;
+	if (status === 'fail') c.fingerprint = failureFingerprint(caseSlug, c.assertion);
+	else delete c.fingerprint;
 	writeJson(manifestPath(root, run), m);
+	// stored first, refused after: the record is what the block names
+	if (status === 'fail') {
+		const seen = repeatedFailures(root, m.key).get(c.fingerprint);
+		if (seen && seen.runs >= MAX_SAME_FAILURE_RUNS) throw new QaError(repeatsMessage(caseSlug, seen.runs), 4);
+	}
 	return { case: c, evidence: added[0] ?? null, evidenceAdded: added.map((e) => ({ type: e.type, file: e.file })) };
 }
 

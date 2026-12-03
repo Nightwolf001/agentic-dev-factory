@@ -2439,3 +2439,100 @@ test('a carried record (made before a base merge) is checked under its own file 
 		new RegExp(`${before}-standards\\.json changed since it was recorded`),
 	);
 });
+
+// ---- a QA failure that repeats ----
+import { failureFingerprint } from '../bin/qa.mjs';
+
+test('two assertions that differ only in a port, a timestamp, a hex id, case, quotes and spacing share a fingerprint', () => {
+	const a = failureFingerprint('login', 'POST http://localhost:3001/api/login at 2026-12-03T10:15:02Z returned 500 for user "a1b2c3d4e5"');
+	const b = failureFingerprint('login', "post  http://LOCALHOST:4123/api/login at 2027-01-09T23:59:59Z returned 500 for user 'ffe0c19ab2'");
+	assert.equal(a, b);
+	assert.match(a, /^[0-9a-f]{64}$/);
+	assert.notEqual(failureFingerprint('login', 'the banner says welcome back'), failureFingerprint('login', 'the banner says goodbye now'));
+});
+
+test('the same assertion on another slug does not share a fingerprint', () => {
+	assert.notEqual(failureFingerprint('login', 'the banner is missing'), failureFingerprint('arm', 'the banner is missing'));
+});
+
+// one run of APP-1 that fails the login case with this assertion (the arm case passes)
+function failingRun(root, assertion, n) {
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible', screenshot: png(root, `arm${n}`, 40 + n) });
+	return () => record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion, screenshot: png(root, `login${n}`, 60 + n) });
+}
+
+test('the third identical failure is kept on record and exits 4, and start after it is refused with QA failure repeats', () => {
+	const root = makeRepo();
+	for (const [n, port] of [
+		[1, 3001],
+		[2, 3002],
+	]) {
+		const r = failingRun(root, `login answered 500 on port ${port}`, n)();
+		assert.match(r.case.fingerprint, /^[0-9a-f]{64}$/);
+	}
+	const third = failingRun(root, 'login answered 500 on port 3003', 3);
+	assert.throws(
+		third,
+		(e) =>
+			e instanceof QaError &&
+			e.code === 4 &&
+			/^QA failure repeats: login failed the same way in 3 runs; write \.dev-factory\/blocked\.json with a reason starting "QA failure repeats"/.test(
+				e.message,
+			),
+	);
+	const kept = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'qa', 'run-3.json'), 'utf8'));
+	assert.equal(kept.cases.find((c) => c.slug === 'login').status, 'fail', 'the result is stored before the refusal');
+	assert.throws(
+		() => start({ root, key: 'APP-1', profile: 'web' }),
+		(e) => e instanceof QaError && e.code === 4 && /QA failure repeats: login failed the same way in 3 runs/.test(e.message),
+	);
+	// another ticket in the same worktree is not held back by it
+	fs.mkdirSync(path.join(root, '.factory/qa/cases/APP-2'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.factory/qa/cases/APP-2/x.yaml'), 'appId: x\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'app-2 case');
+	assert.equal(start({ root, key: 'APP-2', profile: 'web' }).key, 'APP-2');
+});
+
+test('two identical failures and a different third do not trip it, and a failure fixed within its run does not count', () => {
+	const root = makeRepo();
+	failingRun(root, 'login answered 500 on port 3001', 1)();
+	failingRun(root, 'login answered 500 on port 3002', 2)();
+	const r = failingRun(root, 'the login form has no password field', 3)();
+	assert.equal(r.case.status, 'fail');
+	// a case recorded failed and then passed in the same run (a later step) keeps no fingerprint
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion: 'login shows a spinner and nothing else', screenshot: png(root, 'l4', 90) });
+	const fixed = record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'login screen visible now',
+		screenshot: png(root, 'l5', 91),
+		step: 2,
+	});
+	assert.equal(fixed.case.fingerprint, undefined);
+	assert.equal(start({ root, key: 'APP-1', profile: 'web' }).key, 'APP-1');
+});
+
+test('failures recorded before fingerprints existed are not counted (migration)', () => {
+	const root = makeRepo();
+	for (let n = 1; n <= 3; n++) {
+		const file = path.join(root, '.dev-factory', 'qa', `run-${n}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				run: n,
+				key: 'APP-1',
+				head: head(root),
+				cases: [{ slug: 'login', status: 'fail', assertion: 'login answered 500' }],
+				evidence: [],
+				verdict: null,
+			}),
+		);
+	}
+	assert.equal(start({ root, key: 'APP-1', profile: 'web' }).run, 4);
+});
