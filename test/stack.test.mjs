@@ -856,3 +856,109 @@ test('pushRebased refuses a protected branch and a missing lease', () => {
 	sh(w, 'checkout', '-q', '-B', 'staging');
 	assert.throws(() => pushRebased({ repo: w, lease: 'abc', also: ['staging'] }), /protected/);
 });
+
+// ---- stack.mjs retarget: rebase, push with a lease, then point the PR at where the blocker merged
+const NOTE = stackNote({ number: 5, branch: 'task/a' });
+function fakeGh({ dependent = {}, blocker = {} } = {}) {
+	const calls = [];
+	const run = (argv) => {
+		calls.push(argv.join(' '));
+		if (argv[0] === 'pr' && argv[1] === 'view' && argv[2] === '7')
+			return JSON.stringify({ headRefName: 'task/b', baseRefName: 'task/a', body: `work\n\n${NOTE}`, ...dependent });
+		if (argv[0] === 'pr' && argv[1] === 'view' && argv[2] === '5') return JSON.stringify({ state: 'MERGED', baseRefName: 'develop', ...blocker });
+		if (argv[0] === 'pr' && argv[1] === 'edit') return '';
+		throw new Error(`unexpected gh call: ${argv.join(' ')}`);
+	};
+	return { run, calls };
+}
+
+test('retarget rebases onto the merged-into branch, pushes with a lease, then retargets the PR', async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, 0);
+	assert.deepEqual(r.out, { status: 'rebased', pushed: true, retargeted: true });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+	assert.equal(sh(origin, 'rev-parse', 'task/b~1'), sh(origin, 'rev-parse', 'develop'), 'the branch sits on develop, not on the dead branch');
+	assert.equal(g.calls.at(-1), 'pr edit 7 --base develop', 'the PR moves last, after the push');
+	// GitHub already moved the base: nothing more to do
+	const moved = fakeGh({ dependent: { baseRefName: 'develop' }, blocker: { headRefOid: blockerHead } });
+	const again = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: moved.run });
+	assert.deepEqual(again.out, { status: 'current', pushed: false, retargeted: false });
+});
+
+test("retarget fetches the blocker's last head from refs/pull when the worktree does not have it", async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, dir } = squashed();
+	// the blocker gained a commit the dependent never saw, then merged; GitHub keeps it under refs/pull/5/head
+	const other = path.join(dir, 'late');
+	execFileSync('git', ['clone', '-q', origin, other], { stdio: 'ignore' });
+	configured(other);
+	sh(other, 'checkout', '-q', '-b', 'late', 'origin/develop');
+	fs.writeFileSync(path.join(other, 'late.txt'), 'late\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'late');
+	const lateHead = sh(other, 'rev-parse', 'HEAD');
+	sh(other, 'push', '-q', 'origin', 'HEAD:refs/pull/5/head');
+	assert.throws(() => sh(w, 'cat-file', '-e', `${lateHead}^{commit}`));
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: fakeGh({ blocker: { headRefOid: lateHead } }).run });
+	assert.equal(r.code, 0, JSON.stringify(r.out));
+	assert.equal(sh(w, 'cat-file', '-t', lateHead), 'commit');
+});
+
+test('retarget on a conflict aborts, points the PR at the live base and exits 4 without pushing', async () => {
+	const { retargetFlow, CONFLICT } = await import('../scripts/stack.mjs');
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('base.txt', 'one\nDEPENDENT\nthree\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	sh(w, 'checkout', '-q', 'develop');
+	write('base.txt', 'one\nTRUNK\nthree\n');
+	commit('trunk change');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, CONFLICT);
+	assert.deepEqual(r.out, { status: 'conflict', files: ['base.txt'], retargeted: true });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip, 'nothing pushed');
+	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+test('retarget exits 5 and leaves the PR on its old base when the push fails', async () => {
+	const { retargetFlow, PUSH_FAILED } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	sh(w, 'remote', 'set-url', '--push', 'origin', path.join(os.tmpdir(), 'df-no-such-origin.git'));
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, PUSH_FAILED, JSON.stringify(r.out));
+	assert.equal(r.out.pushed, false);
+	assert.ok(r.out.error);
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip);
+	assert.ok(!g.calls.some((c) => c.startsWith('pr edit')), 'the PR is not retargeted');
+});
+
+test('retarget refuses, before changing anything, a blocker that did not merge or merged elsewhere, and a PR without the note', async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	const head = sh(w, 'rev-parse', 'HEAD');
+	const go =
+		(g, cfg = {}) =>
+		() =>
+			retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg, gh: g.run });
+	assert.throws(go(fakeGh({ blocker: { state: 'OPEN', headRefOid: blockerHead } })), /not merged/);
+	assert.throws(go(fakeGh({ blocker: { baseRefName: 'main', headRefOid: blockerHead } })), /merged into main, not develop/);
+	assert.throws(go(fakeGh({ dependent: { body: 'no note' }, blocker: { headRefOid: blockerHead } })), /carries no stack note/);
+	assert.throws(go(fakeGh(), { git: { baseBranch: 'task/b' } }), /protected/);
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), head);
+});
