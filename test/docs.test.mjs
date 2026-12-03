@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { COMMANDS } from '../scripts/cli.mjs';
 import { anchors } from './patterns.mjs';
+import { readReference, referenceTopics } from './reference.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 // Design and plan documents describe commands before they exist, so they are not held to the real command list.
@@ -35,7 +36,7 @@ test('every `dev-factory <x>` command the documentation shows is a real subcomma
 
 test('the commands the README and the reference present in code blocks run a real subcommand', () => {
 	const known = new Set([...Object.keys(COMMANDS), 'path']);
-	const readme = text('README.md') + '\n' + text('docs/reference.md');
+	const readme = text('README.md') + '\n' + readReference();
 	const bad = [];
 	for (const block of readme.match(/^```(?:bash|sh|shell|zsh|console)?[ \t]*\n[\s\S]*?^```[ \t]*$/gm) ?? [])
 		for (const line of block.split('\n')) {
@@ -98,7 +99,7 @@ test('the README names every script a command or skill tells an agent to run, an
 
 test('the reference lists the models and efforts config.mjs accepts', async () => {
 	const { AGENT_MODELS, EFFORTS, SESSION_ALIASES, LONG_CONTEXT_ALIASES } = await import('../scripts/config.mjs');
-	const ref = text('docs/reference.md');
+	const ref = readReference('settings');
 	const line = (label) => ref.split('\n').find((l) => l.includes(label)) ?? '';
 	// the list is the line's first sentence; the rest explains it
 	const listed = (l) => [...l.split('. ')[0].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
@@ -108,9 +109,23 @@ test('the reference lists the models and efforts config.mjs accepts', async () =
 });
 
 test('reference.md says where usage.json lives and to turn usage off for cloud and API-key runs', () => {
-	const ref = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	const ref = readReference('settings');
 	assert.match(ref, /`usage\.json` lives in the machine folder/);
 	assert.match(ref, /API key or in a cloud environment[^\n]*no rate limits[^\n]*`usage\.enabled: false`/);
 	assert.match(ref, /errs low/);
 	assert.doesNotMatch(ref, /it errs high/);
+});
+
+// An agent loads the one topic it needs, so the reference is an index plus a file per topic: every topic file is linked from the
+// index with a one-line summary, and each points back to it.
+test('docs/reference.md is the index of docs/reference/, and every topic file is linked from it', () => {
+	const linked = referenceTopics();
+	const files = fs
+		.readdirSync(path.join(ROOT, 'docs/reference'))
+		.filter((f) => f.endsWith('.md'))
+		.map((f) => `docs/reference/${f}`);
+	assert.deepEqual([...linked].sort(), files.sort());
+	assert.ok(linked.length >= 10, 'one file per topic');
+	for (const f of files) assert.match(text(f), /^# dev-factory reference: .+\n\nPart of the \[dev-factory reference\]\(\.\.\/reference\.md\)\./, f);
+	assert.ok(text('docs/reference.md').split('\n').length <= 60, 'the index stays an index');
 });

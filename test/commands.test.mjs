@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { readReference } from './reference.mjs';
 
 const read = (f) => fs.readFileSync(new URL(`../commands/${f}`, import.meta.url), 'utf8');
 const FILES = ['build.md', 'quick.md', 'tick.md'];
@@ -129,11 +130,12 @@ test('the tick runs auto-merge only when it is on, and the reference documents t
 	assert.ok(tick.includes('scripts/automerge.mjs" run'), 'the tick runs the auto-merge script');
 	assert.ok(tick.includes('get autoMerge.enabled'), 'the tick reads the master switch first');
 	const config = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8'));
-	const reference = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
-	assert.match(reference, /^### Auto-merge$/m);
+	const reference = readReference();
+	const stacking = readReference('stacking');
+	assert.match(stacking, /^## Auto-merge$/m);
 	// the section only, up to the next heading of its level, so a mention elsewhere does not count
-	const from = reference.indexOf('\n### Auto-merge\n');
-	const section = reference.slice(from + 1, reference.indexOf('\n### ', from + 1) === -1 ? undefined : reference.indexOf('\n### ', from + 1));
+	const from = stacking.indexOf('\n## Auto-merge\n');
+	const section = stacking.slice(from + 1, stacking.indexOf('\n## ', from + 1) === -1 ? undefined : stacking.indexOf('\n## ', from + 1));
 	for (const key of Object.keys(config.autoMerge)) {
 		assert.ok(section.includes(`autoMerge.${key}`), `the Auto-merge section names autoMerge.${key}`);
 		assert.match(reference, new RegExp(`^\\|\\s*\`autoMerge\\.${key}\`\\s*\\|`, 'm'), `the Pull requests table has a row for autoMerge.${key}`);
@@ -163,7 +165,7 @@ test('the auto-merge step passes labels in a file and nothing taken from a comme
 	assert.doesNotMatch(bullet, /--readied-head|--labels </);
 	assert.match(bullet, /blocker/i, 'the stacked wait is described');
 	assert.match(bullet, /Never run `gh pr merge` or `gh pr ready` yourself/);
-	const reference = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	const reference = readReference();
 	for (const text of [tick, reference]) assert.doesNotMatch(text, /--readied-head|automerge\.mjs" run [^\n]*--labels </);
 	assert.match(reference, /--labels-file <file>/);
 });
@@ -310,13 +312,14 @@ test('the tick composes a question with real mentions for an MCP server that tak
 	assert.match(line, /MCP server whose comment tool takes HTML/);
 	assert.doesNotMatch(line, /accepts only|takes only|only accepts|only takes/i, 'no claim about what a named product accepts');
 	assert.match(fs.readFileSync(new URL('../skills/task-source/jira.md', import.meta.url), 'utf8'), /compose --format html/);
-	assert.match(fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8'), /compose --format html/);
+	assert.match(readReference(), /compose --format html/);
 });
 
 // Whether the tracker's server turns a mention element into a real mention is the server's doing, so no document says it always does.
 test('no document claims a mention element always notifies', () => {
-	for (const f of ['commands/tick.md', 'skills/task-source/jira.md', 'docs/reference.md', 'scripts/comment-lib.mjs'])
+	for (const f of ['commands/tick.md', 'skills/task-source/jira.md', 'scripts/comment-lib.mjs'])
 		assert.doesNotMatch(fs.readFileSync(new URL(`../${f}`, import.meta.url), 'utf8'), /mention element always notifies/i, f);
+	assert.doesNotMatch(readReference(), /mention element always notifies/i, 'the reference');
 	assert.ok(
 		fs
 			.readFileSync(new URL('../skills/task-source/jira.md', import.meta.url), 'utf8')
@@ -338,7 +341,7 @@ test('the tick asks ports-mode.mjs for the ports of every task, web or device, a
 	assert.match(step, /--device/, 'mobile keeps --device');
 	assert.match(step, /no fallback/, 'a failed direct start has no fallback');
 	assert.match(step, /exit 1, for example because the address did not answer/, 'the cause is worded neutrally');
-	assert.match(step, /Environments section of `docs\/reference\.md`/, 'points at what is not settled');
+	assert.match(step, /Environments section of `docs\/reference\/environments\.md`/, 'points at what is not settled');
 	for (const f of ['build.md', 'quick.md']) assert.match(read(f), /scripts\/ports-mode\.mjs/, `${f} asks the same script`);
 });
 

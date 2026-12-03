@@ -1,0 +1,12 @@
+# APP-7, criterion 2: the Favourites tab lists the items a member saved, newest first.
+# A Maestro flow: the assertions are the app's own testIDs.
+appId: ${MAESTRO_APP_ID}
+---
+- launchApp
+- tapOn:
+    id: tab-favourites
+- assertVisible:
+    id: favourites-list
+- assertVisible:
+    id: favourites-item-0
+- takeScreenshot: favourites-tab

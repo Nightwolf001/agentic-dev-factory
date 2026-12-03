@@ -1,0 +1,25 @@
+{
+	"models": {
+		"orchestrator": "sonnet",
+		"builder": "opus",
+		"reviewer": "sonnet",
+		"debugger": "opus",
+		"researcher": "haiku",
+		"improver": "sonnet",
+		"promoter": "sonnet",
+		"effort": "high",
+		"efforts": { "debugger": "xhigh", "researcher": "low", "improver": "high" },
+		"builderContextWindow": 400000
+	},
+	"usage": {
+		"enabled": true,
+		"factoryShare": 70,
+		"mode": "even",
+		"pollMinutes": 3,
+		"taskEstimatePct": 8,
+		"taskEstimateWeekPct": 1.5
+	},
+	"runtime": { "mode": "auto", "scheduler": "launchd" },
+	"alerts": { "notify": true },
+	"mcp": { "servers": { "context7": true } }
+}

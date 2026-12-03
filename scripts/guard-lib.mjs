@@ -886,7 +886,7 @@ const PS_WHY =
 // Attaching to a running process reads its memory: a JVM's (Maestro's, during a sign-in) through jcmd, jmap or jinfo, any process's
 // through a debugger given a pid. The QA account values are in the memory of the sign-in while it runs, so a run attaches to nothing.
 // `adb logcat` stays allowed: it reads the device's log, and what the app under test writes there is the app's own (see the residual
-// risks in docs/reference.md).
+// risks under QA accounts in docs/reference/environments.md).
 const ATTACH_WHY =
 	'attaching to a running process (jcmd, jmap, jinfo, lldb -p, gdb -p) reads its memory, which holds the QA account values during a sign-in; a run attaches to nothing';
 function denyAttach(inv) {

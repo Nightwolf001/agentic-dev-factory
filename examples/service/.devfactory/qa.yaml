@@ -1,0 +1,10 @@
+# QA profile of a service with no screen. Its cases are a request and what it answers (`<slug>.api.md`) or a job and what
+# it did (`<slug>.worker.md`); the evidence is a probe (`qa.mjs probe`) or the worker's own output.
+service:
+  runner: probe
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"
+    - "test/**"
+    - "openapi/examples/**"

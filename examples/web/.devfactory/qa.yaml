@@ -1,0 +1,20 @@
+# QA profiles of a web app walked in a browser. This file replaces the plugin's default profiles, so it lists every profile
+# the repository uses. uiGlobs decide whether a diff needs a walk; noBehaviourGlobs are the only files `qa.mjs mark-na` accepts.
+web:
+  runner: playwright
+  baseUrl: http://localhost:3000
+  uiGlobs:
+    - "src/**/*.tsx"
+    - "src/**/*.css"
+    - "public/**"
+  nonUiGlobs:
+    - "**/*.md"
+    - "**/*.test.*"
+    - "e2e/**"
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.test.*"
+    - "e2e/**"
+    - ".prettierrc*"
+  expectedProcesses: []

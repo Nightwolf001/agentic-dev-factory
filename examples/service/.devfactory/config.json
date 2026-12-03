@@ -1,0 +1,77 @@
+{
+	"tasks": {
+		"source": "local",
+		"bugTypes": ["bug", "incident"],
+		"unblockOnPr": true,
+		"stackOnAnyPr": false
+	},
+	"sources": {
+		"local": {
+			"dir": ".factory/tasks",
+			"keyPrefix": "SVC",
+			"states": {
+				"ready": ["ready"],
+				"inProgress": "in-progress",
+				"inReview": "in-review",
+				"reviewed": "reviewed",
+				"done": ["done"]
+			}
+		}
+	},
+	"git": { "baseBranch": "develop" },
+	"pr": {
+		"reviewedOnMergeInto": "develop",
+		"doneOnMergeInto": "main",
+		"sharedBranches": ["staging"]
+	},
+	"blocked": {
+		"agentDecides": true,
+		"publishPartial": true,
+		"partialLabel": "factory-wip"
+	},
+	"caps": {
+		"breakerThreshold": 2,
+		"breakerWindowHours": 6,
+		"stallMinutes": 90,
+		"maxBudgetUsd": 30,
+		"maxResumes": 2,
+		"maxDecisions": 1,
+		"frontierRepeatHours": 6,
+		"maxStackDepth": 3,
+		"maxStackedPrs": 6
+	},
+	"environment": { "type": "none" },
+	"environments": {
+		"dev": { "source": "local", "sentry": null, "axiomDatasets": [] },
+		"staging": {
+			"sentry": { "org": "your-org", "environment": "staging", "projects": ["api"] },
+			"axiomDatasets": ["api-staging"],
+			"remote": { "url": "https://staging.example.com", "accounts": ["staging-operator"], "defaultAccount": "staging-operator" }
+		}
+	},
+	"qa": {
+		"accounts": [
+			{
+				"name": "staging-operator",
+				"env": "staging",
+				"role": "operator",
+				"userVar": "QA_STAGING_OPERATOR_USER",
+				"passwordVar": "QA_STAGING_OPERATOR_PASSWORD"
+			}
+		]
+	},
+	"telemetry": {
+		"maxRows": 200,
+		"maxWindowDays": 14,
+		"allowedRoles": ["debugger"],
+		"scrubPatterns": ["acct_[0-9]{8}"]
+	},
+	"debug": { "maxDebugRounds": 2, "debugMinutes": 20 },
+	"validation": { "minHoursAfterMerge": 24 },
+	"report": {
+		"publish": "command",
+		"command": "node scripts/upload-report.mjs",
+		"commandEnv": ["REPORT_UPLOAD_TOKEN"]
+	},
+	"mcp": { "servers": { "sentry": true, "axiom": true } }
+}

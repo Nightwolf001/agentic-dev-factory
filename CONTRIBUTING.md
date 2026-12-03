@@ -7,7 +7,7 @@ This repository is the factory itself. Read `README.md` for what it does and `AG
 1. Branch off `main` (`feat/...` or `fix/...`). Never commit to `main`.
 2. Write the failing test first. A change to a guard, the config, the QA recorder, the stop gate or a task source needs a test in `test/`.
 3. Make it pass. Scripts must run on macOS bash 3.2 (no `mapfile`, no associative arrays) and on plain Node with no dependencies.
-4. Keep the docs in step. A new setting goes in `config.json`, `scripts/config.mjs`, `settings/options.json` and the table in `docs/reference.md`. A changed command or flow changes the README or the reference in the same commit.
+4. Keep the docs in step. A new setting goes in `config.json`, `scripts/config.mjs`, `settings/options.json`, the table in `docs/reference/settings.md` and one of the profiles under `examples/`. A changed command or flow changes the README or the reference in the same commit.
 5. Run the checks below. All must pass.
 6. Open a draft PR: what changed and why, how you verified it, and what you could not verify. Commits and PR text carry no agent attribution lines.
 
