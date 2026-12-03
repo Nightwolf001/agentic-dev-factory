@@ -115,6 +115,16 @@ export function remoteVars(config, envName, name = '') {
 	return { userVar: legacyVar(envName, acct, 'USER'), passwordVar: legacyVar(envName, acct, 'PASSWORD'), account: acct };
 }
 
+// The MAESTRO_ variables of the accounts a factory walk may use (not ci): what the Maestro server is started with, by reference.
+export const maestroVars = (config) =>
+	[
+		...new Set(
+			allAccounts(config)
+				.filter((a) => a.env !== 'ci')
+				.flatMap((a) => [a.userVar, a.passwordVar]),
+		),
+	].filter((v) => /^MAESTRO_[A-Z0-9_]+$/.test(v));
+
 // Every variable name an account uses, ci accounts included: what a factory run may not name in a command.
 export const accountVars = (config) => [...new Set(allAccounts(config).flatMap((a) => [a.userVar, a.passwordVar]))];
 

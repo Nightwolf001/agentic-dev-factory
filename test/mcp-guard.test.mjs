@@ -305,3 +305,66 @@ test('input that is not JSON is let through rather than blocking every tool', ()
 	const r = spawnSync(process.execPath, [ENTRY], { input: 'not json', encoding: 'utf8' });
 	assert.equal(r.status, 0);
 });
+
+// ---- Maestro sign-in: the password reaches a flow through the server's own environment, never through the run tool ----
+const M = 'mcp__plugin_dev-factory_maestro__';
+const FAKE_PW = 'fake-maestro-pw-1';
+const maestro = (tool, toolInput, extra = {}) => evaluateMcp({ toolName: M + tool, toolInput, config, secrets: [FAKE_PW], ...extra });
+
+test('a Maestro run whose env holds a known secret is refused, wherever it runs and whatever it is called', () => {
+	for (const name of ['mcp__plugin_dev-factory_maestro__run', 'mcp__maestro__run', 'mcp__maestro__run_on_cloud']) {
+		const v = evaluateMcp({
+			toolName: name,
+			toolInput: { device_id: 'D1', yaml: 'appId: x', env: { MAESTRO_QA_PASSWORD: FAKE_PW } },
+			config,
+			secrets: [FAKE_PW],
+		});
+		assert.equal(v.deny, true, name);
+		assert.match(v.reason, /MAESTRO_QA_PASSWORD/);
+		assert.doesNotMatch(v.reason, new RegExp(FAKE_PW), 'the refusal never quotes the value');
+	}
+	// the scrub rules: a value under a password key, a token, whatever the key
+	assert.equal(maestro('run', { env: { LOGIN_PASSWORD: 'another-pw-value' } }).deny, true);
+	assert.equal(maestro('run', { env: { AUTH: 'Bearer abcdefghijklmnopqrstu' } }).deny, true);
+	// an account's variable is never set through the tool, even to another value
+	assert.equal(maestro('run', { env: { QA_LOCAL_ADMIN_PASSWORD: 'x' } }, { accountVars: ['QA_LOCAL_ADMIN_PASSWORD'] }).deny, true);
+	// nor written into an inline flow
+	assert.equal(maestro('run', { yaml: `- inputText: "${FAKE_PW}"` }).deny, true);
+	// what a flow needs that is not a secret, and a flow that references the variable, are fine
+	assert.equal(
+		maestro('run', {
+			device_id: 'D1',
+			yaml: '- inputText: ${MAESTRO_QA_PASSWORD}',
+			env: { APP_ENV: 'staging', USERNAME_FIELD: 'qa-login-username' },
+		}).deny,
+		false,
+	);
+	assert.equal(maestro('run', { device_id: 'D1', yaml: 'appId: x' }).deny, false);
+	assert.equal(maestro('inspect_screen', { device_id: 'D1' }).deny, false);
+});
+
+test('the hook matcher sees the Maestro tools, and the hook refuses a run carrying an account password from the environment', () => {
+	const hooks = JSON.parse(fs.readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+	const matcher = new RegExp(`^(?:${hooks.hooks.PreToolUse.find((h) => /mcp-guard/.test(h.hooks[0].command)).matcher})$`);
+	for (const n of ['mcp__maestro__run', 'mcp__plugin_dev-factory_maestro__run_on_cloud']) assert.ok(matcher.test(n), n);
+	const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'df-wt-'));
+	fs.mkdirSync(path.join(wt, '.devfactory'));
+	fs.writeFileSync(
+		path.join(wt, '.devfactory/config.json'),
+		JSON.stringify({ qa: { accounts: [{ name: 'viewer', env: 'staging', userVar: 'MAESTRO_QA_USER', passwordVar: 'MAESTRO_QA_PASSWORD' }] } }),
+	);
+	// a plain-looking value that no pattern would catch: only knowing the secret refuses it
+	const env = { DF_CONFIG: path.join(wt, '.devfactory/config.json'), MAESTRO_QA_PASSWORD: 'plainword', MAESTRO_QA_USER: 'fake-user' };
+	const call = (value) =>
+		hook({ tool_name: 'mcp__maestro__run', tool_input: { device_id: 'D1', yaml: 'appId: x', env: { PIN: value } }, cwd: wt }, env);
+	const r = call('plainword');
+	assert.equal(r.status, 2, r.stderr);
+	assert.doesNotMatch(r.stderr, /plainword/);
+	assert.equal(call('1234-not-it').status, 0);
+});
+
+test('the qa skill never has the agent pass a password to the Maestro run tool', () => {
+	const skill = fs.readFileSync(new URL('../skills/qa/SKILL.md', import.meta.url), 'utf8');
+	assert.match(skill, /\$\{MAESTRO_QA_PASSWORD\}/, 'a flow references the variable');
+	assert.match(skill, /never .*`env`/i, 'and the run tool gets no password in env');
+});

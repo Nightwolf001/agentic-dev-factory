@@ -48,6 +48,7 @@ import {
 	userEnabled,
 	writePassConfig,
 } from './mcp-scope.mjs';
+import { maestroVars } from './qa-accounts.mjs';
 import { loadTrackerEnv, machineDir } from './state-env.mjs';
 
 // What callers have always imported from here, and the planning they now also get from here.
@@ -405,14 +406,16 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'sync') runSync({ dry: rest.includes('--dry-run'), root });
 		else if (cmd === 'write-config') {
 			if (!mainCheckout()) throw new Error('not inside a git repository');
+			const settings = load(undefined, { from: root });
 			const out = writePassConfig({
 				want: desired(ls(), cat),
+				maestroVars: maestroVars(settings),
 				cat,
 				env: process.env,
 				listing: claudeListing(),
 				legacyFile: file,
 				repo: root,
-				source: get('tasks.source', { config: load(undefined, { from: root }) }),
+				source: get('tasks.source', { config: settings }),
 			});
 			if (out.strict) console.log('--strict-mcp-config');
 			else console.error(`note: ${out.reason}`);

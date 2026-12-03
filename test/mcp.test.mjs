@@ -1313,3 +1313,18 @@ test('the doctor lists servers as the person, not as the unattended login the se
 	// outside the doctor (no DF_SHELL_ENV_NAMES) nothing changes
 	assert.equal(claudeListing(base).trim(), 'as token');
 });
+
+test('the generated pass config hands the Maestro server the MAESTRO_ variables of the QA accounts by reference, never a value', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-pass-'));
+	const file = path.join(dir, 'mcp.json');
+	const want = [{ id: 'maestro', scope: 'user', required: false }];
+	const maestroVars = ['MAESTRO_QA_USER', 'MAESTRO_QA_PASSWORD'];
+	writePassConfig({ want, cat: catalog(), env: { MAESTRO_QA_PASSWORD: 'fake-pw-value' }, file, listing: '', managed: noManaged(), maestroVars });
+	const text = fs.readFileSync(file, 'utf8');
+	const doc = JSON.parse(text);
+	assert.deepEqual(doc.mcpServers.maestro.env, { MAESTRO_QA_USER: '${MAESTRO_QA_USER:-}', MAESTRO_QA_PASSWORD: '${MAESTRO_QA_PASSWORD:-}' });
+	assert.doesNotMatch(text, /fake-pw-value/);
+	assert.deepEqual(doc.mcpServers.maestro.args, catalog().maestro.config.args);
+	writePassConfig({ want, cat: catalog(), env: {}, file, listing: '', managed: noManaged(), maestroVars: ['QA_OTHER', 'BAD NAME'] });
+	assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers.maestro.env, undefined, 'only MAESTRO_ names: Maestro reads no other');
+});

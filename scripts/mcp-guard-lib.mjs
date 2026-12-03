@@ -1,4 +1,7 @@
-// Rules for the read-only Sentry and Axiom MCP tools, and for the GitHub MCP server inside a run. Enforced by hook, not by instruction.
+import { scrubFindings } from './scrub-lib.mjs';
+
+// Rules for the read-only Sentry and Axiom MCP tools, for the GitHub MCP server inside a run, and for what the Maestro run tools
+// may carry. Enforced by hook, not by instruction.
 // Pure function so it is unit-tested; mcp-guard.mjs feeds it the PreToolUse input.
 //
 // Three kinds of server carry these tools: the plugin's own (`plugin_dev-factory_sentry`), one from the repository's .mcp.json
@@ -51,8 +54,37 @@ export function datasetsIn(input) {
 	return [...out];
 }
 
-// inRun: the event belongs to a factory run. role: that run's role, when known.
-export function evaluateMcp({ toolName, toolInput = {}, config, inRun, role }) {
+// Maestro, whoever started it. A flow signs in with `${MAESTRO_QA_PASSWORD}`: the value reaches the server's own environment from
+// .env.local when the factory starts it (Maestro reads MAESTRO_-prefixed variables from its environment), never through the run
+// tool's `env`, which the agent writes and the transcript keeps. So a run (or a cloud run) is refused when an `env` entry holds a
+// known secret (a QA account's value, `secrets`), names an account's variable at all (`accountVars`), or is something the scrub
+// rules find (a password under a password key, a token), and when an inline flow holds a known secret written out.
+const MAESTRO_RUN = /^mcp__(?:plugin_dev-factory_)?maestro__(run|run_on_cloud)$/i;
+
+function maestroRun(tool, input, secrets, accountVars) {
+	const deny = (why) => ({ deny: true, reason: `dev-factory guard: maestro ${tool}: ${why}` });
+	const known = secrets.filter((s) => typeof s === 'string' && s.length >= 3);
+	const env = input?.env;
+	if (env != null && (typeof env !== 'object' || Array.isArray(env))) return deny('env must be an object of names to values');
+	for (const [name, raw] of Object.entries(env ?? {})) {
+		const value = String(raw ?? '');
+		const account = accountVars.includes(name);
+		if (account || known.some((s) => value.includes(s)) || scrubFindings(`${name}=${value}`).length)
+			return deny(
+				`env ${name} ${account ? 'is a QA account variable' : 'holds a secret'}; a flow reads the account as \${MAESTRO_...} from the server's own environment, never from the run tool's env`,
+			);
+	}
+	for (const k of ['yaml', 'flow', 'flows'])
+		if (typeof input?.[k] === 'string' && known.some((s) => input[k].includes(s)))
+			return deny(`the inline flow holds a secret; reference the account's MAESTRO_ variable instead`);
+	return { deny: false };
+}
+
+// inRun: the event belongs to a factory run. role: that run's role, when known. secrets: the values of the QA account variables in
+// this process's environment; accountVars: their names.
+export function evaluateMcp({ toolName, toolInput = {}, config, inRun, role, secrets = [], accountVars = [] }) {
+	const mr = MAESTRO_RUN.exec(toolName || '');
+	if (mr) return maestroRun(mr[1], toolInput, secrets, accountVars);
 	const gh = GITHUB.exec(toolName || '');
 	if (gh) {
 		if (inRun !== true || (GITHUB_READ.test(gh[1]) && !isWrite(gh[1]))) return { deny: false };

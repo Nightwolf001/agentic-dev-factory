@@ -1,8 +1,11 @@
-// PreToolUse hook entry for the Sentry and Axiom MCP tools, and for GitHub's inside a run.
+// PreToolUse hook entry for the Sentry and Axiom MCP tools, for GitHub's inside a run, and for the Maestro run tools.
 // A dispatched factory agent is judged by the run it bound itself to, and refused every call until it has bound (it binds with
 // Bash; this hook has no bind command). Where this hook fails on a factory agent's event it refuses rather than crash into allowing.
+import fs from 'node:fs';
+import path from 'node:path';
 import { load } from './config.mjs';
 import { evaluateMcp } from './mcp-guard-lib.mjs';
+import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { FACTORY_AGENT, judgedRole, resolveRun, unboundReason } from './run-context.mjs';
 
 const refuse = (reason) => {
@@ -23,7 +26,23 @@ function judge(evt, factory) {
 	const { run } = resolved;
 	const inRun = process.env.DF_ACTIVE === '1' || !!run;
 	const role = factory && run ? judgedRole(run) : run?.role;
-	const verdict = evaluateMcp({ toolName: evt.tool_name, toolInput: evt.tool_input, config, inRun, role });
+	// the QA accounts' variables and the values this process holds for them (a scheduled pass loads .env.local): what a Maestro run
+	// tool may not carry. The values only ever reach the comparison, never a message.
+	let accountVars = [];
+	try {
+		accountVars = qaAccountVars(config);
+	} catch {
+		/* no account model readable: the scrub rules still apply */
+	}
+	let secretEnv = [];
+	try {
+		const envJson = JSON.parse(fs.readFileSync(path.join(resolved.root ?? evt.cwd ?? process.cwd(), '.dev-factory', 'env.json'), 'utf8'));
+		if (Array.isArray(envJson.secretEnv)) secretEnv = envJson.secretEnv.filter((n) => typeof n === 'string');
+	} catch {
+		/* no environment recorded */
+	}
+	const secrets = [...accountVars, ...secretEnv].map((n) => process.env[n]).filter((v) => typeof v === 'string' && v.length >= 3);
+	const verdict = evaluateMcp({ toolName: evt.tool_name, toolInput: evt.tool_input, config, inRun, role, secrets, accountVars });
 	if (verdict.deny) refuse(verdict.reason);
 	process.exit(0);
 }

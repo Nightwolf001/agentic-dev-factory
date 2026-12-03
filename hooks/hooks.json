@@ -34,7 +34,7 @@
 				]
 			},
 			{
-				"matcher": "mcp__(plugin_dev-factory_|claude_ai_)?([Ss]entry|[Aa]xiom|[Gg]it[Hh]ub)__.*",
+				"matcher": "mcp__(plugin_dev-factory_|claude_ai_)?([Ss]entry|[Aa]xiom|[Gg]it[Hh]ub|[Mm]aestro)__.*",
 				"hooks": [
 					{
 						"type": "command",
