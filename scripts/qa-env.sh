@@ -5,10 +5,12 @@
 #
 #   qa-env.sh list                                  names, environments and roles; never a value, and no ci account unless CI is
 #                                                   set outside a factory run
-#   qa-env.sh login NAME [--maestro] [--device ID] [--worktree DIR]
+#   qa-env.sh login NAME [--maestro] [--device ID] [--worktree DIR] | login NAME --web [--worktree DIR]
 #                                                   sign the account in on the device with the Maestro CLI and a sign-in flow the
 #                                                   factory owns (scripts/qa-login.sh with --account); prints only whether it worked
 #                                                   and the failing step. Production accounts sign in; they are never seeded
+#                                                   With --web: sign it in to the web app with Playwright in a clean process
+#                                                   (scripts/qa-web-login.sh) and keep the session in .dev-factory/qa/auth/NAME.json
 #   qa-env.sh seed NAME [--worktree DIR]            run environment.seedCommand in the worktree with the account's variables in its
 #                                                   environment; a local account on a local stack only (production is read-only)
 #
@@ -28,13 +30,14 @@ unset NODE_OPTIONS NODE_PATH NODE_REPL_EXTERNAL_MODULE CDPATH GLOBIGNORE
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SELF_DIR/account-values.sh"
 cmd="${1:-}"; [ $# -gt 0 ] && shift
-CALLER="$(pwd -P)"; NAME=""; WORKTREE="$CALLER"; PASS=()
+CALLER="$(pwd -P)"; NAME=""; WORKTREE="$CALLER"; PASS=(); WEB=""
 case "$cmd" in login|seed) NAME="${1:-}"; [ $# -gt 0 ] && shift ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --worktree) WORKTREE="$(cd "${2:-.}" && pwd -P)" || exit 2; shift 2 ;;
     --device) PASS+=(--device "${2:-}"); shift 2 ;;
     --maestro) shift ;;
+    --web) WEB=1; shift ;;
     *) echo "qa-env: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -72,6 +75,8 @@ case "$cmd" in
   login)
     printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9_-]+$' || setup "login needs an account name (qa-env.sh list)"
     account "$NAME" >/dev/null || exit $?
+    # a web sign-in keeps the session for the web cases; a device sign-in leaves the app signed in
+    [ -n "$WEB" ] && { cd "$CALLER" && exec bash "$SELF_DIR/qa-web-login.sh" --worktree "$WORKTREE" --account "$NAME"; }
     cd "$CALLER" && exec bash "$SELF_DIR/qa-login.sh" --worktree "$WORKTREE" --account "$NAME" ${PASS[@]+"${PASS[@]}"}
     ;;
   seed)
@@ -102,7 +107,7 @@ case "$cmd" in
     echo "qa-env: seeded the QA account $NAME" >&2
     ;;
   *)
-    echo "usage: qa-env.sh list | login NAME [--maestro] [--device ID] [--worktree DIR] | seed NAME [--worktree DIR]" >&2
+    echo "usage: qa-env.sh list | login NAME [--maestro] [--device ID] [--worktree DIR] | login NAME --web [--worktree DIR] | seed NAME [--worktree DIR]" >&2
     exit 2
     ;;
 esac

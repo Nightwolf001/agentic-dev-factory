@@ -223,7 +223,8 @@
 	"qa": {
 		"accounts": [],
 		"bench": false,
-		"benchThreshold": 1.25
+		"benchThreshold": 1.25,
+		"playwrightPath": null
 	},
 	"mobile": {
 		"appDir": null,

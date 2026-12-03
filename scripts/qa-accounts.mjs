@@ -11,6 +11,12 @@
 //   qa-accounts.mjs setting KEY            one setting (a string or number), read as the scripts of the accounts read them
 //   qa-accounts.mjs flow NAME              the absolute path of the account's own sign-in flow after its checks (exit 3 when it
 //                                          may not run), or nothing when the account uses the plugin's login flow
+//   qa-accounts.mjs webscript NAME         the absolute path of the account's own web sign-in script after the same checks as a
+//                                          flow, or nothing for the plugin's (qa/playwright/sign-in.mjs)
+//   qa-accounts.mjs web NAME               the account's web sign-in settings as JSON {url, userSelector, passwordSelector,
+//                                          submitSelector, successSelector}, the defaults filled in
+//   qa-accounts.mjs playwright             the Playwright entry file (index.mjs of the package qa.playwrightPath names, else the
+//                                          plugin's or the global one); in a run never one a run could have written
 //   qa-accounts.mjs context                {trusted, home, envFile, envFallback}: whether the caller is trusted less (below), and
 //                                          the state files the values are read from (names of files only; nothing is read)
 // Every command takes --caller DIR, the folder the script that runs it was called from.
@@ -59,12 +65,45 @@ export function accountProblems(list) {
 		if (a.userVar && a.userVar === a.passwordVar) problems.push(`${at}: userVar and passwordVar must differ`);
 		if (a.maestroSignInFlow !== undefined && a.maestroSignInFlow !== null && !flowPathOk(a.maestroSignInFlow))
 			problems.push(`${at}.maestroSignInFlow must be a .yaml or .yml file inside the repository, as a relative path without ..`);
+		if (a.webSignInScript !== undefined && a.webSignInScript !== null && !scriptPathOk(a.webSignInScript))
+			problems.push(`${at}.webSignInScript must be a .mjs, .js or .cjs file inside the repository, as a relative path without ..`);
+		if (a.web !== undefined && a.web !== null) {
+			if (typeof a.web !== 'object' || Array.isArray(a.web))
+				problems.push(`${at}.web must be an object {url, userSelector, passwordSelector, submitSelector, successSelector}`);
+			else
+				for (const [k, v] of Object.entries(a.web)) {
+					if (!WEB_KEYS.includes(k)) problems.push(`${at}.web.${k} is not a field (a value never goes in the settings)`);
+					else if (typeof v !== 'string' || !v.trim()) problems.push(`${at}.web.${k} must be a non-empty string`);
+					else if (k === 'url' && !webUrlOk(v))
+						problems.push(`${at}.web.url must be an http(s) address with no user or password, or a path starting with /`);
+				}
+		}
 		for (const k of Object.keys(a))
-			if (!['name', 'env', 'role', 'userVar', 'passwordVar', 'maestroSignInFlow'].includes(k))
+			if (!['name', 'env', 'role', 'userVar', 'passwordVar', 'maestroSignInFlow', 'webSignInScript', 'web'].includes(k))
 				problems.push(`${at}.${k} is not a field (a value never goes in the settings)`);
 	});
 	return problems;
 }
+
+export const WEB_KEYS = ['url', 'userSelector', 'passwordSelector', 'submitSelector', 'successSelector'];
+export const WEB_DEFAULTS = {
+	url: '/login',
+	userSelector: 'input[type=email], input[name=email], input[name=username], input[autocomplete=username]',
+	passwordSelector: 'input[type=password]',
+	submitSelector: 'button[type=submit], input[type=submit]',
+	successSelector: null,
+};
+function webUrlOk(v) {
+	if (/^\/(?!\/)/.test(v)) return true;
+	try {
+		const u = new URL(v);
+		return /^https?:$/.test(u.protocol) && !u.username && !u.password;
+	} catch {
+		return false;
+	}
+}
+const relPathOk = (p) => typeof p === 'string' && !path.isAbsolute(p) && !p.split(/[\\/]/).includes('..') && !p.includes('\\');
+const scriptPathOk = (p) => relPathOk(p) && /\.(mjs|cjs|js)$/.test(p);
 
 const flowPathOk = (p) => typeof p === 'string' && /\.ya?ml$/.test(p) && !path.isAbsolute(p) && !p.split(/[\\/]/).includes('..') && !p.includes('\\');
 
@@ -81,6 +120,8 @@ export function allAccounts(config) {
 			userVar: a.userVar,
 			passwordVar: a.passwordVar,
 			maestroSignInFlow: flowPathOk(a.maestroSignInFlow) ? a.maestroSignInFlow : null,
+			webSignInScript: scriptPathOk(a.webSignInScript) ? a.webSignInScript : null,
+			web: a.web && typeof a.web === 'object' && !Array.isArray(a.web) ? a.web : null,
 			legacy: false,
 		}));
 	const names = new Set(own.map((a) => a.name));
@@ -232,11 +273,41 @@ export function signInFlow(a, worktree) {
 	const rel = a?.maestroSignInFlow;
 	if (!rel) return null;
 	if (!flowPathOk(rel)) throw new AccountError(`${a.name}: maestroSignInFlow is not a path inside the repository`, 2);
+	const { real, dir, refuse } = ownerFile(a, worktree, rel, 'the sign-in flow');
+	const text = fs.readFileSync(real, 'utf8');
+	for (const m of text.matchAll(/(?:^|[\s{,-])(?:runFlow|runScript|file)\s*:\s*['"]?([^'"\s#{},]+)/gm)) {
+		const target = m[1];
+		const resolved = path.posix.normalize(path.posix.join(dir, target));
+		const inside = dir === '.' ? resolved !== '..' && !resolved.startsWith('../') : resolved.startsWith(`${dir}/`);
+		if (target.startsWith('/') || target.startsWith('~') || !inside) refuse(`names a file outside its folder (${target})`);
+	}
+	return real;
+}
+
+// The account's own web sign-in script under the same rule as a flow (it runs with the account's values), or null for the plugin's.
+export function webSignInScript(a, worktree) {
+	const rel = a?.webSignInScript;
+	if (!rel) return null;
+	if (!scriptPathOk(rel)) throw new AccountError(`${a.name}: webSignInScript is not a path inside the repository`, 2);
+	return ownerFile(a, worktree, rel, 'the web sign-in script').real;
+}
+
+// The account's web sign-in settings, the defaults filled in.
+export function webSettings(a) {
+	return {
+		...WEB_DEFAULTS,
+		...Object.fromEntries(Object.entries(a?.web ?? {}).filter(([k, v]) => WEB_KEYS.includes(k) && typeof v === 'string' && v)),
+	};
+}
+
+// -> {real, dir, refuse}: a file under .devfactory/ of the main checkout, or a repository file that, with its folder, is blob for
+// blob the default branch as the remote has it now.
+function ownerFile(a, worktree, rel, what) {
 	const top = git(worktree, 'rev-parse', '--show-toplevel');
-	if (top.status !== 0) throw new AccountError(`${a.name}: the sign-in flow ${rel} needs a git worktree`, 3);
+	if (top.status !== 0) throw new AccountError(`${a.name}: ${what} ${rel} needs a git worktree`, 3);
 	const root = fs.realpathSync(top.stdout.trim());
 	const refuse = (why) => {
-		throw new AccountError(`${a.name}: the sign-in flow ${rel} ${why}; it is not run`, 3);
+		throw new AccountError(`${a.name}: ${what} ${rel} ${why}; it is not run`, 3);
 	};
 	const dir = path.posix.dirname(rel);
 	let base = root;
@@ -271,18 +342,62 @@ export function signInFlow(a, worktree) {
 	try {
 		real = fs.realpathSync(file);
 	} catch {
-		throw new AccountError(`${a.name}: the sign-in flow ${rel} is not there`, 2);
+		throw new AccountError(`${a.name}: ${what} ${rel} is not there`, 2);
 	}
 	if (!real.startsWith(`${fs.realpathSync(base)}/`)) refuse('leads outside the repository');
-	const text = fs.readFileSync(real, 'utf8');
-	for (const m of text.matchAll(/(?:^|[\s{,-])(?:runFlow|runScript|file)\s*:\s*['"]?([^'"\s#{},]+)/gm)) {
-		const target = m[1];
-		const resolved = path.posix.normalize(path.posix.join(dir, target));
-		const inside = dir === '.' ? resolved !== '..' && !resolved.startsWith('../') : resolved.startsWith(`${dir}/`);
-		if (target.startsWith('/') || target.startsWith('~') || !inside) refuse(`names a file outside its folder (${target})`);
-	}
-	return real;
+	return { real, dir, refuse };
 }
+
+// The Playwright the web sign-in loads: index.mjs of the package qa.playwrightPath names, else of playwright or playwright-core in
+// the plugin's node_modules or the global npm folder. Inside a run it must lie where no run can write (not the repository, its
+// worktrees, the state folder or a temporary folder), because it runs with the account's values.
+export function playwrightEntry(config, { trusted = false, cwd = process.cwd(), stateDir = null } = {}) {
+	const candidates = [];
+	const set = config?.qa?.playwrightPath;
+	if (typeof set === 'string' && set) candidates.push(set);
+	else {
+		const plugin = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+		for (const n of ['playwright', 'playwright-core']) candidates.push(path.join(plugin, 'node_modules', n));
+		const npm = spawnSync('npm', ['root', '-g'], { encoding: 'utf8', env: { PATH: SAFE_PATH, HOME: realHome() } });
+		if (npm.status === 0 && npm.stdout.trim())
+			for (const n of ['playwright', 'playwright-core']) candidates.push(path.join(npm.stdout.trim(), n));
+	}
+	for (const c of candidates) {
+		const entry = path.join(c, 'index.mjs');
+		if (!fs.existsSync(entry)) continue;
+		const real = fs.realpathSync(entry);
+		if (trusted) {
+			const common = git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+			const main = common.status === 0 ? path.dirname(common.stdout.trim()) : null;
+			const top = git(cwd, 'rev-parse', '--show-toplevel').stdout.trim();
+			const configured = String(ownerConfig(main ?? cwd)?.git?.worktreeRoot || '../.worktrees/{repo}');
+			const roots = [
+				main,
+				top,
+				main && path.resolve(main, configured.replaceAll('{repo}', path.basename(main))),
+				stateDir,
+				os.tmpdir(),
+				'/tmp',
+				'/private/tmp',
+				'/var/folders',
+				'/private/var/folders',
+			]
+				.filter(Boolean)
+				.map((d) => {
+					try {
+						return fs.realpathSync(d);
+					} catch {
+						return path.resolve(d);
+					}
+				});
+			if (roots.some((d) => real === d || real.startsWith(`${d}/`)))
+				throw new AccountError(`the Playwright at ${c} is in a folder a run can write; set qa.playwrightPath to one outside it`, 3);
+		}
+		return real;
+	}
+	throw new AccountError('no Playwright found: set qa.playwrightPath to the folder of the playwright package (it holds index.mjs)', 2);
+}
+const SAFE_PATH = '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin';
 
 // Every variable name an account uses, ci accounts included: what a factory run may not name in a command.
 export const accountVars = (config) => [...new Set(allAccounts(config).flatMap((a) => [a.userVar, a.passwordVar]))];
@@ -316,11 +431,18 @@ if (isMain(import.meta.url)) {
 		} else if (cmd === 'flow' && rest[0]) {
 			const f = signInFlow(account(config, rest[0], process.env, process.cwd(), ctx.trusted), process.cwd());
 			if (f) console.log(f);
+		} else if (cmd === 'webscript' && rest[0]) {
+			const f = webSignInScript(account(config, rest[0], process.env, process.cwd(), ctx.trusted), process.cwd());
+			if (f) console.log(f);
+		} else if (cmd === 'web' && rest[0]) {
+			console.log(JSON.stringify(webSettings(account(config, rest[0], process.env, process.cwd(), ctx.trusted))));
+		} else if (cmd === 'playwright') {
+			console.log(playwrightEntry(config, { trusted: ctx.trusted, cwd: process.cwd(), stateDir: ctx.stateDir }));
 		} else if (cmd === 'context') {
 			console.log(JSON.stringify({ trusted: ctx.trusted, home: ctx.home, envFile: ctx.envFile, envFallback: ctx.envFallback }));
 		} else {
 			console.error(
-				'usage: qa-accounts.mjs [--caller DIR] list [--json] | get NAME | remote-vars ENV [NAME] | vars | setting KEY | flow NAME | context',
+				'usage: qa-accounts.mjs [--caller DIR] list [--json] | get NAME | remote-vars ENV [NAME] | vars | setting KEY | flow NAME | webscript NAME | web NAME | playwright | context',
 			);
 			process.exit(2);
 		}

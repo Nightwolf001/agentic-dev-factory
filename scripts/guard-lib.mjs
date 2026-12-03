@@ -284,6 +284,10 @@ const GIT_VALUE_OPTS = new Set([
 ]);
 // Config a one-off `git -c` may set: nothing that rewrites aliases, hooks, remotes, credentials or programs.
 const SAFE_GIT_CONFIG = /^(advice\.\w+|color\.\w+|core\.(quotepath|safecrlf|autocrlf)|user\.(name|email))=/;
+// core.hooksPath=/dev/null switches the repository's hooks off, and only for git that reaches the network: the form that runs outside
+// the sandbox (settings.factory.json), so no hook a run wrote (a tracked .husky/ file, say) runs there. A commit keeps its hooks.
+const NETWORK_GIT = new Set(['push', 'fetch', 'pull', 'ls-remote']);
+const hooksOff = (value, sub) => value === 'core.hooksPath=/dev/null' && NETWORK_GIT.has(sub);
 
 function gitParts(args) {
 	for (let i = 0; i < args.length; i++) {
@@ -297,7 +301,7 @@ function gitParts(args) {
 // author override, no identity set through config or environment. Switched off with git.agentAttribution.
 const AGENT_MARK = /co-authored-by|noreply@anthropic\.com|generated with\b.{0,40}claude/i;
 const PROGRAM_ENV =
-	/(^|[\s;&|(])(GIT_(SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
+	/(^|[\s;&|(])(GIT_(DIR|COMMON_DIR|SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
 const IDENTITY_ENV = /(^|\s)GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)=/;
 // variables that send gh to another host, as another account, from another configuration or at another repository
 const GH_NAMES = new Set(['GH_HOST', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'GH_REPO']);
@@ -388,8 +392,15 @@ function denyGit(args, ctx, seg) {
 	for (let i = 0; i < globals.length; i++) {
 		if (globals[i] === '-c' && ctx.noAttribution && /^user\./i.test(globals[i + 1] ?? ''))
 			return "the git identity is the person's own: -c user.* is not allowed";
-		if (globals[i] === '-c' && !SAFE_GIT_CONFIG.test(globals[i + 1] ?? '')) return `git -c ${globals[i + 1] ?? ''} is not allowed`;
+		if (globals[i] === '-c' && !SAFE_GIT_CONFIG.test(globals[i + 1] ?? '') && !hooksOff(globals[i + 1], sub))
+			return `git -c ${globals[i + 1] ?? ''} is not allowed`;
+		// another repository folder or program folder brings its own hooks and configuration
+		if (/^--(git-dir|exec-path|config-env)(=|$)/.test(globals[i]))
+			return `git ${globals[i].split('=')[0]} is not allowed: a run uses its worktree's own repository`;
 	}
+	// the program git runs on the other side of a fetch, pull, clone or ls-remote
+	if (['fetch', 'pull', 'clone', 'ls-remote'].includes(sub) && rest.some((a) => /^(--upload-pack|--exec)(=|$)|^-u$/.test(a)))
+		return `git ${sub} --upload-pack runs a program of the run's choosing; it is not allowed`;
 	if (sub === 'push') {
 		const flat = ` ${args.join(' ')}`;
 		// -f also hides in a cluster (-fu, -uf), and the words are judged after their quotes are gone
@@ -945,7 +956,7 @@ function readsProcEnviron(command) {
 
 // The scripts that hand out a QA account. A command that reaches one may not change what decides which accounts it offers or
 // what runs with the values (CI, PATH, HOME, the settings), and names it exactly: a glob for its name is refused.
-const ACCOUNT_SCRIPTS = ['qa-env.sh', 'qa-accounts.mjs', 'qa-login.sh', 'e2e-env.sh'];
+const ACCOUNT_SCRIPTS = ['qa-env.sh', 'qa-accounts.mjs', 'qa-login.sh', 'qa-web-login.sh', 'e2e-env.sh'];
 const ACCOUNT_RUNNERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'node', 'nodejs', 'source', '.', 'exec']);
 function reachesAccountScript(command) {
 	const words = flatWords(command);
@@ -1553,8 +1564,8 @@ function scriptWord(cmd, args) {
 // How a launcher of scripts runs automerge.mjs: 'named' when any of its words holds the name, whatever the case or brace list or
 // variable it is written with, or when the command line holds it anywhere, or, where the script goes, is a glob that matches it;
 // 'built' when the script word is made at run time ($x, a backtick) and could be it; null otherwise. The name anywhere, not only as
-// the script: settings.factory.json runs `node *automerge.mjs*` outside the sandbox, so `node mine.mjs --x=automerge.mjs` would run
-// the agent's own program with the network and the credentials.
+// the script: automerge.mjs runs outside the sandbox (scripts/factory-settings.mjs lets out the plugin's own path only), and a looser
+// pattern would let `node mine.mjs --x=automerge.mjs` run the agent's own program with the network and the credentials.
 function runsAutoMerge({ cmd, args }, vars, command) {
 	if (!SCRIPT_RUNNERS.has(cmd)) return null;
 	const names = (word) => candidates(word, vars);

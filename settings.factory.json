@@ -7,15 +7,22 @@
 			"xcrun *",
 			"maestro *",
 			"pod *",
-			"yarn *",
-			"git *",
+			"git -c core.hooksPath=/dev/null push *",
+			"git -c core.hooksPath=/dev/null -C * push *",
+			"git -c core.hooksPath=/dev/null fetch *",
+			"git -c core.hooksPath=/dev/null -C * fetch *",
+			"git -c core.hooksPath=/dev/null pull *",
+			"git -c core.hooksPath=/dev/null -C * pull *",
+			"git -c core.hooksPath=/dev/null ls-remote *",
+			"git -c core.hooksPath=/dev/null -C * ls-remote *",
 			"gh *",
 			"dev-factory env*",
 			"node *open-prs.mjs*",
 			"node *automerge.mjs*"
 		],
 		"filesystem": {
-			"denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.maestro"]
+			"denyRead": ["~/.ssh", "~/.aws", "~/.config/gh", "~/.maestro"],
+			"allowWrite": ["~/Library/Caches/Yarn", "~/.cache/yarn", "~/.yarn/berry/cache"]
 		},
 		"network": {
 			"allowedDomains": [

@@ -756,6 +756,9 @@ export function validate(config, { env = process.env } = {}) {
 	const seed = dig(config, 'environment.seedCommand');
 	if (seed != null && (typeof seed !== 'string' || !seed)) problems.push('environment.seedCommand must be a command or null');
 	problems.push(...accountProblems(dig(config, 'qa.accounts')));
+	const playwrightPath = dig(config, 'qa.playwrightPath');
+	if (playwrightPath != null && !(typeof playwrightPath === 'string' && path.isAbsolute(playwrightPath)))
+		problems.push('qa.playwrightPath must be the absolute path of the playwright package folder, or null');
 	const benchOn = dig(config, 'qa.bench');
 	if (benchOn !== undefined && typeof benchOn !== 'boolean') problems.push('qa.bench must be true or false');
 	const benchThreshold = dig(config, 'qa.benchThreshold');

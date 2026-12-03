@@ -115,19 +115,31 @@ export function build({
 	};
 	// takeover: stopping a process or a session outside the sandbox needs those commands to run outside it (the guard still refuses the protected targets)
 	if (takeoverOn({ env })) out.sandbox.excludedCommands = [...new Set([...(out.sandbox.excludedCommands ?? []), ...TAKEOVER_EXCLUDED])];
-	out.sandbox.excludedCommands = [...new Set([...withQuotedForms(out.sandbox.excludedCommands ?? []), ...accountScriptExclusions()])];
+	out.sandbox.excludedCommands = [...new Set([...anchorScripts(out.sandbox.excludedCommands ?? []), ...accountScriptExclusions()])];
 	out.permissions.allow = [...new Set([...out.permissions.allow, ...allowRules(mcpFile, [...wanted, ...external])])];
 	return out;
 }
 
-// The commands name a script by its quoted path (`node "${CLAUDE_PLUGIN_ROOT}/scripts/open-prs.mjs"`), and the sandbox's pattern
-// `node *open-prs.mjs*` does not match a quoted word, so the script ran inside the sandbox, where its own network calls fail ("fetch
-// failed": the open-PR count was unknown and the pass claimed nothing). Each `<program> *<script>*` pattern also gets its quoted forms.
-export function withQuotedForms(patterns) {
-	const out = [...patterns];
+// A `<program> *<script>*` entry declares one of the plugin's scripts that runs outside the sandbox (it reaches the tracker or GitHub).
+// The sandbox matches the whole call text, a `*` standing for anything, so the entry as written would let out any command that
+// merely names the script (`node ./open-prs.mjs`, `node /tmp/x.js open-prs.mjs`). Each is replaced by the plugin's own path, as the
+// commands write it (`node "${CLAUDE_PLUGIN_ROOT}/scripts/open-prs.mjs"`, the variable substituted) and as the disk resolves it,
+// bare and quoted, with or without arguments. Any other entry is kept as it is.
+export function anchorScripts(patterns, dir = SCRIPTS) {
+	const dirs = new Set([path.resolve(dir)]);
+	try {
+		dirs.add(fs.realpathSync(dir));
+	} catch {
+		// the folder as given
+	}
+	const out = [];
 	for (const p of patterns) {
-		const m = /^(\S+) \*([^*\s"]+)\*$/.exec(p);
-		if (m) out.push(`${m[1]} "*${m[2]}"`, `${m[1]} "*${m[2]}" *`);
+		const m = /^(\S+) \*([^*\s"/]+)\*$/.exec(p);
+		if (!m) {
+			out.push(p);
+			continue;
+		}
+		for (const d of dirs) out.push(`${m[1]} ${d}/${m[2]}`, `${m[1]} ${d}/${m[2]} *`, `${m[1]} "${d}/${m[2]}"`, `${m[1]} "${d}/${m[2]}" *`);
 	}
 	return [...new Set(out)];
 }

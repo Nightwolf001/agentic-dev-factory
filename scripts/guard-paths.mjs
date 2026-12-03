@@ -370,7 +370,8 @@ export function protectedPlace(abs, ctx = {}) {
 	const h = comps(home);
 	if (PROFILE_FILES.some((f) => startsWith(cs, [...h, f.toLowerCase()]))) return 'profile';
 	if (containsSeq(cs, ['.claude', 'plugins'])) return 'plugin';
-	if (containsSeq(cs, ['.git', 'hooks']) || containsSeq(cs, ['.git', 'config'])) return 'git';
+	// a repository's git folder, or a worktree's .git file (which names the folder git uses, with its hooks and configuration)
+	if (cs.includes('.git')) return 'git';
 	if (startsWith(cs, [...h, '.claude.json']) || startsWith(cs, [...h, '.claude', 'settings*.json'])) return 'claude';
 	return null;
 }

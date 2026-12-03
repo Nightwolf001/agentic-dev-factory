@@ -238,8 +238,12 @@ test('takeover lets the sandbox run the commands that stop host processes, and o
 	const off = build({ cfg: load(), mcpFile: file, want: [], env: {} }).sandbox.excludedCommands;
 	const fromFile = build({ cfg: merge(load(), { cleanup: { takeover: true } }), mcpFile: file, want: [], env: {} }).sandbox.excludedCommands;
 	const on = build({ cfg: load(), mcpFile: file, want: [], env: { DF_TAKEOVER: '1' } }).sandbox.excludedCommands;
-	for (const c of TAKEOVER_EXCLUDED) assert.ok(!fromFile.includes(c), `${c}: a config value does not grant takeover`);
-	for (const c of TAKEOVER_EXCLUDED) {
+	const { anchorScripts } = await import('../scripts/factory-settings.mjs');
+	// a script entry is let out by the plugin's own path only (node *cleanup.mjs* would match any command naming the file)
+	const forms = anchorScripts(TAKEOVER_EXCLUDED);
+	assert.ok(!forms.includes('node *cleanup.mjs*'));
+	for (const c of forms) assert.ok(!fromFile.includes(c), `${c}: a config value does not grant takeover`);
+	for (const c of forms) {
 		assert.ok(!off.includes(c), `${c} is not excluded by default`);
 		assert.ok(on.includes(c), `${c} is excluded with takeover`);
 	}
@@ -259,16 +263,17 @@ test('the scheduled pass may write the state folder and runs e2e-env.sh outside 
 	});
 	assert.deepEqual(
 		out.sandbox.filesystem.allowWrite,
-		['/Users/dev/.dev-factory', '/Users/dev/.worktrees/app'],
-		'the state folder and the worktrees',
+		['~/Library/Caches/Yarn', '~/.cache/yarn', '~/.yarn/berry/cache', '/Users/dev/.dev-factory', '/Users/dev/.worktrees/app'],
+		"yarn's caches (an install runs inside the sandbox), the state folder and the worktrees",
 	);
 	assert.ok(out.sandbox.filesystem.denyRead.includes('~/.ssh'), 'the base denials stay');
 	const e2e = `bash ${path.resolve(import.meta.dirname, '../scripts')}/e2e-env.sh *`;
-	for (const c of [e2e, 'dev-factory env*', 'node *open-prs.mjs*']) assert.ok(out.sandbox.excludedCommands.includes(c), c);
+	const openPrs = `node "${path.resolve(import.meta.dirname, '../scripts')}/open-prs.mjs" *`;
+	for (const c of [e2e, 'dev-factory env*', openPrs]) assert.ok(out.sandbox.excludedCommands.includes(c), c);
 	// open-prs.mjs runs gh and reads the task source: inside the sandbox gh cannot read its token and the count would always be unknown
 	assert.match(fs.readFileSync(new URL('../commands/tick.md', import.meta.url), 'utf8'), /scripts\/open-prs\.mjs/);
 	const env = build({ cfg: load(), mcpFile: file, want: [], env: { DF_STATE_DIR: '/custom/state' }, worktreeFolders: [] });
-	assert.deepEqual(env.sandbox.filesystem.allowWrite, ['/custom/state'], 'DF_STATE_DIR is where it is');
+	assert.ok(env.sandbox.filesystem.allowWrite.includes('/custom/state'), 'DF_STATE_DIR is where it is');
 });
 
 // ---- required servers ----

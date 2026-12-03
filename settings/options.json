@@ -837,6 +837,12 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"qa.playwrightPath": {
+			"group": "Review and QA",
+			"title": "Playwright for the web QA sign-in",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"qa.bench": {
 			"group": "Review and QA",
 			"title": "Time the QA walk against the merge base",
