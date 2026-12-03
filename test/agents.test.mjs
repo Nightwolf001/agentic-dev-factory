@@ -61,3 +61,15 @@ test('ship names the exact decisions heading auto-merge looks for', () => {
 	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
 	assert.match(ship, /`## Decisions made without a person`/);
 });
+
+test('the researcher knows the criteria purpose and the criteria.md format, and ship lists assumed criteria as decisions', () => {
+	const researcher = fs.readFileSync(new URL('factory-researcher.md', dir), 'utf8');
+	assert.match(researcher, /`purpose` is `criteria`/);
+	assert.match(researcher, /<worktree>\/docs\/plans\/<KEY>\/criteria\.md/);
+	assert.match(researcher, /ASSUMED:\n- /);
+	assert.match(researcher, /QUESTIONS:\n- /);
+	assert.match(researcher, /`- none`/);
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	assert.match(ship, /Assumed criterion:[^\n]*Decisions made without a person|Decisions made without a person[^\n]*Assumed criterion:/);
+	assert.match(ship, /tasks\.confirmLabel/);
+});

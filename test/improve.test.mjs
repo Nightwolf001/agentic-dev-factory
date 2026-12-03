@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { QaError, learningsCheck } from '../bin/qa.mjs';
+import { QaError, learningsCheck, promoteCheck } from '../bin/qa.mjs';
 import { entriesFromPrs, learningRequired, lintLearnings, preload, promotionCandidates } from '../scripts/learnings-lib.mjs';
 import { checkPromotion } from '../scripts/promote-lib.mjs';
 import * as debugLib from '../scripts/debug-lib.mjs';
@@ -116,6 +116,30 @@ test('preload picks the few learnings whose scope matches the ticket text', () =
 	assert.ok(!lines.join().includes('testIDs'));
 	assert.equal(preload({ entries, ticketText: 'x', max: 1 }).length, 1);
 	assert.equal(preload({ entries, ticketText: 'services/api/x', maxChars: 30 }).length, 0);
+});
+
+// A branch that appends one rule to an AGENTS.md, as the promoter leaves it.
+function promotedBranch(rule) {
+	const root = tmp();
+	const g = (...a) => execFileSync('git', a, { cwd: root, encoding: 'utf8' }).trim();
+	g('init', '-q', '-b', 'develop');
+	g('config', 'user.email', 't@example.com');
+	g('config', 'user.name', 't');
+	fs.writeFileSync(path.join(root, 'AGENTS.md'), '# App\n\nSome guidance.\n\n## Learned rules\n- Keep fixtures invented (APP-1)\n');
+	g('add', '-A');
+	g('commit', '-qm', 'base');
+	g('checkout', '-qb', 'ai-tooling/promote');
+	fs.appendFileSync(path.join(root, 'AGENTS.md'), `${rule}\n`);
+	g('commit', '-qam', 'promote');
+	return root;
+}
+
+test('promote check refuses a rule that holds a password, and passes an ordinary one', () => {
+	assert.throws(
+		() => promoteCheck({ root: promotedBranch('- Log in to staging with password=hunter22 before the walk (APP-2)'), base: 'develop' }),
+		(e) => e instanceof QaError && /password/.test(e.message) && !e.message.includes('hunter22'),
+	);
+	assert.equal(promoteCheck({ root: promotedBranch('- Log in through the password field by its testID (APP-2)'), base: 'develop' }).ok, true);
 });
 
 test('a promotion may change only the Learned rules section of AGENTS.md files', () => {

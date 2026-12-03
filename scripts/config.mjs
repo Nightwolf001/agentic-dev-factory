@@ -99,6 +99,8 @@ export const ENV_OVERRIDES = {
 	'improvement.factoryRepo': 'DF_FACTORY_REPO',
 	'runtime.scheduler': 'DF_SCHEDULER',
 	'blocked.agentDecides': 'DF_AGENT_DECIDES',
+	'tasks.missingCriteria': 'DF_MISSING_CRITERIA',
+	'caps.maxAssumed': 'DF_MAX_ASSUMED',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
 	'usage.enabled': 'DF_USAGE_ENABLED',
 	'usage.factoryShare': 'DF_USAGE_SHARE',
@@ -162,6 +164,7 @@ const NUMERIC = [
 	'caps.maxQaFixAttempts',
 	'caps.maxResumes',
 	'caps.maxDecisions',
+	'caps.maxAssumed',
 	'caps.stallMinutes',
 	'caps.frontierRepeatHours',
 	'telemetry.maxRows',
@@ -328,7 +331,21 @@ export function setIn(layer, dotted, value, { from = process.cwd(), env = proces
 		for (let i = trail.length - 1; i > 0 && value === undefined && Object.keys(trail[i]).length === 0; i--) delete trail[i - 1][keys[i - 1]];
 	}
 	fs.mkdirSync(path.dirname(file), { recursive: true });
-	fs.writeFileSync(file, `${JSON.stringify(data, null, '\t')}\n`);
+	// written beside it and renamed into place, so a reader (qa.mjs verify refuses a file it cannot parse) never sees half of it
+	let mode;
+	try {
+		mode = fs.statSync(file).mode & 0o777;
+	} catch {
+		mode = undefined;
+	}
+	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		fs.writeFileSync(tmp, `${JSON.stringify(data, null, '\t')}\n`, mode === undefined ? undefined : { mode });
+		if (mode !== undefined) fs.chmodSync(tmp, mode);
+		fs.renameSync(tmp, file);
+	} finally {
+		fs.rmSync(tmp, { force: true });
+	}
 	return file;
 }
 
@@ -756,12 +773,41 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.questionLabel must be a label name (letters, digits, . _ : -)');
 	if (questionLabel !== undefined && questionLabel === dig(config, 'tasks.blockedLabel'))
 		problems.push('tasks.questionLabel must differ from tasks.blockedLabel');
+	const missingCriteria = dig(config, 'tasks.missingCriteria');
+	if (missingCriteria !== undefined && !['block', 'propose', 'assume'].includes(missingCriteria))
+		problems.push('tasks.missingCriteria must be block, propose or assume');
+	const confirmLabel = dig(config, 'tasks.confirmLabel');
+	if (confirmLabel !== undefined && (typeof confirmLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(confirmLabel)))
+		problems.push('tasks.confirmLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		confirmLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'autoMerge.label'].some(
+			(k) => confirmLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
+	const publishPartial = dig(config, 'blocked.publishPartial');
+	if (publishPartial !== undefined && typeof publishPartial !== 'boolean') problems.push('blocked.publishPartial must be true or false');
+	const partialLabel = dig(config, 'blocked.partialLabel');
+	if (partialLabel !== undefined && (typeof partialLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(partialLabel)))
+		problems.push('blocked.partialLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		partialLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label'].some(
+			(k) => partialLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push(
+			'blocked.partialLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel and autoMerge.label',
+		);
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');
 	const portsSetting = dig(config, 'environment.ports');
 	if (portsSetting !== undefined && !['auto', 'canonical', 'direct', 'none'].includes(portsSetting))
 		problems.push('environment.ports must be auto, canonical, direct or none');
+	const lane = dig(config, 'mobile.lane');
+	if (lane !== undefined && !['hints', 'classify'].includes(lane)) problems.push('mobile.lane must be hints or classify');
 	const platform = dig(config, 'mobile.platform');
 	if (platform !== undefined && !['ios', 'android'].includes(platform))
 		problems.push('mobile.platform must be ios or android (leave it unset to infer it from the ticket)');

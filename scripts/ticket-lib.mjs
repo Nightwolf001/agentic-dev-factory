@@ -25,10 +25,53 @@ export function parseSections(text) {
 
 const items = (lines = []) => lines.filter((l) => /^([-*+]|\d+[.)]|\[[ x]\]|[-*] \[[ x]\])\s*\S/.test(l) || l.length >= 12);
 
-export function lintTicket(text, { strict = false } = {}) {
+// docs/plans/<KEY>/criteria.md, drafted by a criteria researcher when tasks.missingCriteria is propose or assume: an `ASSUMED:`
+// heading with list items, then a `QUESTIONS:` heading with list items (`- none` when there are none). Both headings are needed;
+// only list items count, so prose under a heading is no criterion.
+const CRITERIA_HEADING = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*(ASSUMED|QUESTIONS)\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ x]\]\s+)?(\S.*?)\s*$/;
+// Each assumed item becomes one run.json decision ("Assumed criterion: <item>", at most 500 characters), so items are cut to fit and
+// only the first MAX_ASSUMED_ITEMS are kept: a long draft never makes the scheduler's run.json write fail.
+export const MAX_ASSUMED_ITEMS = 20;
+export const MAX_ASSUMED_TEXT = 480;
+const cutItem = (t) => (t.length <= MAX_ASSUMED_TEXT ? t : `${t.slice(0, MAX_ASSUMED_TEXT - 1).trimEnd()}…`);
+export function parseCriteria(text) {
+	const out = { assumed: null, questions: null };
+	let current = null;
+	for (const line of String(text ?? '').split(/\r?\n/)) {
+		const h = CRITERIA_HEADING.exec(line);
+		if (h) {
+			current = h[1].toLowerCase();
+			out[current] ??= [];
+			continue;
+		}
+		const m = current && LIST_ITEM.exec(line);
+		if (m && !(current === 'questions' && /^none\.?$/i.test(m[1]))) out[current].push(m[1]);
+	}
+	const all = (out.assumed ?? []).map(cutItem);
+	const assumed = all.slice(0, MAX_ASSUMED_ITEMS);
+	const truncated = all.length > assumed.length || (out.assumed ?? []).some((t) => t.length > MAX_ASSUMED_TEXT);
+	return {
+		assumed,
+		questions: out.questions ?? [],
+		complete: out.assumed !== null && out.questions !== null,
+		...(truncated ? { truncated: true } : {}),
+	};
+}
+
+// Where a ticket's acceptance criteria come from: its own description first, else a complete criteria file with at least one
+// ASSUMED item, else nowhere (null).
+export function criteriaFrom(text, { criteria = null } = {}) {
+	if (items(parseSections(text || '').acceptance).length > 0) return 'description';
+	if (criteria == null) return null;
+	const c = parseCriteria(criteria);
+	return c.complete && c.assumed.length > 0 ? 'file' : null;
+}
+
+export function lintTicket(text, { strict = false, criteria = null } = {}) {
 	const s = parseSections(text || '');
 	const problems = [];
-	if (items(s.acceptance).length === 0)
+	if (criteriaFrom(text, { criteria }) === null)
 		problems.push('needs acceptance criteria: add an Acceptance criteria section with at least one concrete, checkable item');
 	if (strict) {
 		if (items(s.outOfScope).length === 0) problems.push('needs an Out of scope section with at least one item');

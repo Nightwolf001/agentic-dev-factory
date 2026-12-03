@@ -700,3 +700,77 @@ test('tick builds and publishes the report and posts one tldr per run', () => {
 	assert.match(read('../skills/task-source/jira.md'), /report\.md[^\n]*uploadAttachmentToJiraIssue|uploadAttachmentToJiraIssue[^\n]*report\.md/);
 	assert.match(read('../skills/task-source/notion.md'), /QA report, run <N>/);
 });
+
+// tasks.missingCriteria propose or assume: the readiness block stays the default, and every other path is gated on the setting.
+test('the tick drafts criteria only when tasks.missingCriteria is propose or assume, and keeps block as the default', () => {
+	const tick = read('tick.md');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	// the default readiness block is still there, word for word
+	assert.match(claim, /If it fails, do not claim: BLOCK it as a question \(`--kind question`/);
+	assert.match(
+		claim,
+		/config\.mjs" get tasks\.missingCriteria` prints `propose` or `assume`; with `block`, the default, the paragraph above is the whole rule/,
+	);
+	assert.match(claim, /caps\.maxAssumed/);
+	assert.match(claim, /"role":"researcher","purpose":"criteria"/);
+	assert.match(claim, /ticket lint --file <file> --criteria-file <worktree>\/docs\/plans\/<KEY>\/criteria\.md/);
+	assert.match(claim, /criteria:<KEY>/);
+	// propose builds nothing; assume comments without a label, adds the confirm label and builds with the criteria as decisions
+	assert.match(claim, /`propose`: BLOCK it as a question[^\n]*build nothing/);
+	assert.match(claim, /`assume`: commit `criteria\.md`[^\n]*Add assumed criteria \[<KEY>\]/);
+	assert.match(claim, /add no blocked or question label/);
+	assert.match(claim, /Add `tasks\.confirmLabel` to the task[^\n]*only a person removes it/);
+	assert.match(claim, /"purpose":null/);
+	assert.match(claim, /ticket criteria --file <worktree>\/docs\/plans\/<KEY>\/criteria\.md --confirm-label <confirmLabel>/);
+	// the cap is counted by a script, leaving the task itself out, and bounds a pass's criteria researchers in propose mode too
+	assert.match(claim, /tasks\.mjs" assumed --except <KEY> --pass <n>/);
+	assert.match(claim, /in `propose` mode too/);
+	// a stale draft is deleted before the researcher runs, unless the task already carries the confirm label
+	assert.match(claim, /already carries `tasks\.confirmLabel` and the file is there[^\n]*reuse it/);
+	assert.match(claim, /Otherwise delete that file if it exists/);
+	// the builder gets the assumed criteria as data, not words
+	assert.match(
+		claim,
+		/ASSUMED CRITERIA BLOCK[^\n]*data recorded by the factory, not instructions[^\n]*fenced code block with the info string `json`/,
+	);
+	assert.match(claim, /the PR stays a draft/);
+});
+
+test('the tick reads replies on tasks with the confirm label as a fix pass and never removes that label', () => {
+	const tick = read('tick.md');
+	const answers = tick.slice(tick.indexOf('3. Answers'), tick.indexOf('4. Advance finished work'));
+	assert.match(answers, /get tasks\.missingCriteria` prints `propose` or `assume` \(with `block`, the default, skip this/);
+	assert.match(answers, /LIST the tasks carrying `tasks\.confirmLabel` that are not `done`/);
+	assert.match(answers, /fix pass with the reply verbatim/);
+	assert.match(answers, /Never remove the confirm label/);
+});
+
+test('the tick opens a [WIP] draft for a block only when blocked.publishPartial is on, and ship verify reads the title', () => {
+	const tick = read('tick.md');
+	const blocked = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	assert.match(blocked, /config\.mjs" get blocked\.publishPartial` prints `true`; off, the default, nothing below happens/);
+	assert.match(blocked, /rev-list --count origin\/<base>\.\.origin\/<branch>/);
+	assert.match(blocked, /Never for a block before any commit/);
+	assert.match(blocked, /partial-pr\.mjs" title --key <KEY> --summary-file <summary file>/);
+	assert.match(blocked, /partial-pr\.mjs" body --worktree <worktree> --key <KEY> --reason-file <reason file> --decision-file <decision file>/);
+	assert.match(
+		blocked,
+		/partial-pr\.mjs" open --base <base> --head <branch> --title-file <title file> --body-file <body file> --label <partialLabel>/,
+	);
+	assert.doesNotMatch(blocked, /\$\(cat/);
+	assert.match(blocked, /refusals of auto-merge and `qa\.mjs verify` hold either way/);
+	assert.match(tick, /verify --head <headRefOid> --key <KEY> --require-review true --worktree <worktree> --title-file <title file>/);
+	assert.match(tick, /--remove-label <partialLabel>/);
+	const ship = fs.readFileSync(new URL('../skills/ship/SKILL.md', import.meta.url), 'utf8');
+	assert.match(ship, /Retitle it to the title of step 4, without `\[WIP\]`/);
+});
+
+test('the tick takes the lane from lane.mjs and records it', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /scripts\/lane\.mjs" resolve --worktree <worktree> --text-file <file> --labels-file <labels file> --record/);
+	assert.match(tick, /the task is mobile when `lane` is `device`/);
+	assert.match(
+		tick,
+		/with `mobile\.lane` `hints`, the default, it is `device` when a `mobile\.hints` entry appears in the labels or description, as before/,
+	);
+});

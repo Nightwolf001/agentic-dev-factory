@@ -134,6 +134,8 @@ test('the PR is read with the fields the decision needs', async () => {
 		'body',
 		'statusCheckRollup',
 		'baseRefName',
+		'title',
+		'labels',
 	])
 		assert.ok(v[4].split(',').includes(f), f);
 });
@@ -695,4 +697,17 @@ test("the cli reads decisions from the worktree's run.json", async () => {
 	fs.mkdirSync(path.join(bad.wt, '.dev-factory'), { recursive: true });
 	fs.writeFileSync(path.join(bad.wt, '.dev-factory', 'run.json'), '{nope');
 	assert.equal((await run(bad.args(), bad.deps)).result.action, 'merged');
+});
+
+test('a work-in-progress PR (a [WIP] title or the partial label on the PR) is refused and nothing is written', async () => {
+	const config = withCfg({ blocked: { partialLabel: 'factory-wip' } });
+	for (const over of [{ title: '[WIP] Add export [APP-1]' }, { title: 'Add export [APP-1]', labels: [{ name: 'factory-wip' }] }]) {
+		const h = harness({ pr: view(over), config });
+		const r = await run(h.args(), h.deps);
+		assert.equal(r.code, EXIT.REFUSED, JSON.stringify(over));
+		assert.ok(r.result.reasons.includes('it is a work-in-progress draft'), r.result.reasons.join('|'));
+		assert.deepEqual(h.writes(), []);
+	}
+	const plain = harness({ pr: view({ title: 'Add export [APP-1]', labels: [{ name: 'size/s' }] }), config });
+	assert.equal((await run(plain.args(), plain.deps)).code, EXIT.DONE);
 });

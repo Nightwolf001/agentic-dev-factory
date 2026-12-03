@@ -363,6 +363,78 @@ test('environment.directEnv defaults to nothing and is a map of variable names t
 		);
 });
 
+test('tasks.missingCriteria is block by default and refuses anything but block, propose or assume', () => {
+	assert.equal(get('tasks.missingCriteria', { config: load(), env: {} }), 'block');
+	assert.equal(get('tasks.missingCriteria', { config: load(), env: { DF_MISSING_CRITERIA: 'assume' } }), 'assume');
+	for (const ok of ['block', 'propose', 'assume']) assert.deepEqual(withSetting('tasks.missingCriteria', ok), []);
+	for (const bad of ['guess', '', true, null, 'Assume'])
+		assert.ok(
+			withSetting('tasks.missingCriteria', bad).some((p) => /tasks\.missingCriteria must be block, propose or assume/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('tasks.confirmLabel is a label name that differs from every other factory label', () => {
+	assert.equal(load().tasks.confirmLabel, 'factory-confirm');
+	assert.deepEqual(withSetting('tasks.confirmLabel', 'needs-confirming'), []);
+	for (const bad of ['has space', '', 7])
+		assert.ok(
+			withSetting('tasks.confirmLabel', bad).some((p) => /tasks\.confirmLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of ['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'autoMerge.label']) {
+		const same = other.split('.').reduce((o, k) => o[k], load());
+		assert.ok(
+			withSetting('tasks.confirmLabel', same.toUpperCase()).some((p) => /tasks\.confirmLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
+test('caps.maxAssumed is 2 by default, a non-negative integer, and DF_MAX_ASSUMED overrides it', () => {
+	assert.equal(get('caps.maxAssumed', { config: load(), env: {} }), 2);
+	assert.equal(get('caps.maxAssumed', { config: load(), env: { DF_MAX_ASSUMED: '5' } }), 5);
+	assert.deepEqual(withSetting('caps.maxAssumed', 0), []);
+	for (const bad of [-1, 1.5, '2'])
+		assert.ok(
+			withSetting('caps.maxAssumed', bad).some((p) => p.includes('caps.maxAssumed')),
+			JSON.stringify(bad),
+		);
+});
+
+test('blocked.publishPartial is off by default and blocked.partialLabel is a distinct label name', () => {
+	assert.equal(load().blocked.publishPartial, false);
+	assert.equal(load().blocked.partialLabel, 'factory-wip');
+	assert.deepEqual(withSetting('blocked.publishPartial', true), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('blocked.publishPartial', bad).some((p) => /blocked\.publishPartial must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const bad of ['has space', '', 3])
+		assert.ok(
+			withSetting('blocked.partialLabel', bad).some((p) => /blocked\.partialLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of ['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label']) {
+		const same = other.split('.').reduce((o, k) => o[k], load());
+		assert.ok(
+			withSetting('blocked.partialLabel', same).some((p) => /blocked\.partialLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
+test('mobile.lane is hints by default and takes only hints or classify', () => {
+	assert.equal(load().mobile.lane, 'hints');
+	for (const ok of ['hints', 'classify']) assert.deepEqual(withSetting('mobile.lane', ok), []);
+	for (const bad of ['auto', '', null, 1])
+		assert.ok(
+			withSetting('mobile.lane', bad).some((p) => /mobile\.lane must be hints or classify/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
 test('tasks.questionLabel is a label name that differs from the blocked label', () => {
 	assert.deepEqual(withSetting('tasks.questionLabel', 'needs-answer'), []);
 	for (const bad of ['has space', 'semi;colon', '', 7])
@@ -546,6 +618,22 @@ test('setIn project writes .devfactory/config.json and never the legacy file', (
 	assert.ok(fs.existsSync(path.join(repo, '.devfactory/.gitignore')));
 	setIn('project', 'mcp.servers.sentry', true, opts);
 	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers, { context7: true, sentry: true });
+});
+
+test('setIn replaces the settings file whole, so a reader never sees half of it, and keeps its mode', () => {
+	const { opts } = world();
+	const file = setIn('project', 'mcp.servers.context7', true, opts);
+	fs.chmodSync(file, 0o600);
+	const before = fs.statSync(file).ino;
+	setIn('project', 'mcp.servers.sentry', true, opts);
+	assert.notEqual(fs.statSync(file).ino, before, 'a new file was renamed into place, not the old one rewritten');
+	assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcp.servers, { context7: true, sentry: true });
+	assert.deepEqual(
+		fs.readdirSync(path.dirname(file)).filter((n) => n.includes('.tmp')),
+		[],
+		'no temporary file is left behind',
+	);
 });
 
 test('setIn user writes the user file in the state folder and creates the folder', () => {

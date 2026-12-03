@@ -42,6 +42,75 @@ test('items after another heading do not count as criteria', () => {
 	assert.equal(lintTicket('## Acceptance criteria\n## Notes\n- not a criterion here at all\n').length, 1);
 });
 
+const criteria = 'ASSUMED:\n- The list shows an empty state with a testID\n\nQUESTIONS:\n- Should the empty state link to setup?\n';
+const bare = '## Summary\nShow something when the list is empty.\n';
+
+test('a description without criteria passes with a criteria file that has ASSUMED items', async () => {
+	const { criteriaFrom } = await import('../scripts/ticket-lib.mjs');
+	assert.match(lintTicket(bare)[0], /needs acceptance criteria/);
+	assert.deepEqual(lintTicket(bare, { criteria }), []);
+	assert.equal(criteriaFrom(bare, { criteria }), 'file');
+	assert.deepEqual(lintTicket(bare, { criteria: '## ASSUMED:\n- one thing to check\n\n## QUESTIONS:\n- none\n' }), []);
+});
+
+test('an empty ASSUMED section, or a criteria file missing a heading, does not', async () => {
+	const { criteriaFrom } = await import('../scripts/ticket-lib.mjs');
+	for (const c of [
+		'ASSUMED:\n\nQUESTIONS:\n- what is empty?\n',
+		'ASSUMED:\n- a thing that can be checked\n',
+		'QUESTIONS:\n- none\n',
+		'ASSUMED:\nprose that is no list item at all\nQUESTIONS:\n- none\n',
+		'',
+	]) {
+		assert.match(lintTicket(bare, { criteria: c })[0] ?? '', /needs acceptance criteria/, JSON.stringify(c));
+		assert.equal(criteriaFrom(bare, { criteria: c }), null);
+	}
+});
+
+test('a description with its own criteria reports criteriaFrom description and ignores the file', async () => {
+	const { criteriaFrom } = await import('../scripts/ticket-lib.mjs');
+	assert.equal(criteriaFrom(full, { criteria }), 'description');
+	assert.equal(criteriaFrom(full, { criteria: 'nonsense' }), 'description');
+	assert.deepEqual(lintTicket(full, { criteria: 'nonsense' }), []);
+});
+
+test('strict checks still read the description when a criteria file is given', () => {
+	const p = lintTicket('## Summary\nx\n', { strict: true, criteria });
+	assert.equal(p.length, 2);
+	assert.ok(p.every((x) => !/acceptance criteria/.test(x)));
+});
+
+test('without a criteria file the lint is unchanged', () => {
+	for (const text of [full, '## Summary\nDo the thing.', '## Acceptance criteria\n\n## Out of scope\n- x', ''])
+		for (const strict of [false, true]) assert.deepEqual(lintTicket(text, { strict, criteria: null }), lintTicket(text, { strict }));
+});
+
+test('parseCriteria reads the ASSUMED and QUESTIONS items, and a "none" question is no question', async () => {
+	const { parseCriteria } = await import('../scripts/ticket-lib.mjs');
+	assert.deepEqual(parseCriteria(criteria), {
+		assumed: ['The list shows an empty state with a testID'],
+		questions: ['Should the empty state link to setup?'],
+		complete: true,
+	});
+	assert.deepEqual(parseCriteria('ASSUMED:\n- a\nQUESTIONS:\n- none\n'), { assumed: ['a'], questions: [], complete: true });
+	assert.equal(parseCriteria('ASSUMED:\n- a\n').complete, false);
+});
+
+test('parseCriteria keeps at most MAX_ASSUMED items, each short enough to be a run.json decision', async () => {
+	const { parseCriteria, MAX_ASSUMED_ITEMS, MAX_ASSUMED_TEXT } = await import('../scripts/ticket-lib.mjs');
+	const { MAX_DECISION_TEXT } = await import('../scripts/run-context.mjs');
+	const many = `ASSUMED:\n${Array.from({ length: 40 }, (_, i) => `- item ${i} ${'x'.repeat(900)}`).join('\n')}\nQUESTIONS:\n- none\n`;
+	const c = parseCriteria(many);
+	assert.equal(c.assumed.length, MAX_ASSUMED_ITEMS);
+	assert.ok(c.truncated);
+	for (const a of c.assumed) {
+		assert.ok(a.length <= MAX_ASSUMED_TEXT);
+		assert.ok(`Assumed criterion: ${a}`.length <= MAX_DECISION_TEXT);
+		assert.ok(a.endsWith('…'));
+	}
+	assert.equal(parseCriteria('ASSUMED:\n- a\nQUESTIONS:\n- none\n').truncated, undefined);
+});
+
 test('qa.mjs ticket blocked-by reads dependencies from any tracker description as task keys', async () => {
 	const { spawnSync } = await import('node:child_process');
 	const fs = await import('node:fs');

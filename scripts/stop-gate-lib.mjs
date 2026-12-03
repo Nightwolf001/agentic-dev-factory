@@ -59,6 +59,13 @@ export function decide({ run, has, head = '', debug = { rounds: 0, open: [], has
 			unmet: 'no improve.done',
 		};
 	}
+	if (run.role === 'researcher' && run.purpose === 'criteria') {
+		return {
+			finished: has('blocked.json') || has(`../docs/plans/${run.key}/criteria.md`),
+			next: `Write docs/plans/${run.key}/criteria.md: an ASSUMED: heading with the acceptance criteria you assume as list items, then a QUESTIONS: heading with what a person should confirm as list items ("- none" when there is nothing), or write .dev-factory/blocked.json {"reason","decision"}.`,
+			unmet: `no docs/plans/${run.key}/criteria.md`,
+		};
+	}
 	if (run.role === 'researcher') {
 		return {
 			finished: has('blocked.json') || has(`../docs/plans/${run.key}/research.md`),

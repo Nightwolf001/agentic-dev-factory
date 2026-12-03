@@ -4,8 +4,11 @@
 // sandbox: an agent that writes and runs its own program is stopped by the real separation, which is that
 // the builder has no task-tracker or GitHub tools, the scheduler holds the credentials, and the scheduler merges only through
 // automerge.mjs, which a factory agent is refused (gh pr merge stays denied for everyone).
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
 	LIMITS,
 	Unjudgeable,
@@ -296,6 +299,70 @@ const AGENT_MARK = /co-authored-by|noreply@anthropic\.com|generated with\b.{0,40
 const PROGRAM_ENV =
 	/(^|[\s;&|(])(GIT_(SSH|SSH_COMMAND|ASKPASS|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|EXEC_PATH|PROXY_COMMAND|CONFIG_(COUNT|KEY_\d+|VALUE_\d+|GLOBAL|SYSTEM|PARAMETERS))|BASH_ENV|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_(INSERT_LIBRARIES|LIBRARY_PATH)|PROMPT_COMMAND)=/;
 const IDENTITY_ENV = /(^|\s)GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)=/;
+// variables that send gh to another host, as another account, from another configuration or at another repository
+const GH_NAMES = new Set(['GH_HOST', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_CONFIG_DIR', 'GH_REPO']);
+const DECLARERS = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
+const READ_VALUE_OPTS = new Set(['-p', '-d', '-t', '-u', '-n', '-N', '-i', '-C', '-c', '-O', '-s']);
+const ASSIGNMENT = /^([A-Za-z_]\w*)(\[[^\]]*\])?\+?=(.*)$/s;
+const IDENTIFIER = /^[A-Za-z_]\w*$/;
+
+// The variables a command sets, in the places the shell assigns them, so a name inside quoted text (a commit message, an echo,
+// a grep pattern) is not one: leading NAME=value words, env's arguments (env -S strings included), export, declare, typeset,
+// local and readonly arguments however they are quoted, the targets of read, mapfile and readarray, and printf -v. Commands in
+// $(...), backticks and sh -c strings are read too. -> [{ name, value }], value null when the shell reads it from elsewhere. A
+// command with an open quote cannot be split, and every NAME= in it counts.
+export function assignedVariables(command, depth = 0) {
+	command = stripHeredocs(String(command));
+	const parts = splitTop(command);
+	if (!parts) return [...command.matchAll(/([A-Za-z_]\w*)\+?=(\S*)/g)].map((m) => ({ name: m[1], value: shellUnquote(m[2]) }));
+	const out = [];
+	const assign = (word) => {
+		const m = ASSIGNMENT.exec(word);
+		if (m) out.push({ name: m[1], value: m[3] });
+		return !!m;
+	};
+	for (const part of parts) {
+		const raw = tokenize(part.trim().replace(/^[({\s]+/, ''));
+		let i = 0;
+		while (i < raw.length && /^(then|do|else|elif|if|while|until|!|\{|\()$/.test(raw[i])) i++;
+		// a leading assignment is a word the shell reads unquoted up to its =: "GH_TOKEN=x" in quotes is a command name
+		while (i < raw.length && /^[A-Za-z_]\w*(\[[^\]]*\])?\+?=/.test(raw[i]) && assign(shellUnquote(raw[i]))) i++;
+		const words = raw.slice(i).map(shellUnquote);
+		let w = 0;
+		for (;;) {
+			const head = base(words[w] ?? '');
+			if (!Object.hasOwn(WRAPPERS, head)) break;
+			w++;
+			while (w < words.length) {
+				const a = words[w];
+				if (head === 'env' && /^(-S|--split-string)$/.test(a)) {
+					out.push(...assignedVariables(words[w + 1] ?? '', depth + 1));
+					w += 2;
+				} else if (head === 'env' && /^--split-string=/.test(a)) {
+					out.push(...assignedVariables(a.slice(a.indexOf('=') + 1), depth + 1));
+					w++;
+				} else if (a.startsWith('-')) w += WRAPPERS[head].includes(a) ? 2 : 1;
+				else if (head === 'env' && assign(a)) w++;
+				else break;
+			}
+		}
+		const cmd = base(words[w] ?? '');
+		const args = words.slice(w + 1);
+		if (DECLARERS.has(cmd)) for (const a of args) if (!a.startsWith('-')) assign(a);
+		if (['read', 'mapfile', 'readarray'].includes(cmd))
+			for (let j = 0; j < args.length; j++) {
+				if (cmd === 'read' && READ_VALUE_OPTS.has(args[j])) j++;
+				else if (IDENTIFIER.test(args[j])) out.push({ name: args[j], value: null });
+			}
+		if (cmd === 'printf')
+			for (let j = 0; j < args.length; j++) {
+				if (args[j] === '-v') out.push({ name: args[j + 1] ?? '', value: null });
+				else if (/^-v./.test(args[j])) out.push({ name: args[j].slice(2), value: null });
+			}
+	}
+	if (depth < 3) for (const n of nested(command)) out.push(...assignedVariables(n, depth + 1));
+	return out;
+}
 function denyAttribution(sub, rest, seg) {
 	if (sub === 'commit') {
 		if (rest.some((a) => /^--(author|reset-author|trailer)\b/.test(a)))
@@ -696,8 +763,41 @@ const GRAPHQL_HOW =
 const FACTORY_ROLES = new Set(['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter']);
 const ISSUE_WRITES = ['create', 'edit', 'close', 'reopen', 'comment', 'delete', 'transfer', 'lock', 'unlock', 'pin', 'unpin', 'develop'];
 
+// `owner/repo` of a worktree's origin on github.com, lower case, or null when there is none or it is elsewhere. Read only when a
+// command names a repository, and once per worktree.
+const ORIGINS = new Map();
+function originRepo(root) {
+	if (!ORIGINS.has(root)) {
+		const r = spawnSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8', timeout: 5000 });
+		const m = /github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?\/?$/i.exec((r.stdout ?? '').trim());
+		ORIGINS.set(root, r.status === 0 && m ? m[1].toLowerCase() : null);
+	}
+	return ORIGINS.get(root);
+}
+
 function denyGh(args, ctx = {}, seg = '', where = { nested: true }) {
 	const p = ghPositionals(args);
+	// another repository or host chosen by a flag: a run works on its own repository through the gh it was given
+	if (FACTORY_ROLES.has(ctx.role)) {
+		const why = 'gh is not pointed at another repository or host from a run (-R, --repo, --hostname)';
+		if (args.some((a) => a === '--hostname' || a.startsWith('--hostname='))) return why;
+		// judged where the run's worktree is known (the hook always gives it): only its own origin repository may be named
+		if (ctx.root)
+			for (let i = 0; i < args.length; i++) {
+				const a = args[i];
+				const named = a === '-R' || a === '--repo' ? args[i + 1] : a.startsWith('--repo=') ? a.slice(7) : /^-R./.test(a) ? a.slice(2) : null;
+				if (named === null) continue;
+				const own = originRepo(ctx.root);
+				if (
+					!own ||
+					String(named ?? '')
+						.replace(/^(https?:\/\/)?github\.com\//i, '')
+						.replace(/\.git$/, '')
+						.toLowerCase() !== own
+				)
+					return why;
+			}
+	}
 	if (FACTORY_ROLES.has(ctx.role) && p[0] === 'issue' && ISSUE_WRITES.includes(p[1]))
 		return 'issues are the task tracker: only the scheduler writes to it, a factory agent does not (gh issue ' + p[1] + ')';
 	if (ctx.noAttribution && p[0] === 'pr' && ['create', 'edit', 'comment'].includes(p[1]) && AGENT_MARK.test(seg))
@@ -1143,6 +1243,9 @@ export function hitsTrackerHost(inv, ctx = {}, vars = {}) {
 // also through bash), each with the subcommand the shell hands over after quotes are removed. A word built at run time ($cmd,
 // $(...), a brace list) is not a read. `mcp write-config` writes the pass's server file, which is the scheduler's step.
 const CONFIG_READS = new Set(['get', 'agent', 'models', 'validate']);
+const TASK_READS = new Set(['list', 'get', 'comments', 'people']);
+// the sub-commands that write: a script whose name is built at run time is refused when one of these follows it
+const WRITER_SUBS = new Set(['set-state', 'comment', 'status', 'label', 'link', 'block', 'unblock', 'create', 'init', 'publish']);
 const FACTORY_WRITERS = {
 	'config.mjs': {
 		cli: 'config',
@@ -1181,13 +1284,30 @@ const FACTORY_WRITERS = {
 		what: 'usage-ledger writes the pass ledger and the machine usage snapshot; tick.sh runs it around the pass, a factory run never does',
 	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
+	'tasks.mjs': {
+		cli: 'tasks',
+		reads: (a) => TASK_READS.has(a[0]),
+		what: 'the task tracker is written only by the scheduler, not by a factory agent: a factory run only reads it (tasks.mjs list, get, comments, people)',
+	},
+	'partial-pr.mjs': {
+		reads: (a) => a[0] !== 'open',
+		what: "a blocked task's work-in-progress PR is opened only by the scheduler (partial-pr.mjs open runs gh pr create itself)",
+	},
+	'report.mjs': {
+		reads: (a) => a[0] !== 'publish',
+		what: 'the QA report is published only by the scheduler, not by a factory agent (report.mjs publish; building it is fine)',
+	},
 	'install.sh': {
 		cli: 'install',
-		reads: (a) => a.every((w) => w !== '--apply' && !/[$`{]/.test(w)),
-		what: "installing changes the person's launchers, servers, plugins and scheduler: a factory run only shows the plan (install without --apply)",
+		reads: () => false,
+		what: "installing changes the person's launchers, servers, plugins and scheduler: a factory run does not run the installer, not even its plan",
 	},
 };
-const BY_CLI = new Map(Object.entries(FACTORY_WRITERS).map(([script, w]) => [w.cli, script]));
+const BY_CLI = new Map(
+	Object.entries(FACTORY_WRITERS)
+		.filter(([, w]) => w.cli)
+		.map(([script, w]) => [w.cli, script]),
+);
 const RUNTIMES = new Set(['node', 'nodejs', 'bash', 'sh', 'zsh', 'dash', 'ksh']);
 
 // Whether a script named like one of the factory's is the factory's: in the plugin's own folder, or in a folder named `scripts` of a
@@ -1265,7 +1385,19 @@ function denyFactoryWrite(inv, st) {
 			const n = base(a).toLowerCase();
 			return n === 'dev-factory' || n === 'cli.mjs' || Object.hasOwn(FACTORY_WRITERS, n);
 		});
-		if (i < 0) return null;
+		if (i < 0) {
+			// a script named at run time ($S, $(...), a backtick) followed by a tracker or report write could be tasks.mjs or report.mjs
+			const word = scriptWord(cmd, args);
+			const at = word === null ? -1 : args.indexOf(word);
+			if (at >= 0 && WRITER_SUBS.has(args[at + 1])) {
+				const names = candidates(word, st.vars).map((c) => base(c).toLowerCase());
+				if (names.some((n) => n === 'tasks.mjs' || n === 'report.mjs'))
+					return FACTORY_WRITERS[names.find((n) => n === 'tasks.mjs' || n === 'report.mjs')].what;
+				if (/[$`]/.test(base(word)) || names.some((n) => /[$`]/.test(n)))
+					return 'the script is named at run time and is followed by a tracker or report write, so it cannot be told from tasks.mjs or report.mjs; write its path out';
+			}
+			return null;
+		}
 		const name = base(args[i]).toLowerCase();
 		if (name === 'dev-factory') viaCli(args.slice(i + 1));
 		else if (!factoryScript(args[i], st)) return null;
@@ -1279,6 +1411,193 @@ function denyFactoryWrite(inv, st) {
 		return "the factory's command word is built at run time, so it cannot be told from a settings, servers or plugins writer; write it out";
 	if (!script || FACTORY_WRITERS[script].reads(rest)) return null;
 	return FACTORY_WRITERS[script].what;
+}
+
+// The scheduler's own tools: a factory agent does not start a pass, a nested session or a stack step, which would run outside the
+// limits of its own run. The one exception is a builder settling a conflict in its own worktree (stack.mjs sync, exact form), and
+// stack.mjs note, which only prints the line a stacked PR's body carries.
+const SCHEDULER_SCRIPTS = new Set(['tick.sh', 'scheduler.sh', 'install.sh', 'frontier.mjs', 'run-record.mjs', 'open-prs.mjs', 'stack.mjs']);
+const SCHEDULER_CLI = new Set(['tick', 'scheduler', 'install']);
+const CLAUDE_PACKAGE = /@anthropic-ai\/claude-code|(^|\/)claude-code\/cli(\.m?js)?$/i;
+const SHELL_RUNTIMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const schedulerWhy = (name) => `${name} is the scheduler's; a factory agent does not start passes, sessions or stack steps`;
+
+function ownStackStep(rest, ctx, st) {
+	if (rest[0] === 'note') return true;
+	if (ctx.role !== 'builder' || !ctx.root || rest.length !== 5 || rest[0] !== 'sync' || rest[1] !== '--worktree' || rest[3] !== '--ref')
+		return false;
+	const worktree = candidates(rest[2], st.vars)[0] ?? rest[2];
+	if (/[$`*?[{]/.test(worktree) || !path.isAbsolute(worktree) || /[$`*?[{\s]/.test(rest[4]) || rest[4].startsWith('-')) return false;
+	return realPath(path.posix.resolve(worktree)).toLowerCase() === realPath(path.posix.resolve(ctx.root)).toLowerCase();
+}
+
+export function denySchedulerTools({ cmd, args, head = '' }, st, ctx = {}) {
+	const lower = cmd.toLowerCase();
+	if (lower === 'claude') return args[0] === 'plugin' && args[1] === 'validate' ? null : schedulerWhy('claude');
+	// a command word built at run time ($(which claude), `which claude`, C=claude; $C) where the command names claude
+	if (/[$`]/.test(head) && /(^|[^\w.-])claude([^\w.-]|$)/i.test(st.command ?? '')) return schedulerWhy('claude');
+	// find runs its -exec program itself
+	if (cmd === 'find')
+		for (let i = 0; i < args.length - 1; i++)
+			if (/^-(exec|execdir|ok|okdir)$/.test(args[i])) {
+				const name = base(args[i + 1]).toLowerCase();
+				if (name === 'claude' || SCHEDULER_SCRIPTS.has(name)) return schedulerWhy(name);
+			}
+	// a pass's shell script read into this shell
+	if ((lower === 'source' || cmd === '.') && args[0] && SCHEDULER_SCRIPTS.has(base(args[0]).toLowerCase()) && factoryScript(args[0], st))
+		return schedulerWhy(base(args[0]).toLowerCase());
+	const launches = SCRIPT_RUNNERS.has(cmd) || (['npm', 'pnpm', 'yarn'].includes(cmd) && args.some((a) => PACKAGE_EXEC.has(a)));
+	if (launches && args.some((a) => CLAUDE_PACKAGE.test(a) || base(a).toLowerCase() === 'claude')) return schedulerWhy('claude');
+	if (lower === 'dev-factory' && SCHEDULER_CLI.has(args[0])) return schedulerWhy(`dev-factory ${args[0]}`);
+	// the script itself started as a program
+	if (SCHEDULER_SCRIPTS.has(lower)) return lower === 'stack.mjs' && ownStackStep(args, ctx, st) ? null : schedulerWhy(lower);
+	if (!RUNTIMES.has(cmd) && !SCRIPT_RUNNERS.has(cmd)) return null;
+	const i = args.findIndex((a) => {
+		const n = base(a).toLowerCase();
+		return SCHEDULER_SCRIPTS.has(n) || n === 'dev-factory' || n === 'cli.mjs';
+	});
+	if (i >= 0) {
+		const name = base(args[i]).toLowerCase();
+		if (name === 'dev-factory' || name === 'cli.mjs') {
+			if ((name === 'dev-factory' || factoryScript(args[i], st)) && SCHEDULER_CLI.has(args[i + 1]))
+				return schedulerWhy(`dev-factory ${args[i + 1]}`);
+		} else if (factoryScript(args[i], st)) return name === 'stack.mjs' && ownStackStep(args.slice(i + 1), ctx, st) ? null : schedulerWhy(name);
+	}
+	// a shell's script whose name is built at run time could be any of them (node and its kin are refused that by the automerge rule);
+	// a folder built at run time with the name written out is judged by the name, and a string for -c as the commands it holds
+	if (SHELL_RUNTIMES.has(cmd) && !args.some((a) => /^-[a-z]*c[a-z]*$/i.test(a))) {
+		const word = args.find((a) => !a.startsWith('-'));
+		if (word && /[$`]/.test(base(candidates(word, st.vars)[0] ?? word)))
+			return "the script is built at run time, so it cannot be told from the scheduler's own; write the script's path out";
+	}
+	return null;
+}
+
+// A run's own compose project: `df-` and its key, as scripts/e2e-env.sh names it (project_for).
+export const ownProject = (key) =>
+	`df-${String(key)
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]/g, '-')}`;
+const COMPOSE_CHANGES = new Set([
+	...['down', 'rm', 'stop', 'kill', 'restart', 'pause', 'unpause', 'up', 'start', 'create', 'exec', 'run', 'cp'],
+	...['scale', 'watch', 'attach', 'build', 'pull', 'push'],
+]);
+// docker's own commands that change or enter a container or network named by the caller; reading ones (ps, logs, inspect) are not
+const DOCKER_TARGETS = new Set([
+	'exec',
+	'cp',
+	'attach',
+	'stop',
+	'kill',
+	'rm',
+	'restart',
+	'pause',
+	'unpause',
+	'start',
+	'update',
+	'rename',
+	'commit',
+	'export',
+]);
+const DOCKER_READS = new Set(['ls', 'list', 'ps', 'inspect', 'logs', 'top', 'port', 'stats', 'diff']);
+const COMPOSE_VALUE_OPTS = new Set([
+	'-f',
+	'--file',
+	'-p',
+	'--project-name',
+	'--project-directory',
+	'--env-file',
+	'--profile',
+	'--ansi',
+	'--parallel',
+	'--progress',
+]);
+const otherProjectWhy = (what) =>
+	`${what} is another run's or not this run's own; a run starts, stops, enters and removes only its own project (docker compose -p <df-key>, its volumes, cleanup.mjs --worktree <its own worktree>)`;
+
+// The compose project a factory agent names, the volumes it removes and the worktree it cleans up must be its own run's. The
+// scheduler tears down any run; reading another project (ps, logs) is not refused. The hook always knows the run's key and root;
+// a caller that gives neither has nothing to compare with, and that part is not judged. -> a reason or null.
+function denyOtherProject({ cmd, args }, st, ctx) {
+	const own = ctx.key ? ownProject(ctx.key) : null;
+	const word = (w) => candidates(w, st.vars)[0] ?? w;
+	let compose = null;
+	if (cmd === 'docker-compose' && own) compose = args;
+	else if (cmd === 'docker' && own) {
+		const sub = dockerSub(args);
+		const at = args.indexOf(sub);
+		if (sub === 'compose') compose = args.slice(at + 1);
+		else if (sub === 'volume' && ['rm', 'remove'].includes(args[at + 1])) {
+			const names = args.slice(at + 2).filter((a) => !a.startsWith('-'));
+			const bad = names.find((n) => /[$`*?[{]/.test(word(n)) || !word(n).toLowerCase().startsWith(`${own}_`));
+			if (bad || !names.length) return otherProjectWhy(`docker volume rm ${bad ?? ''}`.trim());
+		} else {
+			// a container or network of another run, named as compose names them (df-<key>-<service>-1, df-<key>_default)
+			const action = sub === 'container' || sub === 'network' ? args[at + 1] : sub;
+			const changes =
+				sub === 'network'
+					? ['rm', 'remove', 'connect', 'disconnect'].includes(action)
+					: !DOCKER_READS.has(action) && DOCKER_TARGETS.has(action);
+			if (changes) {
+				const other = args
+					.slice(at + 1)
+					.map((a) => word(a).toLowerCase().split(':')[0])
+					.find((n) => n.startsWith('df-') && n !== own && !n.startsWith(`${own}-`) && !n.startsWith(`${own}_`));
+				if (other) return otherProjectWhy(`docker ${sub}${sub === action ? '' : ` ${action}`} ${other}`);
+			}
+		}
+	}
+	if (compose) {
+		const projects = [];
+		let sub = null;
+		for (let i = 0; i < compose.length && !sub; i++) {
+			const a = compose[i];
+			if (a === '-p' || a === '--project-name') projects.push(compose[++i] ?? '');
+			else if (a.startsWith('--project-name=')) projects.push(a.slice('--project-name='.length));
+			else if (/^-p./.test(a)) projects.push(a.slice(2));
+			else if (COMPOSE_VALUE_OPTS.has(a)) i++;
+			else if (!a.startsWith('-')) sub = a;
+		}
+		if (COMPOSE_CHANGES.has(sub)) {
+			const bad = projects.find((p) => /[$`*?[{]/.test(word(p)) || word(p).toLowerCase() !== own);
+			if (bad !== undefined) return otherProjectWhy(`compose project ${bad}`);
+			// with no name the project comes from the folder or the environment: a change names its own project explicitly
+			if (!projects.length && !st.composeOwn) return otherProjectWhy(`docker compose ${sub} with no -p`);
+		}
+	}
+	// the environment scripts start and stop a run's stack: only its own (--worktree defaults to the folder the command runs in)
+	const envAt = RUNTIMES.has(cmd) ? args.findIndex((a) => ['e2e-env.sh', 'mobile-env.sh'].includes(base(a).toLowerCase())) : -1;
+	if (ctx.root && envAt >= 0 && factoryScript(args[envAt], st)) {
+		const rest = args.slice(envAt + 1);
+		const valueOf = (name) => {
+			const i = rest.indexOf(name);
+			if (i >= 0) return rest[i + 1] ?? '';
+			const eq = rest.find((a) => a.startsWith(`${name}=`));
+			return eq === undefined ? null : eq.slice(name.length + 1);
+		};
+		const w = word(valueOf('--worktree') ?? st.cwd);
+		const key = valueOf('--key');
+		const sameWorktree =
+			!/[$`*?[{]/.test(w) && realPath(path.posix.resolve(st.cwd, w)).toLowerCase() === realPath(path.posix.resolve(ctx.root)).toLowerCase();
+		if (!sameWorktree || (key !== null && (!ctx.key || word(key).toLowerCase() !== String(ctx.key).toLowerCase())))
+			return otherProjectWhy(`${base(args[envAt])} ${rest.join(' ')}`.trim());
+	}
+	const direct = cmd.toLowerCase() === 'cleanup.mjs';
+	const i = direct ? -1 : RUNTIMES.has(cmd) || SCRIPT_RUNNERS.has(cmd) ? args.findIndex((a) => base(a).toLowerCase() === 'cleanup.mjs') : -1;
+	if (ctx.root && (direct || (i >= 0 && factoryScript(args[i], st)))) {
+		// --worktree <its own worktree> (or --worktree=<it>), with --dry-run at most
+		const rest = args.slice(i + 1).filter((a) => a !== '--dry-run');
+		let target = null;
+		if (rest.length === 1 && rest[0].startsWith('--worktree=')) target = rest[0].slice('--worktree='.length);
+		else if (rest.length === 2 && rest[0] === '--worktree') target = rest[1];
+		const w = target === null ? null : word(target);
+		const same =
+			w !== null &&
+			!/[$`*?[{]/.test(w) &&
+			realPath(path.posix.resolve(st.cwd, w)).toLowerCase() === realPath(path.posix.resolve(ctx.root)).toLowerCase();
+		if (!same) return otherProjectWhy(`cleanup.mjs ${rest.join(' ')}`.trim());
+	}
+	return null;
 }
 
 const TAKEOVER_REFUSAL =
@@ -1315,14 +1634,31 @@ function judge(command, ctx) {
 			deny: true,
 			reason: 'dev-factory guard: GIT_SSH_COMMAND, GIT_ASKPASS, GIT_EXTERNAL_DIFF, GIT_CONFIG_*, BASH_ENV, LD_PRELOAD and the like make a program run; a run does not set them',
 		};
+	const assigned = FACTORY_ROLES.has(ctx.role) ? assignedVariables(command) : [];
+	if (assigned.some((v) => GH_NAMES.has(v.name)))
+		return {
+			deny: true,
+			reason: 'dev-factory guard: GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else; a run does not set them',
+		};
 	// the toggle is the owner's: an agent does not switch it on for itself, however the name is written
 	if (FACTORY_ROLES.has(ctx.role) && !ctx.takeover && triesTakeover(command)) return { deny: true, reason: TAKEOVER_REFUSAL };
+	// the compose project set for this or every later command
+	if (ctx.key)
+		for (const { name, value } of assigned)
+			if (name === 'COMPOSE_PROJECT_NAME' && (value === null || /[$`]/.test(value) || value.toLowerCase() !== ownProject(ctx.key)))
+				return { deny: true, reason: `dev-factory guard: ${otherProjectWhy(`COMPOSE_PROJECT_NAME=${value ?? '<read>'}`)}` };
 	// the command's own segments come first (found.own of them), then those nested in substitutions and `sh -c` strings
 	const found = {};
 	const segs = segments(command, 0, found);
 	if (segs.length > LIMITS.segments) throw new Unjudgeable(`more than ${LIMITS.segments} commands`);
 	const { home, stateDir } = envOf(ctx);
-	const st = { cwd: ctx.cwd || process.cwd(), vars: { HOME: home, DF_STATE_DIR: stateDir, PWD: ctx.cwd || process.cwd() } };
+	const st = {
+		cwd: ctx.cwd || process.cwd(),
+		vars: { HOME: home, DF_STATE_DIR: stateDir, PWD: ctx.cwd || process.cwd() },
+		command,
+		// a COMPOSE_PROJECT_NAME set in this command was checked above to be the run's own
+		composeOwn: assigned.some((v) => v.name === 'COMPOSE_PROJECT_NAME'),
+	};
 	// a segment nested in `docker compose ... exec ... sh -c '...'` runs inside the container, which is where the tests belong
 	const execsIn = segs.slice(0, found.own).some((s) => /^docker\s+(compose\s+(\S+\s+)*?)?exec\b/.test(s));
 	const runsInContainer = (index) => execsIn && index >= found.own;
@@ -1344,6 +1680,10 @@ function judge(command, ctx) {
 		if (FACTORY_ROLES.has(ctx.role)) {
 			const config = denyFactoryWrite(inv, st);
 			if (config) return deny(config);
+			const scheduler = denySchedulerTools(inv, st, ctx);
+			if (scheduler) return deny(scheduler);
+			const project = denyOtherProject(inv, st, ctx);
+			if (project) return deny(project);
 		}
 		const machine = denyMachinePaths(seg, inv, ctx, st);
 		if (machine) return deny(machine);
@@ -1390,11 +1730,7 @@ function judge(command, ctx) {
 			});
 		if (!reason && hitsTrackerHost(inv, ctx, st.vars) && (FACTORY_ROLES.has(ctx.role) || !notionUpload(cmd, args)))
 			reason = 'direct task-tracker access is reserved for the scheduler, which sends only QA screenshots to a Notion upload URL';
-		if (!reason && FACTORY_ROLES.has(ctx.role) && /^node\s+\S*tasks\.mjs"?\s+(set-state|comment|status|label|link|block|create|init)\b/.test(seg))
-			reason = 'the task tracker is written only by the scheduler, not by a factory agent (tasks.mjs ' + seg.split(/\s+/)[2] + ')';
-		// publishing the QA report is the scheduler's too: in command mode it runs report.command (building the report is not refused)
-		if (!reason && FACTORY_ROLES.has(ctx.role) && /^node\s+\S*report\.mjs"?\s+publish\b/.test(seg))
-			reason = 'the QA report is published only by the scheduler, not by a factory agent (report.mjs publish)';
+		// tasks.mjs writes and report.mjs publish are refused with the other factory writers (FACTORY_WRITERS), in every launcher form
 		// merging is the scheduler's: automerge.mjs calls gh itself, where no hook sees it, so the one door is closed here
 		const merge = !reason && FACTORY_ROLES.has(ctx.role) ? runsAutoMerge(inv, st.vars, command) : null;
 		if (merge === 'named') reason = "merging is the scheduler's alone, not a factory agent's (automerge.mjs)";
@@ -1441,7 +1777,44 @@ const inOwnProjectCases = (rel, key) => !!key && !rel.split('/').includes('..') 
 
 // Edit, Write and MultiEdit. Vocabulary applies to everyone editing dev-factory/; path protection only inside a factory run.
 // ctx (home, stateDir, env) overrides where the machine's own folders are, for tests.
-export function evaluateEdit({ filePath, text = '', root, active = false, run = null, ...ctx }) {
+// The folder this guard runs from: the plugin that runs the pass, whatever CLAUDE_PLUGIN_ROOT says.
+const GUARD_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP_DIRS = [os.tmpdir(), '/tmp', '/private/tmp'];
+const lowerUnder = (p, dir) => !!dir && p.toLowerCase().startsWith(`${dir.toLowerCase().replace(/\/+$/, '')}/`);
+
+// A real path in the system temp folder that is scratch: not inside a checkout or a run's worktree that happens to live there too.
+function tempScratch(p, tmpDirs) {
+	const tmp = tmpDirs.map((t) => realPath(path.resolve(t))).find((t) => lowerUnder(p, t));
+	if (!tmp) return false;
+	const top = tmp.replace(/\/+$/, '').toLowerCase();
+	for (let dir = path.posix.dirname(p); dir.toLowerCase() !== top && lowerUnder(dir, top); dir = path.posix.dirname(dir))
+		if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, '.dev-factory', 'run.json'))) return false;
+	return true;
+}
+
+// Where a run may write at all: its own worktree, or scratch in the system temp folder, judged on where the file really is (its
+// deepest existing folder resolved, the rest as it would be created), so a link inside the worktree that leads into another
+// worktree or the main checkout is refused, and the same worktree named through /tmp, /var or a linked parent is still its own.
+// The live plugin is refused for every role on the path as written and as it resolves, also when it sits beside the worktree
+// (loaded with --plugin-dir from a checkout). -> a verdict or null.
+function outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs }) {
+	const realRoot = root ? realPath(path.resolve(root)) : null;
+	const own = (p) => lowerUnder(p, realRoot);
+	for (const plugin of [pluginRoot, GUARD_ROOT]) {
+		if (!plugin) continue;
+		const pluginReal = realPath(path.resolve(plugin));
+		// a worktree that lives inside the plugin's folder is still the run's own
+		const worktreeInside = lowerUnder(realRoot ?? '', pluginReal) || lowerUnder(root ?? '', plugin);
+		for (const p of [abs, real])
+			if ((lowerUnder(p, plugin) || lowerUnder(p, pluginReal)) && !(worktreeInside && own(real)))
+				return { deny: true, reason: `dev-factory guard: ${rel} is in the plugin that runs this pass; a ${run.role} does not edit it` };
+	}
+	if (!own(real) && !tempScratch(real, tmpDirs))
+		return { deny: true, reason: `dev-factory guard: ${rel} is outside this run's worktree (${root}); a run edits only its own worktree` };
+	return null;
+}
+
+export function evaluateEdit({ filePath, text = '', root, active = false, run = null, pluginRoot = PLUGIN_ROOT, tmpDirs = TMP_DIRS, ...ctx }) {
 	if (typeof filePath !== 'string' || !filePath) return { deny: false };
 	const rel = normalize(filePath, root);
 	if ((/^dev-factory\//.test(rel) || (run?.role === 'improver' && run.factoryPrefix === '')) && FORBIDDEN.test(text)) {
@@ -1462,12 +1835,16 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	const realRoot = realPath(root);
 	const relReal = real.startsWith(`${realRoot}/`) ? real.slice(realRoot.length + 1) : real;
 	if (relReal !== rel && !relReal.startsWith('/')) {
-		const viaLink = evaluateEdit({ filePath: relReal, text, root: realRoot, active, run, ...ctx });
+		const viaLink = evaluateEdit({ filePath: relReal, text, root: realRoot, active, run, pluginRoot, tmpDirs, ...ctx });
 		if (viaLink.deny) return viaLink;
 	}
 	// run state or a factory file of some other worktree, named by its absolute path
-	if (!abs.startsWith(`${root}/`) && runStatePlace(real))
+	if (!abs.startsWith(`${root}/`) && !lowerUnder(real, realRoot) && runStatePlace(real))
 		return { deny: true, reason: `dev-factory guard: ${rel} is run state or a factory file of another worktree` };
+	if (run?.role) {
+		const outside = outsideRun({ abs, real, root, rel, run, pluginRoot, tmpDirs });
+		if (outside) return outside;
+	}
 	const lowerRel = rel.toLowerCase();
 	const name = path.posix.basename(lowerRel);
 	if (
@@ -1495,15 +1872,25 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 			: { deny: true, reason: `dev-factory guard: a promoter edits only AGENTS.md files outside dev-factory/ (got ${rel})` };
 	}
 	if (run?.role === 'researcher') {
+		// The scheduler writes purpose 'criteria' only when tasks.missingCriteria is propose or assume: that researcher drafts the
+		// task's criteria and writes that one file instead of research.md, never both.
+		if (run.purpose === 'criteria') {
+			const own = `docs/plans/${run.key}/criteria.md`;
+			return rel === own ? { deny: false } : { deny: true, reason: `dev-factory guard: a researcher drafting criteria writes only ${own}` };
+		}
 		const own = `docs/plans/${run.key}/research.md`;
 		return rel === own ? { deny: false } : { deny: true, reason: `dev-factory guard: a researcher writes only ${own}` };
 	}
+	// a task's drafted criteria are the researcher's words a person confirms: nobody else rewrites them (as reviewers, debuggers and
+	// promoters write nothing here either)
+	if (run && /^docs\/plans\/[^/]+\/criteria\.md$/i.test(rel))
+		return { deny: true, reason: `dev-factory guard: criteria.md is written only by a researcher drafting criteria (got ${rel})` };
 	if (run?.role === 'improver') {
 		// An improver may change the factory, except the files that enforce its own limits.
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')
 		const prefix = run.factoryPrefix ?? 'dev-factory/';
 		const enforcement = new RegExp(
-			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
+			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
 		);
 		if (enforcement.test(rel))
 			return {

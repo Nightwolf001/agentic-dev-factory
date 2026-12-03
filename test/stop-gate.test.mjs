@@ -384,3 +384,19 @@ test('a builder that owns the run keeps its refused build.done set aside, and an
 	assert.equal(exists(other, 'build.refused'), false);
 	assert.equal(exists(other, 'stop-nudges'), false);
 });
+
+test('the stop gate lets a criteria researcher stop on criteria.md or blocked.json and holds it without either', () => {
+	const run = { role: 'researcher', purpose: 'criteria', key: 'APP-1' };
+	assert.equal(decide({ run, has: has('../docs/plans/APP-1/criteria.md') }).finished, true);
+	assert.equal(decide({ run, has: has('blocked.json') }).finished, true);
+	const held = decide({ run, has: has('../docs/plans/APP-1/research.md') });
+	assert.equal(held.finished, false, 'research.md does not finish a criteria researcher');
+	assert.match(held.next, /docs\/plans\/APP-1\/criteria\.md/);
+	assert.match(held.next, /ASSUMED:/);
+	assert.match(held.unmet, /criteria\.md/);
+	// a plain researcher is judged as before
+	const plain = { role: 'researcher', key: 'APP-1' };
+	assert.equal(decide({ run: plain, has: has('../docs/plans/APP-1/research.md') }).finished, true);
+	assert.equal(decide({ run: plain, has: has('../docs/plans/APP-1/criteria.md') }).finished, false);
+	assert.equal(decide({ run: plain, has: has() }).unmet, 'no docs/plans/APP-1/research.md');
+});

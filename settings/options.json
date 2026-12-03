@@ -44,6 +44,19 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"tasks.missingCriteria": {
+			"group": "Tasks",
+			"title": "A task with no acceptance criteria: block, propose or assume",
+			"type": "string",
+			"scopeHint": "project",
+			"env": "DF_MISSING_CRITERIA"
+		},
+		"tasks.confirmLabel": {
+			"group": "Tasks",
+			"title": "Label for assumed criteria nobody confirmed",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"tasks.fixComment": {
 			"group": "Tasks",
 			"title": "Fix-pass comment",
@@ -80,6 +93,18 @@
 			"type": "boolean",
 			"scopeHint": "project",
 			"env": "DF_AGENT_DECIDES"
+		},
+		"blocked.publishPartial": {
+			"group": "Tasks",
+			"title": "Open a [WIP] draft PR for a blocked task",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"blocked.partialLabel": {
+			"group": "Tasks",
+			"title": "Label for a [WIP] draft PR",
+			"type": "string",
+			"scopeHint": "project"
 		},
 		"sources.local.dir": {
 			"group": "Sources",
@@ -317,6 +342,13 @@
 			"title": "Agent decisions per task",
 			"type": "number",
 			"scopeHint": "project"
+		},
+		"caps.maxAssumed": {
+			"group": "Caps and budgets",
+			"title": "Tasks built on assumed criteria at once",
+			"type": "number",
+			"scopeHint": "project",
+			"env": "DF_MAX_ASSUMED"
 		},
 		"caps.frontierRepeatHours": {
 			"group": "Caps and budgets",
@@ -578,6 +610,12 @@
 			"group": "Mobile lane",
 			"title": "Words that mark a mobile task",
 			"type": "list",
+			"scopeHint": "project"
+		},
+		"mobile.lane": {
+			"group": "Mobile lane",
+			"title": "How a task's lane is chosen: hints or classify",
+			"type": "string",
 			"scopeHint": "project"
 		},
 		"mobile.metroPort": {

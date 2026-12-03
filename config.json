@@ -4,6 +4,8 @@
 		"label": "dev-factory",
 		"blockedLabel": "factory-blocked",
 		"questionLabel": "factory-question",
+		"confirmLabel": "factory-confirm",
+		"missingCriteria": "block",
 		"fixComment": "dev-factory fix",
 		"ignoreCommentAuthors": [],
 		"placeholderKey": "TASK-000",
@@ -120,7 +122,9 @@
 		"allowDecisions": false
 	},
 	"blocked": {
-		"agentDecides": false
+		"agentDecides": false,
+		"publishPartial": false,
+		"partialLabel": "factory-wip"
 	},
 	"caps": {
 		"maxOpenPrs": 3,
@@ -134,6 +138,7 @@
 		"maxBudgetUsd": 40,
 		"maxResumes": 2,
 		"maxDecisions": 1,
+		"maxAssumed": 2,
 		"frontierRepeatHours": 6,
 		"maxStackDepth": 3,
 		"maxStackedPrs": 10
@@ -208,6 +213,7 @@
 	"mobile": {
 		"appDir": null,
 		"hints": ["mobile app", "iOS", "Android"],
+		"lane": "hints",
 		"metroPort": 8081,
 		"prepare": null,
 		"install": "yarn install --frozen-lockfile",

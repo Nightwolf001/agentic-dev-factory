@@ -520,7 +520,20 @@ export function writeRun(worktree, patch, env = process.env) {
 	if (typeof merged.key !== 'string' || !merged.key) throw new Error('run.json needs a key (the task key): none given and none in the file');
 	if (merged.role !== undefined && !ROLES.includes(merged.role))
 		throw new Error(`role must be one of ${ROLES.join(', ')} (got ${JSON.stringify(merged.role)})`);
-	if (merged.decisions !== undefined) checkDecisions(merged.decisions);
+	if (merged.decisions !== undefined) {
+		checkDecisions(merged.decisions);
+		// a pass that writes the earlier decisions with new ones (a claim taken up again) keeps each once, the first in place
+		const seen = new Set();
+		merged.decisions = merged.decisions.filter((d) => {
+			const id = JSON.stringify([d.option ?? '', d.why ?? '', d.followup ?? '']);
+			return seen.has(id) ? false : seen.add(id);
+		});
+	}
+	// purpose 'criteria' marks a researcher dispatched to draft a task's acceptance criteria (tasks.missingCriteria propose or assume)
+	if (merged.purpose !== undefined && merged.purpose !== 'criteria')
+		throw new Error(`purpose must be criteria or null (got ${JSON.stringify(merged.purpose)})`);
+	if (merged.purpose === 'criteria' && merged.role !== 'researcher')
+		throw new Error('purpose criteria belongs to a researcher run: write purpose null with any other role');
 	// before the new role is on disk, so no agent of the old stage ever resolves to the new one
 	if (Object.hasOwn(patch, 'role')) unbindWorktree(worktree, env);
 	fs.mkdirSync(dir, { recursive: true });

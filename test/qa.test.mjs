@@ -62,6 +62,20 @@ test('start refuses a dirty tree and a ticket with no authored case', () => {
 	);
 });
 
+test('verify refuses a [WIP] title and accepts the same head once retitled; without a title it is unchanged', () => {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'pass', assertion: 'login screen shows the arm button', screenshot: png(root, 'a', 1) });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible after tap', screenshot: png(root, 'b', 2) });
+	done({ root, run: m.run });
+	const head = g(root, 'rev-parse', 'HEAD');
+	for (const t of ['[WIP] Arm button [APP-1]', '  [wip] arm [APP-1]', '[Wip]x'])
+		refused(() => verify({ root, head, run: m.run, prTitle: t }), /the PR is a work-in-progress draft \(\[WIP\] title\)/);
+	assert.equal(verify({ root, head, run: m.run, prTitle: 'Arm button [APP-1]' }).ok, true);
+	assert.equal(verify({ root, head, run: m.run, prTitle: 'Arm button, not [WIP] [APP-1]' }).ok, true);
+	assert.deepEqual(verify({ root, head, run: m.run }), verify({ root, head, run: m.run, prTitle: undefined }));
+});
+
 test('a full walk passes and verify accepts the recorded head', () => {
 	const root = makeRepo();
 	const m = start({ root, key: 'APP-1', profile: 'web' });
@@ -71,6 +85,72 @@ test('a full walk passes and verify accepts the recorded head', () => {
 	const res = done({ root, run: m.run });
 	assert.equal(res.verdict, 'pass');
 	assert.equal(verify({ root, head: g(root, 'rev-parse', 'HEAD'), run: m.run }).ok, true);
+});
+
+test('two records of one case at different steps keep both assertions', () => {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'login screen shows the email field',
+		screenshot: png(root, 'a', 1),
+		step: 1,
+	});
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'home screen shows the arm button',
+		screenshot: png(root, 'b', 2),
+		step: 2,
+	});
+	const c = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory/qa', `run-${m.run}.json`), 'utf8')).cases.find((x) => x.slug === 'login');
+	assert.equal(c.assertions.length, 2);
+	assert.deepEqual(
+		c.assertions.map((x) => [x.step, x.assertion]),
+		[
+			[1, 'login screen shows the email field'],
+			[2, 'home screen shows the arm button'],
+		],
+	);
+	assert.ok(c.assertions.every((x) => typeof x.at === 'string'));
+	assert.equal(c.assertion, 'home screen shows the arm button', 'the newest stays where readers look');
+});
+
+// A walked run, and verify run as the scheduler runs it, from the repository, whose settings decide the review steps.
+function verifyCli(settings) {
+	const root = makeRepo();
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'pass', assertion: 'login screen shows the arm button', screenshot: png(root, 'a', 1) });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible after tap', screenshot: png(root, 'b', 2) });
+	done({ root, run: m.run });
+	g(root, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory/.gitignore'), '*\n');
+	fs.writeFileSync(path.join(root, '.devfactory/config.json'), settings);
+	return spawnSync(process.execPath, [QA, 'verify', '--worktree', root, '--head', g(root, 'rev-parse', 'HEAD'), '--run', String(m.run)], {
+		cwd: root,
+		encoding: 'utf8',
+		env: { ...process.env, DF_STATE_DIR: `${root}-state` },
+	});
+}
+
+test('verify refuses with the reason when the project settings file is not JSON', () => {
+	const r = verifyCli('{');
+	assert.notEqual(r.status, 0, r.stdout);
+	assert.match(r.stderr, /verify cannot read the settings/);
+	assert.match(r.stderr, /config\.json/);
+	assert.match(r.stderr, /data, infra and security steps cannot be known/);
+});
+
+test('verify still passes with a valid settings file', () => {
+	const r = verifyCli(JSON.stringify({ review: {} }));
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(JSON.parse(r.stdout).ok, true);
 });
 
 test('record refuses weak evidence', () => {
@@ -1790,4 +1870,94 @@ test('a tree-reading command with one bound worktree uses it, with none uses the
 	assert.notEqual(bad.status, 0);
 	assert.match(bad.stderr, /^qa: /m);
 	assert.doesNotMatch(bad.stderr, /\n\s+at /);
+});
+
+function lintFixture() {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-qa-lint-'));
+	const bare = path.join(dir, 'bare.md');
+	const own = path.join(dir, 'own.md');
+	const criteria = path.join(dir, 'criteria.md');
+	fs.writeFileSync(bare, '## Summary\nShow something when the list is empty.\n');
+	fs.writeFileSync(own, '## Summary\nx\n\n## Acceptance criteria\n- The empty state shows a testID\n');
+	fs.writeFileSync(criteria, 'ASSUMED:\n- The list shows an empty state\n\nQUESTIONS:\n- none\n');
+	const run = (env, ...args) =>
+		spawnSync(process.execPath, [QA, 'ticket', 'lint', ...args], { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' });
+	return { dir, bare, own, criteria, run };
+}
+
+test('without --criteria-file ticket lint prints and refuses exactly as before, whatever tasks.missingCriteria says', () => {
+	const { bare, own, run } = lintFixture();
+	for (const env of [{}, { DF_MISSING_CRITERIA: 'assume' }]) {
+		const ok = run(env, '--file', own);
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.equal(ok.stdout, '{\n  "ok": true\n}\n');
+		const no = run(env, '--file', bare);
+		assert.equal(no.status, 1);
+		assert.equal(no.stdout, '');
+		assert.match(no.stderr, /^qa: ticket lint failed: needs acceptance criteria: add an Acceptance criteria section/);
+	}
+});
+
+test('qa.mjs verify --title-file refuses a [WIP] title before reading anything else', () => {
+	const root = makeRepo();
+	const t = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-qa-title-')), 'title.txt');
+	fs.writeFileSync(t, '[WIP] Add export [APP-1]\n');
+	const r = spawnSync(process.execPath, [QA, 'verify', '--head', 'abc', '--key', 'APP-1', '--worktree', root, '--title-file', t], {
+		cwd: root,
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /the PR is a work-in-progress draft \(\[WIP\] title\)/);
+});
+
+test('ticket lint --criteria-file is refused while tasks.missingCriteria is block (the default) or the settings are unreadable', () => {
+	const { dir, bare, criteria, run } = lintFixture();
+	const r = run({}, '--file', bare, '--criteria-file', criteria);
+	assert.equal(r.status, 1);
+	assert.equal(r.stdout, '');
+	assert.match(r.stderr, /--criteria-file is used only when tasks\.missingCriteria is propose or assume \(it is block\)/);
+	const broken = path.join(dir, 'broken.json');
+	fs.writeFileSync(broken, '{ not json');
+	const u = run({ DF_CONFIG: broken }, '--file', bare, '--criteria-file', criteria);
+	assert.equal(u.status, 1);
+	assert.match(u.stderr, /cannot read the settings/);
+});
+
+test('ticket lint --criteria-file with tasks.missingCriteria assume or propose says where the criteria came from', () => {
+	const { dir, bare, own, criteria, run } = lintFixture();
+	for (const mode of ['assume', 'propose']) {
+		const env = { DF_MISSING_CRITERIA: mode };
+		const fromFile = run(env, '--file', bare, '--criteria-file', criteria);
+		assert.equal(fromFile.status, 0, fromFile.stderr);
+		assert.deepEqual(JSON.parse(fromFile.stdout), { ok: true, criteriaFrom: 'file' });
+		const fromDescription = run(env, '--file', own, '--criteria-file', criteria);
+		assert.deepEqual(JSON.parse(fromDescription.stdout), { ok: true, criteriaFrom: 'description' });
+	}
+	const empty = path.join(dir, 'empty.md');
+	fs.writeFileSync(empty, 'ASSUMED:\n\nQUESTIONS:\n- what should it show?\n');
+	const r = run({ DF_MISSING_CRITERIA: 'assume' }, '--file', bare, '--criteria-file', empty);
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /needs acceptance criteria/);
+	const missing = run({ DF_MISSING_CRITERIA: 'assume' }, '--file', bare, '--criteria-file', path.join(dir, 'nope.md'));
+	assert.equal(missing.status, 1);
+	assert.doesNotMatch(missing.stderr, /\n\s+at /);
+});
+
+test('qa.mjs ticket criteria prints the parsed criteria file and the run.json decisions the assume path records', () => {
+	const { dir, criteria } = lintFixture();
+	const r = spawnSync(process.execPath, [QA, 'ticket', 'criteria', '--file', criteria, '--confirm-label', 'factory-confirm'], {
+		cwd: dir,
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 0, r.stderr);
+	const out = JSON.parse(r.stdout);
+	assert.deepEqual(out.assumed, ['The list shows an empty state']);
+	assert.deepEqual(out.questions, []);
+	assert.deepEqual(out.decisions, [
+		{
+			option: 'Assumed criterion: The list shows an empty state',
+			why: 'the task had no acceptance criteria (tasks.missingCriteria assume)',
+			followup: 'a person confirms or corrects it and removes the factory-confirm label',
+		},
+	]);
 });

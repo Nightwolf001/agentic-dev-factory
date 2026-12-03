@@ -138,6 +138,56 @@ test('autoMerge.allowDecisions is a project boolean in Git and pull requests, of
 	assert.equal(dig(config, 'autoMerge.allowDecisions'), false);
 });
 
+test('the missing-criteria options are project settings in Tasks and Caps, off (block) by default', () => {
+	const mode = catalog.options['tasks.missingCriteria'];
+	assert.ok(mode, 'tasks.missingCriteria in settings/options.json');
+	assert.equal(mode.group, 'Tasks');
+	assert.equal(mode.type, 'string');
+	assert.match(mode.title, /block, propose or assume/);
+	assert.equal(mode.env, 'DF_MISSING_CRITERIA');
+	assert.equal(dig(config, 'tasks.missingCriteria'), 'block');
+	const label = catalog.options['tasks.confirmLabel'];
+	assert.ok(label, 'tasks.confirmLabel in settings/options.json');
+	assert.equal(label.group, 'Tasks');
+	assert.equal(label.type, 'string');
+	assert.equal(dig(config, 'tasks.confirmLabel'), 'factory-confirm');
+	const cap = catalog.options['caps.maxAssumed'];
+	assert.ok(cap, 'caps.maxAssumed in settings/options.json');
+	assert.equal(cap.type, 'number');
+	assert.equal(cap.env, 'DF_MAX_ASSUMED');
+	assert.equal(dig(config, 'caps.maxAssumed'), 2);
+	for (const o of [mode, label, cap]) {
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+});
+
+test('the partial-PR options are project settings in Tasks, off by default', () => {
+	const on = catalog.options['blocked.publishPartial'];
+	assert.ok(on, 'blocked.publishPartial in settings/options.json');
+	assert.equal(on.type, 'boolean');
+	assert.equal(dig(config, 'blocked.publishPartial'), false);
+	const label = catalog.options['blocked.partialLabel'];
+	assert.ok(label, 'blocked.partialLabel in settings/options.json');
+	assert.equal(label.type, 'string');
+	assert.equal(dig(config, 'blocked.partialLabel'), 'factory-wip');
+	for (const o of [on, label]) {
+		assert.equal(o.group, catalog.options['blocked.agentDecides'].group);
+		assert.ok(o.title);
+		assert.equal(o.scopeHint, 'project');
+	}
+});
+
+test('mobile.lane is a project setting in Mobile lane, hints by default', () => {
+	const o = catalog.options['mobile.lane'];
+	assert.ok(o, 'mobile.lane in settings/options.json');
+	assert.equal(o.group, 'Mobile lane');
+	assert.equal(o.type, 'string');
+	assert.match(o.title, /hints or classify/);
+	assert.equal(o.scopeHint, 'project');
+	assert.equal(dig(config, 'mobile.lane'), 'hints');
+});
+
 test('coverage.lcovPath is a list, and an older string value is still shown for editing', () => {
 	assert.equal(catalog.options['coverage.lcovPath'].type, 'list');
 	assert.deepEqual(dig(config, 'coverage.lcovPath'), ['coverage/lcov.info']);

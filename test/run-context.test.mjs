@@ -637,3 +637,25 @@ test('run-context write --json-file reads the object from a file', () => {
 	assert.equal(cli(env, 'write', '--worktree', worktree, '--json-file', path.join(base, 'nope.json')).status, 3);
 	assert.equal(cli(env, 'write', '--worktree', worktree, '--json-file', f, '--json', '{}').status, 3);
 });
+
+test('run.json purpose is criteria or absent, and only on a researcher run; null removes it', () => {
+	const { worktree, env } = freshWorktree();
+	assert.equal(write(env, worktree, { key: 'APP-7', role: 'researcher', purpose: 'criteria' }).status, 0);
+	assert.equal(readRun(worktree).purpose, 'criteria');
+	assert.notEqual(write(env, worktree, { role: 'builder' }).status, 0, 'a builder run cannot keep the criteria purpose');
+	assert.equal(write(env, worktree, { role: 'builder', purpose: null }).status, 0);
+	assert.equal(readRun(worktree).purpose, undefined);
+	for (const bad of ['other', '', 1, true])
+		assert.notEqual(write(env, worktree, { role: 'researcher', purpose: bad }).status, 0, JSON.stringify(bad));
+});
+
+test('a decisions write keeps each decision once, the first in place', () => {
+	const { worktree, env } = freshWorktree();
+	const a = { option: 'Assumed criterion: x', why: 'w', followup: 'f' };
+	const b = { option: 'B', why: '', followup: '' };
+	assert.equal(write(env, worktree, { key: 'APP-7', decisions: [a, b, { ...a }, b, a] }).status, 0);
+	assert.deepEqual(readRun(worktree).decisions, [a, b]);
+	// the same option with another reason is another decision
+	assert.equal(write(env, worktree, { decisions: [a, { ...a, why: 'other' }] }).status, 0);
+	assert.equal(readRun(worktree).decisions.length, 2);
+});

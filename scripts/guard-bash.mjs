@@ -88,6 +88,7 @@ function judge(evt, factory) {
 		trackerHosts,
 		branch: run?.branch,
 		key: run?.key,
+		root: resolved.root,
 		role: factory && run ? judgedRole(run) : run?.role,
 		containerOnly,
 		hostDirs,

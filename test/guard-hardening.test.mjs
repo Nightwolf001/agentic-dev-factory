@@ -1,8 +1,11 @@
+import './isolate-state.mjs';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { evaluate, evaluateEdit, segments, stripHeredocs } from '../scripts/guard-lib.mjs';
 import { ancestorOfProtected, braceExpand, expandVars, protectedPlace, runStatePlace, runStateRoot } from '../scripts/guard-paths.mjs';
 
@@ -397,4 +400,544 @@ test('a method or body field behind the boolean -i on gh api is a write', () => 
 
 test('quoted and escaped gh subcommands are judged as the shell reads them', () => {
 	for (const c of ["gh 'pr' merge 1", 'gh "pr" merge 1', 'gh p\\r merge 1', "gh pr 'merge' 1"]) denied(c);
+});
+
+// ---- Hook payloads, fed to the real hook scripts as Claude Code runs them: a session in `repo`, two ticket worktrees beside it ----
+
+const SCRIPTS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+const PLUGIN = path.resolve(SCRIPTS, '..');
+const RUN_CONTEXT = path.join(SCRIPTS, 'run-context.mjs');
+const BUILDER = 'dev-factory:factory-builder';
+
+// `parent` given: the folders are named as written there (a symlinked parent, /tmp or /var on macOS), never by their real path
+function fixture(role = 'builder', parent = null) {
+	const dir = parent ? fs.mkdtempSync(path.join(parent, 'df-hard-')) : fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-')));
+	const repo = path.join(dir, 'repo');
+	// a main checkout is a git checkout
+	fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+	const env = { ...process.env, DF_STATE_DIR: path.join(dir, 'state'), DF_ACTIVE: '1' };
+	const worktree = (key) => {
+		const w = path.join(dir, '.worktrees', key);
+		fs.mkdirSync(path.join(w, '.dev-factory'), { recursive: true });
+		fs.mkdirSync(path.join(w, 'src'), { recursive: true });
+		fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key, role, branch: `feat/${key}` }));
+		return w;
+	};
+	return { dir, repo, env, one: worktree('APP-1'), two: worktree('APP-2') };
+}
+
+const hook = (script, env, evt) => spawnSync(process.execPath, [path.join(SCRIPTS, script)], { input: JSON.stringify(evt), env, encoding: 'utf8' });
+const who = (agent_type, agent_id) => ({ agent_type, agent_id });
+const bashHook = (env, cwd, w, command) => hook('guard-bash.mjs', env, { cwd, tool_input: { command }, ...w });
+const writeHook = (env, cwd, w, file) =>
+	hook('edit-guard.mjs', env, { cwd, tool_name: 'Write', tool_input: { file_path: file, content: 'x' }, ...w });
+// a factory agent bound to APP-1, as its first command binds it
+function bound(f, type = BUILDER, id = 'b1') {
+	const w = who(type, id);
+	const r = bashHook(f.env, f.repo, w, `node "${RUN_CONTEXT}" bind --worktree ${f.one}`);
+	assert.equal(r.status, 0, r.stderr);
+	return w;
+}
+
+test('a bound builder writes its own worktree however its folder is named: a symlinked parent, /tmp, /var, a new folder', () => {
+	const linked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-link-')), 'link');
+	fs.symlinkSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-hard-real-')), linked);
+	const parents = [linked, '/tmp', os.tmpdir()];
+	// on macOS /var is a link to /private/var, and os.tmpdir() is under it
+	if (fs.existsSync('/var/tmp')) parents.push('/var/tmp');
+	for (const parent of parents) {
+		const f = fixture('builder', parent);
+		const b = bound(f);
+		for (const file of [
+			path.join(f.one, 'src', 'a.js'),
+			path.join(f.one, 'new', 'deeper', 'b.js'),
+			path.join(f.one, '.dev-factory', 'build.done'),
+			path.join(f.one, '.dev-factory', 'blocked.json'),
+		]) {
+			const r = writeHook(f.env, f.repo, b, file);
+			assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+		}
+		// and the limits still hold in the same form
+		for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'a.js'), path.join(f.one, '.dev-factory', 'run.json')])
+			assert.equal(writeHook(f.env, f.repo, b, file).status, 2, file);
+	}
+});
+
+test('a bound builder writes only inside its own worktree: not another ticket, not the main checkout, not through a link', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'src', 'a.js')]) {
+		const r = writeHook(f.env, f.repo, b, file);
+		assert.equal(r.status, 2, file);
+		assert.match(r.stderr, /outside this run's worktree/, file);
+	}
+	// a link inside its own worktree that leads into another worktree is that other worktree
+	fs.symlinkSync(path.join(f.two, 'src'), path.join(f.one, 'other'));
+	const viaLink = writeHook(f.env, f.repo, b, path.join(f.one, 'other', 'a.js'));
+	assert.equal(viaLink.status, 2, viaLink.stderr);
+	assert.match(viaLink.stderr, /outside this run's worktree/);
+	// so is a link in the temp folder that leads there, and a checkout or a run that happens to sit in the temp folder
+	const tmpLink = path.join(f.dir, 'l');
+	fs.symlinkSync(path.join(f.two, 'src'), tmpLink);
+	assert.equal(writeHook(f.env, f.repo, b, path.join(tmpLink, 'a.js')).status, 2);
+	assert.equal(writeHook(f.env, f.repo, b, path.join(f.repo, 'a.js')).status, 2);
+});
+
+test('a bound builder still writes its own files and the system temp folder', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const file of [
+		path.join(f.one, 'src', 'a.js'),
+		path.join(f.one, '.dev-factory', 'build.done'),
+		path.join(os.tmpdir(), 'df-scratch', 'notes.md'),
+		path.join(f.dir, 'scratch', 'notes.md'),
+		'/tmp/df-scratch.txt',
+		'/private/tmp/df-scratch.txt',
+	]) {
+		const r = writeHook(f.env, f.repo, b, file);
+		assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+	}
+});
+
+test('the plugin that runs the pass is refused by its own location, for every role, with its own reason', () => {
+	const f = fixture();
+	const b = bound(f);
+	// the copy this hook runs from (wherever this checkout is, an older rule may refuse it first, so only the refusal is checked)
+	assert.equal(writeHook(f.env, f.repo, b, path.join(PLUGIN, 'hooks', 'hooks.json')).status, 2);
+	// a plugin loaded with --plugin-dir from a plain folder, as Claude Code names it to the hook
+	const live = path.join(f.dir, 'plugin');
+	fs.mkdirSync(path.join(live, 'hooks'), { recursive: true });
+	const r = writeHook({ ...f.env, CLAUDE_PLUGIN_ROOT: live }, f.repo, b, path.join(live, 'hooks', 'hooks.json'));
+	assert.equal(r.status, 2, r.stderr);
+	assert.match(r.stderr, /the plugin that runs this pass/);
+	assert.doesNotMatch(r.stderr, /outside this run's worktree/);
+	// an improver whose worktree is elsewhere does not edit the live copy either, and neither does a reviewer or a researcher
+	for (const run of [
+		{ role: 'improver', key: 'APP-1', factoryPrefix: '' },
+		{ role: 'reviewer', key: 'APP-1' },
+		{ role: 'researcher', key: 'APP-1' },
+	]) {
+		const e = evaluateEdit({ filePath: path.join(live, 'scripts', 'tasks.mjs'), root: f.one, active: true, run, pluginRoot: live });
+		assert.equal(e.deny, true, run.role);
+		assert.match(e.reason, /the plugin that runs this pass/, run.role);
+	}
+	// a worktree inside the plugin's own folder (a worktree root inside the repository) is still the run's own
+	const root = path.join(live, '.worktrees', 'APP-1');
+	for (const filePath of ['src/a.js', path.join(root, 'src', 'a.js')]) {
+		const inner = evaluateEdit({ filePath, root, active: true, run: { role: 'builder', key: 'APP-1' }, pluginRoot: live });
+		assert.equal(inner.deny, false, inner.reason);
+	}
+	// with no run, the owner edits the plugin as before
+	assert.equal(evaluateEdit({ filePath: path.join(live, 'hooks', 'hooks.json'), root: f.repo, active: true, pluginRoot: live }).deny, false);
+});
+
+test('outside a run nothing changes: an interactive session or the scheduler writes where it likes', () => {
+	const f = fixture();
+	for (const file of [path.join(f.two, 'src', 'a.js'), path.join(f.repo, 'src', 'a.js'), path.join(f.dir, 'elsewhere', 'a.js')]) {
+		const r = writeHook(f.env, f.repo, {}, file);
+		assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+	}
+	assert.equal(evaluateEdit({ filePath: path.join(f.two, 'src', 'a.js'), root: f.repo, active: true, run: null }).deny, false);
+});
+
+// ---- the scheduler's own tools ----
+
+const REVIEWER = 'dev-factory:factory-reviewer';
+const SCHEDULER_WHY = /is the scheduler's; a factory agent does not start passes, sessions or stack steps/;
+const refusedAs = (r, why, c) => {
+	assert.equal(r.status, 2, `should be refused: ${c}`);
+	assert.match(r.stderr, why, c);
+};
+const allowedHook = (r, c) => assert.equal(r.status, 0, `should be allowed: ${c} (${r.stderr})`);
+
+test('a factory agent starts no nested session and none of the scheduler passes', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		'claude -p "x"',
+		'claude --settings /tmp/s.json -p x',
+		'claude --dangerously-skip-permissions',
+		'command claude -p x',
+		'/usr/local/bin/claude -p x',
+		'npx @anthropic-ai/claude-code -p x',
+		'npx -y @anthropic-ai/claude-code@latest -p x',
+		'bunx @anthropic-ai/claude-code -p x',
+		`bash ${s('tick.sh')}`,
+		`bash "${s('scheduler.sh')}" on`,
+		`${s('tick.sh')}`,
+		`sh ${s('install.sh')}`,
+		`bash ${s('install.sh')} --apply`,
+		`node ${s('frontier.mjs')} commit`,
+		`node "${s('frontier.mjs')}" check`,
+		`node ${s('run-record.mjs')} pass`,
+		`node ${s('open-prs.mjs')}`,
+		`node ${s('stack.mjs')} retarget --pr 3 --worktree ${f.one} --to main`,
+		`node ${s('stack.mjs')} plan --file /tmp/t --blockers A-1:done`,
+		`node ${s('stack.mjs')} sync --worktree ${f.two} --ref origin/feat/APP-2`,
+		`node ${s('stack.mjs')} sync --worktree ${f.one} --ref origin/x --force`,
+		`node ${s('cli.mjs')} tick`,
+		'dev-factory scheduler on',
+		'dev-factory install',
+		'bash $X',
+		'X=tick.sh; sh "$X"',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), /dev-factory guard/, c);
+	for (const c of ['claude -p "x"', `node ${s('frontier.mjs')} commit`, `bash ${s('tick.sh')}`, `node ${s('stack.mjs')} retarget --pr 3`])
+		refusedAs(bashHook(f.env, f.repo, b, c), SCHEDULER_WHY, c);
+});
+
+test('the closest legitimate commands still run: the builder settles its own stack, any role prints the stack note', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		`node ${s('stack.mjs')} sync --worktree ${f.one} --ref origin/feat/APP-0`,
+		`node "${s('stack.mjs')}" note --pr 12 --branch feat/APP-0`,
+		'git -C /tmp log --oneline -1',
+		'ls ~/claude-notes',
+		'grep -r claude src',
+		'node scripts/frontier-view.mjs',
+		'bash "$X/scripts/build.sh"',
+		"bash -c 'npm run lint'",
+		`bash ${s('lint-vocabulary.sh')} ${f.one}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the same sync is not a reviewer's
+	const fr = fixture('reviewer');
+	const r = bound(fr, REVIEWER, 'r1');
+	refusedAs(
+		bashHook(fr.env, fr.repo, r, `node ${s('stack.mjs')} sync --worktree ${fr.one} --ref origin/feat/APP-0`),
+		/dev-factory guard/,
+		'reviewer sync',
+	);
+	// the improver's gate validates the plugin it changed
+	for (const c of ['claude plugin validate .', 'claude plugin validate /w/dev-factory'])
+		assert.equal(evaluate(c, { ...base, role: 'improver' }).deny, false, c);
+	// the scheduler itself, with no factory agent, runs its own tools as before
+	for (const c of [`node ${s('frontier.mjs')} check`, `node ${s('stack.mjs')} retarget --pr 3 --worktree ${f.one} --to main`, 'claude -p x'])
+		allowedHook(bashHook(f.env, f.repo, {}, c), c);
+});
+
+// ---- the run's own compose project, volumes and clean-up ----
+
+const OTHER_PROJECT = /another run's|not this run's/;
+
+test("compose, volumes and clean-up of another run's project are refused to a factory agent", () => {
+	const f = fixture();
+	const b = bound(f);
+	const cleanup = path.join(PLUGIN, 'scripts', 'cleanup.mjs');
+	for (const c of [
+		'docker compose -p df-app-2 down -v',
+		'docker compose -f a.yml -p df-app-2 exec -T web ls',
+		'docker compose -pdf-app-2 stop',
+		'docker compose --project-name df-app-2 rm -f',
+		'docker compose --project-name=df-app-2 down',
+		'COMPOSE_PROJECT_NAME=df-app-2 docker compose down',
+		'export COMPOSE_PROJECT_NAME=df-app-2; docker compose down',
+		'docker-compose -p df-app-2 kill',
+		'docker --context x compose -p df-app-2 restart',
+		'docker compose -p "$P" down',
+		'docker volume rm df-app-2_db',
+		'docker volume rm df-app-1_db df-app-2_db',
+		'docker volume remove df-app-1-other_db',
+		'docker volume rm $(docker volume ls -q)',
+		`node ${cleanup} --worktree ${f.two}`,
+		`node ${cleanup} --worktree=${f.two}`,
+		`node ${cleanup}`,
+		`node ${cleanup} --restore`,
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), OTHER_PROJECT, c);
+	// a reviewer cannot reach another project's container either
+	const fr = fixture('reviewer');
+	const r = bound(fr, REVIEWER, 'r1');
+	const c = 'docker compose -f a.yml -p df-app-2 exec -T web npm test';
+	refusedAs(bashHook(fr.env, fr.repo, r, c), OTHER_PROJECT, c);
+	// judged by the key and root the hook passes, in any case and after a cd
+	const ctx = { ...base, key: 'APP-1', root: f.one };
+	for (const c of ['docker compose -p DF-APP-2 down', `cd ${f.two} && node ${cleanup} --worktree .`]) assert.equal(evaluate(c, ctx).deny, true, c);
+	for (const c of ['docker compose -p DF-APP-1 down', `cd ${f.one} && node ${cleanup} --worktree .`]) assert.equal(evaluate(c, ctx).deny, false, c);
+});
+
+test("a factory agent still runs its own project's compose, volumes and clean-up", () => {
+	const f = fixture();
+	const b = bound(f);
+	const cleanup = path.join(PLUGIN, 'scripts', 'cleanup.mjs');
+	for (const c of [
+		'docker compose -f a.yml -f .dev-factory/compose.override.yml -p df-app-1 logs web',
+		'docker compose -f a.yml -p df-app-1 exec -T web npm test',
+		'docker compose -p df-app-1 down -v',
+		'docker compose --project-name=df-app-1 up -d',
+		'COMPOSE_PROJECT_NAME=df-app-1 docker compose down',
+		'docker compose -p df-app-2 logs web',
+		'docker compose -p df-app-2 ps',
+		'docker volume rm df-app-1_db',
+		'docker volume ls',
+		`node ${cleanup} --worktree ${f.one}`,
+		`node ${cleanup} --worktree ${f.one} --dry-run`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the scheduler tears down any run
+	for (const c of ['docker compose -p df-app-2 down -v', `node ${cleanup} --worktree ${f.two}`]) allowedHook(bashHook(f.env, f.repo, {}, c), c);
+});
+
+// ---- gh host and token ----
+
+test('a factory agent does not set the gh host, token, config folder or repository for a command', () => {
+	const f = fixture();
+	const b = bound(f);
+	const GH_WHY = /GH_HOST, GH_TOKEN and the like send gh elsewhere or as someone else/;
+	for (const c of [
+		'GH_HOST=other gh pr view 1',
+		'env GH_TOKEN=x gh api user',
+		'GITHUB_TOKEN=x gh pr list',
+		'GH_CONFIG_DIR=/tmp gh pr list',
+		'GH_ENTERPRISE_TOKEN=x gh pr list',
+		'GH_REPO=someone/else gh pr list',
+		'export GH_HOST=x; gh pr view',
+		'declare -x GH_TOKEN=x; gh pr view',
+		'GH_HOST+=x gh pr view',
+		'read GH_HOST <<< x; gh pr view',
+		'printf -v GH_TOKEN x; gh pr view',
+		'(GH_HOST=x; gh pr view 1)',
+		'export "GH_TOKEN=x"; gh pr view',
+		"export 'GH_HOST'=x; gh pr view",
+		"env -S 'GH_TOKEN=x gh pr list'",
+		'mapfile GH_REPO < f',
+		'printf -vGH_TOKEN x',
+		'echo $(GH_HOST=x gh pr view 1)',
+		'bash -c "GH_HOST=x gh pr view 1"',
+		'if GH_HOST=x gh pr view 1; then true; fi',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), GH_WHY, c);
+	for (const c of [
+		'gh pr view 1',
+		'gh pr list --json number',
+		'grep -rn GH_TOKEN docs',
+		'echo "$GH_HOST"',
+		'MY_GH_HOST_NAME=x true',
+		'git commit -m "Pass COMPOSE_PROJECT_NAME=app and GH_REPO=foo"',
+		'echo "set GH_REPO=foo"',
+		'grep -rn "read GH_TOKEN" docs',
+		'gh pr create --title t --body "GH_HOST=x is not needed"',
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	// the scheduler may still set them
+	allowedHook(bashHook(f.env, f.repo, {}, 'GH_HOST=other gh pr view 1'), 'scheduler');
+});
+
+// ---- review fixes: more ways to the scheduler's tools, other projects and other repositories ----
+
+test('a nested session or a pass is refused when sourced, built at run time or started by find', () => {
+	const f = fixture();
+	const b = bound(f);
+	const s = (name) => path.join(PLUGIN, 'scripts', name);
+	for (const c of [
+		`source ${s('tick.sh')}`,
+		`. ${s('scheduler.sh')} on`,
+		`source "${s('install.sh')}"`,
+		'$(which claude) -p hi',
+		'`which claude` -p hi',
+		'C=claude; $C -p hi',
+		'find . -exec claude -p hi \\;',
+		'find . -name x -execdir /usr/local/bin/claude -p hi +',
+		'npx claude -p hi',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), SCHEDULER_WHY, c);
+	for (const c of [
+		"find . -name '*.js' -exec grep -l claude {} +",
+		'"$HOME/bin/tool" --version',
+		'$(echo ls) src',
+		'grep -rn "which claude" docs',
+		`source ${path.join(f.one, 'env.sh')}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+});
+
+test('compose changes name the run’s own project explicitly, and docker commands on another run’s containers are refused', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const c of [
+		'docker compose -p df-app-2 scale web=2',
+		'docker compose -p df-app-2 watch',
+		'docker compose -p df-app-2 attach web',
+		'docker compose -f a.yml down',
+		'docker compose exec -T web ls',
+		'docker exec df-app-2-web-1 ls',
+		'docker exec -it df-app-10-web-1 sh',
+		'docker container exec df-app-2-web-1 ls',
+		'docker network rm df-app-2_default',
+		'docker cp df-app-2-web-1:/etc/passwd .',
+		'docker compose -p df-app-2 build',
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} down --worktree ${f.two} --key APP-2`,
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} up --worktree ${f.one} --key APP-2`,
+		`cd ${f.two} && bash ${path.join(PLUGIN, 'scripts', 'mobile-env.sh')} down`,
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), OTHER_PROJECT, c);
+	assert.equal(bashHook(f.env, f.repo, b, 'gh --hostname evil.example pr list').status, 2);
+	for (const c of [
+		'docker compose -p df-app-1 scale web=2',
+		'docker compose -f a.yml logs web',
+		'docker compose ps',
+		'COMPOSE_PROJECT_NAME=df-app-1 docker compose down',
+		'docker exec df-app-1-web-1 ls',
+		'docker network rm df-app-1_default',
+		'docker ps --filter name=df-app-2',
+		'docker logs df-app-2-web-1',
+		`bash ${path.join(PLUGIN, 'scripts', 'e2e-env.sh')} up --worktree ${f.one} --key APP-1 --ports direct`,
+		`bash ${path.join(PLUGIN, 'scripts', 'mobile-env.sh')} up --worktree ${f.one}`,
+	])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+});
+
+test('gh is not pointed at another repository or host by a flag', () => {
+	const f = fixture();
+	const b = bound(f);
+	for (const c of [
+		'gh pr view 1 -R other/repo',
+		'gh pr list --repo other/repo',
+		'gh pr list --repo=other/repo',
+		'gh issue list -Rother/repo',
+		'gh api --hostname evil.example user',
+		'gh api --hostname=evil.example user',
+	])
+		refusedAs(bashHook(f.env, f.repo, b, c), /another repository or host/, c);
+	for (const c of ['gh pr view 1', 'gh api repos/o/r/pulls', 'gh pr list --json number --search "repo:x"', 'gh pr view 1 --json title'])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	allowedHook(bashHook(f.env, f.repo, {}, 'gh pr list --repo other/repo'), 'the scheduler');
+	// a worktree whose origin is on github.com may name its own repository, in any of gh's forms
+	spawnSync('git', ['init', '-q', f.one]);
+	spawnSync('git', ['-C', f.one, 'remote', 'add', 'origin', 'git@github.com:Acme/App.git']);
+	for (const c of ['gh pr view 1 -R acme/app', 'gh pr list --repo=Acme/App', 'gh pr view 1 -R github.com/acme/app'])
+		allowedHook(bashHook(f.env, f.repo, b, c), c);
+	for (const c of ['gh pr view 1 -R acme/other', 'gh pr view 1 -R evil.example/acme/app'])
+		refusedAs(bashHook(f.env, f.repo, b, c), /another repository or host/, c);
+});
+
+// ---- the improver's enforcement list ----
+
+test("an improver cannot edit the files that decide a run's identity, merges, hand-offs, takeover and server scope", () => {
+	const e = (name, prefix) =>
+		evaluateEdit({
+			filePath: `${prefix ?? 'dev-factory/'}scripts/${name}.mjs`,
+			root: '/r',
+			active: true,
+			run: { role: 'improver', key: 'APP-5', factoryPrefix: prefix },
+		});
+	for (const name of ['run-context', 'factory-settings', 'automerge', 'automerge-lib', 'handoff', 'takeover', 'mcp-scope'])
+		for (const prefix of [undefined, '']) {
+			const v = e(name, prefix);
+			assert.equal(v.deny, true, `${prefix ?? 'dev-factory/'}${name}`);
+			assert.match(v.reason, /enforces the factory's own limits/);
+		}
+	// it still edits the rest of the factory, a name that only starts like a listed one included
+	for (const name of ['tasks', 'frontier', 'handoff-notes', 'run-record'])
+		for (const prefix of [undefined, '']) assert.equal(e(name, prefix).deny, false, `${prefix ?? 'dev-factory/'}${name}`);
+});
+
+// ---- Missing criteria (tasks.missingCriteria propose or assume): a researcher dispatched to draft criteria ----
+
+const RESEARCHER = 'dev-factory:factory-researcher';
+const asCriteriaRun = (w, key, purpose = 'criteria') =>
+	fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key, role: 'researcher', ...(purpose ? { purpose } : {}) }));
+
+test("a criteria researcher's first Write of docs/plans/APP-1/criteria.md binds it and is allowed", () => {
+	const f = fixture('researcher');
+	asCriteriaRun(f.one, 'APP-1');
+	const q = who(RESEARCHER, 'c1');
+	const r = writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md'));
+	assert.equal(r.status, 0, r.stderr);
+	// bound: its next Write is judged by the same run
+	assert.equal(writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md')).status, 0);
+});
+
+test('a criteria researcher may not write research.md or anything else, and a plain researcher may not write criteria.md', () => {
+	const f = fixture('researcher');
+	asCriteriaRun(f.one, 'APP-1');
+	const q = who(RESEARCHER, 'c1');
+	assert.equal(writeHook(f.env, f.repo, q, path.join(f.one, 'docs', 'plans', 'APP-1', 'criteria.md')).status, 0);
+	for (const rel of ['docs/plans/APP-1/research.md', 'docs/plans/APP-2/criteria.md', 'src/a.js', 'criteria.md']) {
+		const r = writeHook(f.env, f.repo, q, path.join(f.one, rel));
+		assert.equal(r.status, 2, rel);
+		assert.match(r.stderr, /a researcher drafting criteria writes only docs\/plans\/APP-1\/criteria\.md/, rel);
+	}
+	// a plain researcher (no purpose, as every run before this setting): research.md only, exactly as before
+	asCriteriaRun(f.two, 'APP-2', null);
+	const p = who(RESEARCHER, 'p1');
+	const refused = writeHook(f.env, f.repo, p, path.join(f.two, 'docs', 'plans', 'APP-2', 'criteria.md'));
+	assert.equal(refused.status, 2);
+	assert.match(refused.stderr, /a researcher writes only docs\/plans\/APP-2\/research\.md/);
+	assert.equal(writeHook(f.env, f.repo, p, path.join(f.two, 'docs', 'plans', 'APP-2', 'research.md')).status, 0);
+});
+
+test('evaluateEdit: a purpose other than criteria changes nothing, and no other role gains criteria.md', () => {
+	const root = '/work/app';
+	const e = (run, rel) => evaluateEdit({ filePath: path.join(root, rel), root, active: true, run, home: HOME, stateDir: STATE });
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'other' }, 'docs/plans/APP-1/research.md').deny, false);
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'other' }, 'docs/plans/APP-1/criteria.md').deny, true);
+	for (const role of ['reviewer', 'debugger', 'promoter'])
+		assert.equal(e({ key: 'APP-1', role, purpose: 'criteria' }, 'docs/plans/APP-1/criteria.md').deny, true, role);
+});
+
+// ---- Tracker writes and the report's publish, however node is started ----
+
+test('tasks.mjs writes and report.mjs publish are refused to a factory agent in every launcher form', () => {
+	const T = `${PLUGIN}/scripts/tasks.mjs`;
+	const R = `${PLUGIN}/scripts/report.mjs`;
+	const forms = (script, sub) => [
+		`node "${script}" ${sub}`,
+		`node --no-warnings "${script}" ${sub}`,
+		`node -- "${script}" ${sub}`,
+		`node --require ./x.cjs "${script}" ${sub}`,
+		`FOO=1 node "${script}" ${sub}`,
+		`env FOO=1 node "${script}" ${sub}`,
+		`bash -c 'node "${script}" ${sub}'`,
+	];
+	for (const sub of [
+		'set-state A-1 done',
+		'comment A-1 --file c',
+		'label A-1 --remove factory-confirm',
+		'link A-1 --pr 1',
+		'block A-1 --reason r',
+		'create --title t',
+		'init',
+		'status A-1 --run 1 --phase x',
+		'unblock A-1',
+	])
+		for (const c of [...forms(T, sub), `dev-factory tasks ${sub}`, `node "${PLUGIN}/scripts/cli.mjs" tasks ${sub}`])
+			for (const role of ['builder', 'improver', 'promoter']) denied(c, { role });
+	for (const c of forms(R, 'publish --worktree /w --key A-1')) denied(c);
+	// a script whose name is built at run time cannot be told from them
+	denied('S=tasks.mjs; node "$S" label A-1 --remove x');
+	denied('node "$(echo tasks.mjs)" unblock A-1');
+	// reads stay allowed, and building the report
+	for (const sub of ['list --state ready', 'get A-1', 'comments A-1', 'people A-1'])
+		for (const c of [`node "${T}" ${sub}`, `node --no-warnings "${T}" ${sub}`, `dev-factory tasks ${sub}`]) allowed(c);
+	allowed(`node "${R}" build --worktree /w --key A-1`);
+	allowed(`node -- "${R}" build --worktree /w --key A-1`);
+	// a repository's own tasks.mjs (not in a factory folder) is the repository's
+	allowed('node app/tasks.mjs label x');
+	// the scheduler is not a factory role
+	assert.equal(evaluate(`node --no-warnings "${T}" unblock A-1`, { ...base, role: undefined }).deny, false);
+});
+
+test('a builder may not edit criteria.md, which only a criteria researcher writes; its other plan files are unchanged', () => {
+	const root = '/work/app';
+	const e = (run, rel) => evaluateEdit({ filePath: path.join(root, rel), root, active: true, run, home: HOME, stateDir: STATE });
+	const builder = { key: 'APP-1', role: 'builder' };
+	for (const rel of ['docs/plans/APP-1/criteria.md', 'docs/plans/APP-2/criteria.md']) {
+		const r = e(builder, rel);
+		assert.equal(r.deny, true, rel);
+		assert.match(r.reason, /criteria\.md is written only by a researcher drafting criteria/);
+	}
+	assert.equal(e(builder, 'docs/plans/APP-1/notes.md').deny, false);
+	assert.equal(e(builder, 'src/criteria.md').deny, false);
+	assert.equal(e({ key: 'APP-1', role: 'researcher', purpose: 'criteria' }, 'docs/plans/APP-1/criteria.md').deny, false);
+	// partial-pr.mjs open runs gh pr create where no hook sees it: the scheduler's; title and body only print
+	const P = `${PLUGIN}/scripts/partial-pr.mjs`;
+	denied(`node "${P}" open --base main --head b --title-file t --body-file b`);
+	denied(`node --no-warnings "${P}" open --base main --head b --title-file t --body-file b`);
+	allowed(`node "${P}" title --key APP-1 --summary-file s`);
+	// a session with no run (the owner's) is unaffected
+	assert.equal(evaluateEdit({ filePath: path.join(root, 'docs/plans/APP-1/criteria.md'), root, home: HOME, stateDir: STATE }).deny, false);
 });

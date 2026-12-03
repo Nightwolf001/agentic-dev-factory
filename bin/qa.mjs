@@ -9,6 +9,7 @@
 //   qa.mjs done    --run N
 //   qa.mjs mark-na --key KEY --profile web|mobile|service --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
 //   qa.mjs verify  --head SHA (--key KEY | --run N) [--require-review true]   --key finds the run made at that head, or the not-applicable record
+//          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
 //   qa.mjs show    --run N
 //   qa.mjs review record --axis spec|standards --head SHA --summary TEXT --findings JSON   only as the reviewer run.json names for that axis
@@ -18,6 +19,10 @@
 //   qa.mjs debug record --id N --loop CMD --root-cause TEXT --evidence JSON --fix-plan TEXT [--validation-plan TEXT]
 //   qa.mjs debug status | debug block --reason TEXT
 //   qa.mjs ticket lint --file F [--strict true]   exit 1 and list what the issue description lacks
+//          [--criteria-file C]                   accept docs/plans/<KEY>/criteria.md (ASSUMED: and QUESTIONS:) in place of the
+//                                                description's criteria; refused unless tasks.missingCriteria is propose or assume
+//   qa.mjs ticket criteria --file C [--confirm-label L]   {assumed, questions, complete, decisions}: a criteria file parsed (items
+//                                                cut to fit), with the run.json decisions the assume path records
 //   qa.mjs ticket base --file F                   {"base": "<branch>"} from a "Base branch:" line, or null
 //   qa.mjs ticket blocked-by --file F             {"blockedBy": ["KEY", ...]} from a "Blocked by" line or section
 //   qa.mjs ticket remote --file F                 {"remote": {"env", "account"}} from a "Remote-QA:" line, or null
@@ -34,7 +39,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as debugLib from '../scripts/debug-lib.mjs';
-import { load as loadConfig } from '../scripts/config.mjs';
+import { get as getSetting, load as loadConfig } from '../scripts/config.mjs';
 import { globToRegExp, readSealed, stillSealed } from '../scripts/env-build-files.mjs';
 import { isMain } from '../scripts/is-main.mjs';
 import { LEGACY_FILES, PROJECT_FILES, ensureProjectDir } from '../scripts/project-dir.mjs';
@@ -42,7 +47,7 @@ import { ProbeError, probe as sendProbe } from '../scripts/probe-lib.mjs';
 import { redactText } from '../scripts/scrub-lib.mjs';
 import { learningRequired, lintLearnings, parseLearnings } from '../scripts/learnings-lib.mjs';
 import { checkPromotion } from '../scripts/promote-lib.mjs';
-import { lintTicket, parseRemoteQa } from '../scripts/ticket-lib.mjs';
+import { criteriaFrom, lintTicket, parseCriteria, parseRemoteQa } from '../scripts/ticket-lib.mjs';
 import { normaliseRef, parseBlockedBy } from '../scripts/sources/common.mjs';
 import { parseBase, validName } from '../scripts/worktree.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
@@ -528,8 +533,11 @@ export function record({
 			throw new QaError('the probes for this case did not get the expected answer; a pass needs one that did');
 	}
 	c.status = status;
+	// one assertion per capture: a case walked in steps keeps what each step showed; `assertion` stays the newest for its readers
+	const at = new Date().toISOString();
+	c.assertions = [...(Array.isArray(c.assertions) ? c.assertions : []), { step, assertion: assertion.trim(), at }];
 	c.assertion = assertion.trim();
-	c.recordedAt = new Date().toISOString();
+	c.recordedAt = at;
 	writeJson(manifestPath(root, run), m);
 	return { case: c, evidence: added[0] ?? null, evidenceAdded: added.map((e) => ({ type: e.type, file: e.file })) };
 }
@@ -918,8 +926,11 @@ export function verify({
 	base = baseFor(root),
 	noAttribution = false,
 	headName = 'the PR head',
+	prTitle,
 }) {
 	if (!head) throw new QaError('verify needs --head');
+	// a draft opened for a blocked task (blocked.publishPartial) is not a finished PR, whatever its QA says
+	if (typeof prTitle === 'string' && /^\s*\[wip\]/i.test(prTitle)) throw new QaError('the PR is a work-in-progress draft ([WIP] title)');
 	if (run == null && !key) throw new QaError('verify needs --run or --key');
 	const problems = [];
 	let full = head;
@@ -1011,7 +1022,7 @@ export function learningsCheck({ root, key, bodyFile }) {
 	return { ok: true, required: !!required };
 }
 
-export function promoteCheck({ root, base = baseFor(root), cap = 15 }) {
+export function promoteCheck({ root, base = baseFor(root), cap = 15, patterns = [] }) {
 	const names = git(root, 'diff', '--name-only', '--no-renames', `${base}...HEAD`).split('\n').filter(Boolean);
 	const files = names.map((p) => {
 		let before = '';
@@ -1023,6 +1034,15 @@ export function promoteCheck({ root, base = baseFor(root), cap = 15 }) {
 		return { path: p, before, after: fs.existsSync(path.join(root, p)) ? fs.readFileSync(path.join(root, p), 'utf8') : '' };
 	});
 	const problems = checkPromotion(files, { cap });
+	// a promoted rule is read by every later run and by whoever reads the repository: the lines it adds are scrubbed like a PR body
+	for (const f of files) {
+		const had = new Set(f.before.split('\n'));
+		const added = f.after
+			.split('\n')
+			.filter((l) => !had.has(l))
+			.join('\n');
+		for (const x of scrubFindings(added, patterns).slice(0, 10)) problems.push(`${f.path}: an added line holds a ${x.rule} (${x.sample})`);
+	}
 	if (problems.length) throw new QaError(`promote check failed: ${problems.join('; ')}`);
 	return { ok: true, files: names.length };
 }
@@ -1053,6 +1073,17 @@ function cfg() {
 		return loadConfig(); // the defaults with the repository's dev-factory.config.json merged over them
 	} catch {
 		return {};
+	}
+}
+// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra and security
+// steps without a word, so verify refuses instead of passing on the defaults.
+function cfgOrRefuse() {
+	try {
+		return loadConfig();
+	} catch (e) {
+		throw new QaError(
+			`verify cannot read the settings (${e?.message ?? e}), so the data, infra and security steps cannot be known; fix the file and run it again`,
+		);
 	}
 }
 const scrubPatterns = () => cfg().telemetry?.scrubPatterns ?? [];
@@ -1203,24 +1234,27 @@ async function main() {
 			case 'mark-na':
 				result = markNa({ root, key: a.key, profile: a.profile, reason: a.reason });
 				break;
-			case 'verify':
+			case 'verify': {
+				const settings = cfgOrRefuse();
 				result = verify({
 					root,
 					head: a.head,
 					run: num(a.run),
 					key: a.key,
 					requireReview: a['require-review'] === 'true',
-					specialistAxes: cfg().review?.specialistAxes,
-					noAttribution: cfg().git?.agentAttribution !== true,
+					specialistAxes: settings.review?.specialistAxes,
+					noAttribution: settings.git?.agentAttribution !== true,
+					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
 				});
 				break;
+			}
 			case 'learnings':
 				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs learnings check --key KEY');
 				result = learningsCheck({ root, key: a.key, bodyFile: a['body-file'] });
 				break;
 			case 'promote':
 				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs promote check');
-				result = promoteCheck({ root, cap: cfg().improvement?.agentsRuleCap ?? 15 });
+				result = promoteCheck({ root, cap: cfg().improvement?.agentsRuleCap ?? 15, patterns: scrubPatterns() });
 				break;
 			case 'review': {
 				const specialistAxes = cfg().review?.specialistAxes;
@@ -1238,6 +1272,20 @@ async function main() {
 					result = { base: parseBase(fs.readFileSync(a.file, 'utf8')) };
 					break;
 				}
+				if (a._[0] === 'criteria' && a.file) {
+					// read-only: docs/plans/<KEY>/criteria.md parsed, and the run.json decisions the assume path records for it
+					const c = parseCriteria(fs.readFileSync(a.file, 'utf8'));
+					const label = a['confirm-label'] ?? 'tasks.confirmLabel';
+					result = {
+						...c,
+						decisions: c.assumed.map((item) => ({
+							option: `Assumed criterion: ${item}`,
+							why: 'the task had no acceptance criteria (tasks.missingCriteria assume)',
+							followup: `a person confirms or corrects it and removes the ${label} label`,
+						})),
+					};
+					break;
+				}
 				if (a._[0] === 'remote' && a.file) {
 					result = { remote: parseRemoteQa(fs.readFileSync(a.file, 'utf8')) };
 					break;
@@ -1252,11 +1300,28 @@ async function main() {
 				}
 				if (a._[0] !== 'lint' || !a.file)
 					throw new QaError(
-						'usage: qa.mjs ticket lint --file F [--strict true] | ticket base --file F | ticket remote --file F | ticket blocked-by --file F',
+						'usage: qa.mjs ticket lint --file F [--strict true] [--criteria-file C] | ticket criteria --file C | ticket base --file F | ticket remote --file F | ticket blocked-by --file F',
 					);
-				const problems = lintTicket(fs.readFileSync(a.file, 'utf8'), { strict: a.strict === 'true' });
+				const text = fs.readFileSync(a.file, 'utf8');
+				// A criteria file stands in for the description's criteria only when the owner chose tasks.missingCriteria propose or
+				// assume; with block (the default), or settings that cannot be read, the flag is refused and nothing is relaxed.
+				let criteria = null;
+				if (a['criteria-file'] !== undefined) {
+					let mode;
+					try {
+						mode = getSetting('tasks.missingCriteria', { config: loadConfig() });
+					} catch (e) {
+						throw new QaError(`ticket lint cannot read the settings (${e?.message ?? e}), so --criteria-file is refused`);
+					}
+					if (mode !== 'propose' && mode !== 'assume')
+						throw new QaError(
+							`ticket lint --criteria-file is used only when tasks.missingCriteria is propose or assume (it is ${mode ?? 'unset'})`,
+						);
+					criteria = fs.readFileSync(a['criteria-file'], 'utf8');
+				}
+				const problems = lintTicket(text, { strict: a.strict === 'true', criteria });
 				if (problems.length) throw new QaError(`ticket lint failed: ${problems.join('; ')}`);
-				result = { ok: true };
+				result = criteria === null ? { ok: true } : { ok: true, criteriaFrom: criteriaFrom(text, { criteria }) };
 				break;
 			}
 			case 'debug':

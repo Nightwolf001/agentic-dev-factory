@@ -275,6 +275,60 @@ test('a person’s answer to a question the factory asked starts a session; a qu
 	assert.equal((await decide({ cfg, deps: base, state: null })).run, false, 'a source with no comments at all');
 });
 
+const assumedTask = (extra = {}) => task('C-1', { labels: ['dev-factory', 'factory-confirm'], state: 'inReview', ...extra });
+const ASKED = 'Built on assumed criteria.\n\nDecision needed: confirm them\n\n[dev-factory] blocked: question';
+const assumeCfg = { ...cfg, tasks: { ...cfg.tasks, missingCriteria: 'assume' } };
+
+test('a reply on a task carrying the confirm label runs the session', async () => {
+	const base = lists({ 'factory-confirm': [assumedTask()] });
+	const d = await decide({
+		cfg: assumeCfg,
+		deps: { ...base, comments: async () => [cm(ASKED, 'q'), cm('Also handle the empty list', 'r1')] },
+		state: null,
+	});
+	assert.equal(d.run, true);
+	assert.match(d.reason, /1 answered question\(s\) \(C-1\)/);
+	// the label in another case is still found
+	const shouted = lists({ 'FACTORY-CONFIRM': [assumedTask()] });
+	const upper = { ...assumeCfg, tasks: { ...assumeCfg.tasks, confirmLabel: 'FACTORY-CONFIRM' } };
+	assert.equal(
+		(await decide({ cfg: upper, deps: { ...shouted, comments: async () => [cm(ASKED, 'q'), cm('ok but', 'r1')] }, state: null })).run,
+		true,
+	);
+	// a task with both the question and the confirm label counts once
+	const both = assumedTask({ labels: ['dev-factory', 'factory-confirm', 'factory-blocked', 'factory-question'] });
+	const twice = lists({ 'factory-confirm': [both], 'factory-question': [both] });
+	const one = await decide({ cfg: assumeCfg, deps: { ...twice, comments: async () => [cm(ASKED, 'q'), cm('yes', 'r1')] }, state: null });
+	assert.match(one.reason, /1 answered question\(s\) \(C-1\)/);
+});
+
+test("the factory's own comment on a confirm-labelled task is not a reply, and a done task is not read", async () => {
+	const base = lists({ 'factory-confirm': [assumedTask()] });
+	const own = [cm(ASKED, 'q'), cm('[dev-factory] phase: ship done run=1 head=abc', 'p')];
+	assert.equal((await decide({ cfg: assumeCfg, deps: { ...base, comments: async () => own }, state: null })).run, false);
+	const done = lists({ 'factory-confirm': [assumedTask({ state: 'done' })] });
+	assert.equal(
+		(await decide({ cfg: assumeCfg, deps: { ...done, comments: async () => [cm(ASKED, 'q'), cm('yes', 'r')] }, state: null })).run,
+		false,
+	);
+});
+
+test('with tasks.missingCriteria block (the default) the confirm label is never listed, as before', async () => {
+	const labels = [];
+	const base = lists({ 'factory-confirm': [assumedTask()] });
+	const deps = {
+		...base,
+		list: async (f) => {
+			if (f.label) labels.push(f.label);
+			return base.list(f);
+		},
+		comments: async () => [cm(ASKED, 'q'), cm('yes', 'r')],
+	};
+	const d = await decide({ cfg, deps, state: null });
+	assert.equal(d.run, false);
+	assert.ok(!labels.includes('factory-confirm'), labels.join(','));
+});
+
 test('the same answer is not started twice within the repeat window, a new reply is, and so is the same one after the window', async () => {
 	const base = lists({ 'factory-question': [asked()] });
 	const make = (comments) => ({ ...base, comments: async () => comments });

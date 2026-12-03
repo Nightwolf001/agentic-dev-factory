@@ -421,3 +421,45 @@ test('a decisions heading written in bold is caught too', () => {
 		assert.equal(decide(withPr({ body })).action, 'refused', body);
 	assert.equal(decide(withPr({ body: 'We discussed decisions made without a person in the thread.' })).action, 'merge', 'prose is not a heading');
 });
+
+const confirmCfg = (autoMerge = {}) => ({
+	...withCfg(autoMerge),
+	tasks: { ...cfg.tasks, confirmLabel: 'factory-confirm' },
+});
+const UNCONFIRMED = 'it carries assumed criteria nobody confirmed (label factory-confirm)';
+
+test('auto-merge refuses a labelled small PR carrying the confirm label', () => {
+	const r = decide(base({ cfg: confirmCfg(), labels: ['auto-merge', 'factory-confirm'] }));
+	assert.equal(r.action, 'refused');
+	assert.deepEqual(r.reasons, [UNCONFIRMED]);
+	assert.equal(decide(base({ cfg: confirmCfg(), labels: ['factory-confirm'] })).action, 'refused', 'small, no label');
+	assert.equal(decide(withPr({ isDraft: true }, { cfg: confirmCfg(), labels: ['factory-confirm'] })).action, 'refused', 'a draft is not readied');
+});
+
+test('it still refuses with autoMerge.allowDecisions true', () => {
+	const r = decide(base({ cfg: confirmCfg({ allowDecisions: true }), labels: ['factory-confirm'], decisions: 2 }));
+	assert.equal(r.action, 'refused');
+	assert.deepEqual(r.reasons, [UNCONFIRMED]);
+});
+
+test('the confirm label in another case is still found, and without it nothing changes', () => {
+	for (const l of ['FACTORY-CONFIRM', ' Factory-Confirm '])
+		assert.deepEqual(decide(base({ cfg: confirmCfg(), labels: [l] })).reasons, [UNCONFIRMED], l);
+	assert.equal(decide(base({ cfg: confirmCfg(), labels: ['other'] })).action, 'merge');
+	// a config with no confirm label (an older file) and a blank one refuse nothing new
+	assert.equal(decide(base({ labels: [''] })).action, 'merge');
+	assert.equal(decide(base({ cfg: { ...cfg, tasks: { ...cfg.tasks, confirmLabel: '' } }, labels: [''] })).action, 'merge');
+});
+
+const wipCfg = () => ({ ...withCfg({ allowDecisions: true }), blocked: { partialLabel: 'factory-wip' } });
+
+test('auto-merge refuses the partial label and a [WIP] title', () => {
+	const byLabel = decide(base({ cfg: wipCfg(), labels: ['auto-merge', 'Factory-WIP'] }));
+	assert.equal(byLabel.action, 'refused');
+	assert.deepEqual(byLabel.reasons, ['it is a work-in-progress draft']);
+	for (const title of ['[WIP] Add export [APP-1]', ' [wip] x'])
+		assert.deepEqual(decide(withPr({ title, isDraft: true })).reasons, ['it is a work-in-progress draft'], title);
+	// neither: unchanged, and a blank or missing partial label refuses nothing new
+	assert.equal(decide(withPr({ title: 'Add export [APP-1]' }, { cfg: wipCfg() })).action, 'merge');
+	assert.equal(decide(base({ cfg: { ...cfg, blocked: { partialLabel: '' } }, labels: [''] })).action, 'merge');
+});
