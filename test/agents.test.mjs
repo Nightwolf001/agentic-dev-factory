@@ -100,3 +100,13 @@ test('the standards checklist rates a test that mocks the unit under test, or wo
 	assert.match(section, /peer step/, 'a claim that needs a run belongs to the peer step');
 	assert.match(reviewer, /Test quality \(standards step\)/, 'the reviewer is pointed at the checklist');
 });
+
+// review run may take nine minutes; the Bash tool's default limit is two, and a tool call killed at its limit leaves the run behind
+test('the verify prompt and the reviewer give review run a 600000 ms tool timeout, and the reference says what a killed call leaves', () => {
+	const verify = fs.readFileSync(new URL('../skills/review/peer/verify.md', import.meta.url), 'utf8');
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const reference = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	assert.match(verify, /timeout[^\n]*600000/);
+	assert.match(reviewer, /review run[^\n]*600000/);
+	assert.match(reference, /600000[^\n]*process group[^\n]*(left|keeps)/);
+});
