@@ -201,7 +201,7 @@ test('a block the stop gate wrote and a spent QA fix budget are factory blocks, 
 	const tick = read('tick.md');
 	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
 	const exclusions = section6.slice(0, section6.indexOf('settle it instead of blocking'));
-	for (const kind of ['the stop gate let the run go', 'QA fix budget spent']) {
+	for (const kind of ['the stop gate let the run go', 'QA fix budget spent', 'QA failure repeats']) {
 		assert.ok(exclusions.includes(kind), `${kind} is excluded from blocked.agentDecides`);
 		assert.match(section6, new RegExp(`${kind}[^\\n]*--kind factory|--kind factory[^\\n]*${kind}`), `${kind} is a factory block`);
 	}
@@ -527,7 +527,9 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 		'the claim step re-reads the pass spend before each claim',
 	);
 	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
-	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)` or ` deferred=<n> \(budget\)`/);
+	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)` or ` deferred=<n> \(disk\)`/);
+	// a disk the scheduler found low (DF_DISK_LOW) stops new claims, whatever the gate says
+	assert.match(tick, /`DF_DISK_LOW` is `1`[^\n]*Claim no new task this pass, whatever the gate says[^\n]*`deferred=<n> \(disk\)`/);
 });
 
 test('status.md runs the usage report first', () => {
@@ -795,4 +797,45 @@ test('tick: with tasks.stackOnAnyPr a PR the factory only stacks on is a personâ
 	const line = tick.split('\n').find((l) => l.startsWith('Stacking (only when'));
 	assert.match(line, /With `tasks\.stackOnAnyPr` on \(it needs `tasks\.unblockOnPr`\)/);
 	assert.match(line, /never push to it, retarget, fix or auto-merge it/);
+});
+
+test('tick runs the peer step only when review.peer.enabled is true and records a skip with the reason when the prompts are missing', () => {
+	const tick = read('tick.md');
+	const step = tick.split('\n').find((l) => l.trimStart().startsWith('2b. The peer step')) ?? '';
+	assert.match(step, /config\.mjs" get review\.peer\.enabled` prints `true`/);
+	assert.match(step, /off, skip this sub-step entirely/);
+	assert.match(step, /peer-lib\.mjs" prompts --worktree <worktree>/);
+	assert.match(step, /ok:false[^\n]*review skip --axis peer --head <HEAD> --reason "<reason>" --worktree <worktree>/);
+	assert.match(step, /`stage` \(`find`, then `verify`, then `recheck`\)/);
+	assert.match(step, /peer:find`, then `peer:verify`, then `review:peer`/);
+	assert.match(step, /Only confirmed Critical and High peer findings block/);
+	// build and quick run the review exactly as the tick does, so they carry the peer step with it
+	for (const f of ['build.md', 'quick.md']) assert.match(read(f), /review/i, f);
+	assert.match(read('build.md'), /exactly as `commands\/tick\.md` section 4 step 6 describes/);
+});
+
+test('the fix dispatch names repeated findings, and the block after the last round lists them', () => {
+	const tick = read('tick.md');
+	const fix = tick.split('\n').find((l) => l.trimStart().startsWith('4. Fix step:')) ?? '';
+	assert.match(fix, /repeatOf/);
+	assert.match(fix, /raised in round <N> and not fixed/);
+	assert.match(fix, /review not clean after <n> rounds[^\n]*repeated/);
+});
+
+test('the scheduler clears the run role before it records a peer skip', () => {
+	const tick = read('tick.md');
+	const peer = tick.slice(tick.indexOf('2b. The peer step'), tick.indexOf('3. All required steps clean'));
+	assert.match(
+		peer,
+		/run-context\.mjs write` with `role`, `axis` and `stage` null[^\n]*then `node "\$\{CLAUDE_PLUGIN_ROOT\}\/bin\/qa\.mjs" review skip/,
+	);
+});
+
+test('a resume writes qaSince, so a repeated QA failure a person cleared does not stop the resumed run', () => {
+	const tick = read('tick.md');
+	const resume = tick.split('\n').find((l) => l.startsWith('-   Worktree `<worktrees>/<KEY>` exists')) ?? '';
+	assert.match(resume, /`qaSince`/);
+	// the two pass markers move together: a resume sets both to one time, a fresh claim clears both
+	assert.match(resume, /set both `qaSince` and `passStartedAt` to the same current time/);
+	assert.match(tick, /"passStartedAt":null,"qaSince":null/);
 });

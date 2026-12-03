@@ -73,3 +73,51 @@ test('the researcher knows the criteria purpose and the criteria.md format, and 
 	assert.match(ship, /Assumed criterion:[^\n]*Decisions made without a person|Decisions made without a person[^\n]*Assumed criterion:/);
 	assert.match(ship, /tasks\.confirmLabel/);
 });
+
+// Every role can reach the telemetry tools; who may read inside a run is telemetry.allowedRoles (default ["debugger"]), enforced by
+// the MCP guard, so listing the tools widens nothing until a person adds a role.
+test('every factory agent lists the Sentry and Axiom tools, in the plugin and the project form', () => {
+	const names = ['mcp__plugin_dev-factory_sentry', 'mcp__plugin_dev-factory_axiom', 'mcp__sentry', 'mcp__axiom'];
+	for (const f of agents) {
+		const text = fs.readFileSync(new URL(f, dir), 'utf8');
+		const tools = (text.match(/^tools: (.*)$/m)?.[1] ?? '').split(',').map((t) => t.trim());
+		for (const n of names) assert.ok(tools.includes(n), `${f}: lists ${n}`);
+	}
+});
+
+test('the reviewer names the peer axis and its three stages, reads the stage prompt, and never records a skip', () => {
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/review/SKILL.md', import.meta.url), 'utf8');
+	assert.match(reviewer, /^description:[^\n]*peer step[^\n]*find, verify and recheck/m);
+	assert.match(reviewer, /Axis `peer`[^\n]*stage \(`find`, `verify` or `recheck`\)[^\n]*prompt file/);
+	assert.match(reviewer, /review run --worktree <worktree> --head <sha> -- <program> <args>/);
+	assert.match(reviewer, /the scheduler records the skip, you never do/);
+	assert.match(skill, /Only the recheck stage records the axis/);
+	assert.match(skill, /Only a confirmed Critical or High finding blocks/);
+	assert.match(skill, /Only the scheduler skips the step/);
+	for (const stage of ['find', 'verify', 'recheck'])
+		assert.ok(fs.statSync(new URL(`../skills/review/peer/${stage}.md`, import.meta.url)).size > 200, stage);
+});
+
+test('the standards checklist rates a test that mocks the unit under test, or would pass with the change reverted, as High', () => {
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/review/SKILL.md', import.meta.url), 'utf8');
+	const section = skill.split(/^## /m).find((s) => s.startsWith('Test quality (standards step)')) ?? '';
+	assert.ok(section, 'skills/review/SKILL.md has a "Test quality (standards step)" section');
+	assert.match(section, /mocks the unit under test[^\n]*High/);
+	assert.match(section, /would pass with the change reverted[^\n]*High/);
+	assert.match(section, /only checks that a mock was called/);
+	assert.match(section, /skipped or focused test/);
+	assert.match(section, /peer step/, 'a claim that needs a run belongs to the peer step');
+	assert.match(reviewer, /Test quality \(standards step\)/, 'the reviewer is pointed at the checklist');
+});
+
+// review run may take nine minutes; the Bash tool's default limit is two, and a tool call killed at its limit leaves the run behind
+test('the verify prompt and the reviewer give review run a 600000 ms tool timeout, and the reference says what a killed call leaves', () => {
+	const verify = fs.readFileSync(new URL('../skills/review/peer/verify.md', import.meta.url), 'utf8');
+	const reviewer = fs.readFileSync(new URL('factory-reviewer.md', dir), 'utf8');
+	const reference = fs.readFileSync(new URL('../docs/reference.md', import.meta.url), 'utf8');
+	assert.match(verify, /timeout[^\n]*600000/);
+	assert.match(reviewer, /review run[^\n]*600000/);
+	assert.match(reference, /600000[^\n]*process group[^\n]*(left|keeps)/);
+});

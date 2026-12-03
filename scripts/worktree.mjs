@@ -141,6 +141,18 @@ function clearMarkers(worktree) {
 			cleared.push(m);
 		}
 	}
+	// a block a person cleared: the run's QA failures count again from now (bin/qa.mjs reads qaSince), or the same repeated failure
+	// would refuse the first QA run of the resumed pass
+	if (cleared.includes('blocked.json')) {
+		const file = path.join(worktree, '.dev-factory', 'run.json');
+		try {
+			const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+			if (run && typeof run === 'object' && !Array.isArray(run))
+				fs.writeFileSync(file, JSON.stringify({ ...run, qaSince: new Date().toISOString() }, null, 2) + '\n');
+		} catch {
+			/* no run.json: nothing is counted yet */
+		}
+	}
 	return cleared;
 }
 
@@ -149,7 +161,7 @@ const stateDir = () => process.env.DF_STATE_DIR || path.join(os.homedir(), '.dev
 // The uncommitted changes of a worktree as one patch under <state>/backups, untracked files included, before anything is removed.
 // -> { file, skipped }: `file` is null when there was nothing to save, `skipped` names what the patch could not hold (a file over
 // 1 MiB, one past the first 200, one git could not diff), so that a caller about to delete the worktree can refuse instead.
-function backupDiff(worktree, branch) {
+export function backupDiff(worktree, branch, state = stateDir()) {
 	const t = spawnSync('git', ['-C', worktree, 'diff', 'HEAD', '--binary'], { encoding: 'utf8', maxBuffer: 256 << 20 });
 	if (t.error || t.status !== 0)
 		throw new BaseError(
@@ -181,7 +193,7 @@ function backupDiff(worktree, branch) {
 		else extra += d.stdout ?? '';
 	}
 	if (!tracked.trim() && !extra.trim()) return { file: null, skipped };
-	const dir = path.join(stateDir(), 'backups');
+	const dir = path.join(state, 'backups');
 	fs.mkdirSync(dir, { recursive: true });
 	const file = path.join(dir, `${branch.replace(/[^\w.-]+/g, '-')}-${new Date().toISOString().replace(/[:.]/g, '-')}.patch`);
 	fs.writeFileSync(file, tracked + extra);

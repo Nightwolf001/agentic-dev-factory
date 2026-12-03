@@ -15,6 +15,8 @@ import {
 	protectedFrom,
 	pushableBranch,
 	pushBranch,
+	pushRebased,
+	rebaseBranch,
 	retargetable,
 	stackAction,
 	stackNote,
@@ -506,6 +508,8 @@ test('protectedFrom names the configured base and merge-target branches', () => 
 	const cfg = { git: { baseBranch: 'staging' }, pr: { reviewedOnMergeInto: 'qa', doneOnMergeInto: 'prod' } };
 	assert.deepEqual(protectedFrom(cfg).sort(), ['prod', 'qa', 'staging']);
 	assert.deepEqual(protectedFrom({}), []);
+	// a long-lived shared branch (pr.sharedBranches) is never pushed by the factory either
+	assert.deepEqual(protectedFrom({ pr: { sharedBranches: ['qa-env', 'uat'] } }), ['qa-env', 'uat']);
 });
 
 test('pushBranch never force-pushes (a diverged origin makes it throw)', () => {
@@ -741,4 +745,371 @@ test("stack.mjs sync refuses to merge a branch into itself, so a stack base's ow
 	assert.equal(r.status, 1);
 	assert.match(r.stderr, /is the branch being stacked on/);
 	assert.equal(sh(origin, 'rev-parse', 'jo/A-1-billing'), before, 'nothing pushed to it');
+});
+
+// ---- a chained stack is rebased onto where its blocker merged, never merged into a branch that is gone
+const configured = (dir) => {
+	for (const [k, v] of [
+		['user.email', 'o@example.com'],
+		['user.name', 'o'],
+		['commit.gpgsign', 'false'],
+	])
+		sh(dir, 'config', k, v);
+};
+
+// someone else pushes a commit to task/b on origin
+function theirCommit({ origin, dir }) {
+	const other = path.join(dir, 'other');
+	execFileSync('git', ['clone', '-q', '-b', 'task/b', origin, other], { stdio: 'ignore' });
+	configured(other);
+	fs.writeFileSync(path.join(other, 'theirs.txt'), 'theirs\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'theirs');
+	sh(other, 'push', '-q', 'origin', 'task/b');
+	return sh(origin, 'rev-parse', 'task/b');
+}
+
+// task/b stacked on task/a; task/a squash-merged into develop and its branch deleted on origin
+function squashed() {
+	const f = fixture();
+	const { w, write, commit } = f;
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a/one.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b/dep.txt', 'depends on a\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	const blockerHead = sh(w, 'rev-parse', 'task/a');
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '--squash', 'task/a');
+	commit('Squashed A');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'push', '-q', 'origin', '--delete', 'task/a');
+	sh(w, 'checkout', '-q', 'task/b');
+	return { ...f, blockerHead };
+}
+
+test("rebaseBranch moves only the dependent's own commits onto the new base", () => {
+	const { w, origin, blockerHead } = squashed();
+	const lease = sh(origin, 'rev-parse', 'task/b');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'rebased');
+	assert.equal(r.lease, lease);
+	assert.equal(sh(w, 'rev-parse', 'HEAD~1'), sh(w, 'rev-parse', 'origin/develop'), 'one commit on top of the new base');
+	assert.equal(sh(w, 'diff', '--name-only', 'origin/develop...HEAD'), 'b/dep.txt');
+	// a second run (the push failed in between) finds it done, with the same lease: origin still has the old tip
+	assert.deepEqual(rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' }), { status: 'current', lease });
+});
+
+test('rebaseBranch never resolves a conflict: it aborts, names the files and leaves the branch as it was', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('base.txt', 'one\nDEPENDENT\nthree\n');
+	commit('b1');
+	const before = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'develop');
+	write('base.txt', 'one\nTRUNK\nthree\n');
+	commit('trunk change');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'conflict');
+	assert.deepEqual(r.files, ['base.txt']);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
+	assert.equal(sh(w, 'symbolic-ref', '--short', 'HEAD'), 'task/b');
+	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+test('rebaseBranch refuses a worktree that lacks commits origin has: a force-push would lose them', () => {
+	const f = squashed();
+	theirCommit(f);
+	const before = sh(f.w, 'rev-parse', 'HEAD');
+	assert.throws(() => rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' }), /origin has commits/);
+	assert.equal(sh(f.w, 'rev-parse', 'HEAD'), before);
+});
+
+test('pushRebased force-pushes with a lease: a branch origin moved since is never overwritten', () => {
+	const f = squashed();
+	const r = rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' });
+	const theirs = theirCommit(f);
+	assert.throws(() => pushRebased({ repo: f.w, lease: r.lease }));
+	assert.equal(sh(f.origin, 'rev-parse', 'task/b'), theirs);
+});
+
+test('pushRebased pushes the rebased branch, and nothing when origin already has it', () => {
+	const { w, origin, blockerHead } = squashed();
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.deepEqual(pushRebased({ repo: w, lease: r.lease }), { pushed: true, branch: 'task/b' });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+	assert.deepEqual(pushRebased({ repo: w, lease: sh(origin, 'rev-parse', 'task/b') }), { pushed: false, branch: 'task/b' });
+});
+
+test('a chain of three: once the middle blocker merges, only the top branch’s own commits are replayed', () => {
+	const { w, write, commit } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('base.txt', 'one\nA1\nthree\n');
+	commit('a1');
+	write('base.txt', 'one\nA2\nthree\n');
+	const aHead = commit('a2') || sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('b.txt', 'b1\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', '-b', 'task/c');
+	write('c.txt', 'c1\n');
+	commit('c1');
+	sh(w, 'push', '-q', 'origin', 'task/c');
+	// A squash-merges; B is rebased off it and force-pushed; C merges the new B in (restack)
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'task/a');
+	commit('A squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const rb = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: sh(w, 'rev-parse', 'task/a'), branch: 'task/b' });
+	assert.equal(rb.status, 'rebased');
+	pushRebased({ repo: w, lease: rb.lease });
+	const bHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/c');
+	assert.equal(syncBranch({ repo: w, ref: 'origin/task/b' }).status, 'merged');
+	sh(w, 'push', '-q', 'origin', 'task/c');
+	// now B squash-merges too
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'origin/task/b');
+	commit('B squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/c');
+	// without the head of the blocker below (A), A's original commits are left out unaccounted for: it refuses loudly
+	const before = sh(w, 'rev-parse', 'HEAD');
+	const blind = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c' });
+	assert.equal(blind.status, 'conflict');
+	assert.equal(blind.unaccounted.length, 2, JSON.stringify(blind));
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c', blockerHeads: [aHead] });
+	assert.equal(r.status, 'rebased', JSON.stringify(r));
+	assert.equal(sh(w, 'log', '--format=%s', 'origin/develop..HEAD'), 'c1');
+	assert.equal(sh(w, 'diff', '--name-only', 'origin/develop...HEAD'), 'c.txt');
+});
+
+test('a retry after a failed push, with the base moved on since, replays only the own commits again', () => {
+	const { w, write, commit, blockerHead } = squashed();
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'rebased');
+	// the push failed; meanwhile develop moves on, touching the same file the base commit made
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--ff-only', 'origin/develop');
+	write('a/one.txt', '1 changed\n');
+	commit('develop moves');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const again = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(again.status, 'rebased', JSON.stringify(again));
+	assert.equal(again.lease, r.lease);
+	assert.equal(sh(w, 'log', '--format=%s', 'origin/develop..HEAD'), 'b1');
+});
+
+test("rebaseBranch refuses when origin holds a person's merge commit the worktree never had", () => {
+	const f = squashed();
+	const other = path.join(f.dir, 'merger');
+	execFileSync('git', ['clone', '-q', '-b', 'task/b', f.origin, other], { stdio: 'ignore' });
+	configured(other);
+	sh(other, 'checkout', '-q', '-b', 'side');
+	fs.writeFileSync(path.join(other, 'side.txt'), 'side\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'side');
+	sh(other, 'checkout', '-q', 'task/b');
+	sh(other, 'merge', '-q', '--no-ff', '--no-edit', 'side');
+	sh(other, 'push', '-q', 'origin', 'task/b');
+	// the worktree already holds every non-merge commit: only the merge is new
+	sh(f.w, 'fetch', '-q', 'origin');
+	sh(f.w, 'cherry-pick', sh(f.w, 'rev-parse', 'origin/task/b^2'));
+	assert.throws(() => rebaseBranch({ repo: f.w, onto: 'origin/develop', upstream: f.blockerHead, branch: 'task/b' }), /origin has commits/);
+});
+
+test('pushRebased refuses a protected branch and a missing lease', () => {
+	const { w } = fixture();
+	assert.throws(() => pushRebased({ repo: w, lease: 'abc' }), /protected/);
+	sh(w, 'checkout', '-q', '-b', 'task/x');
+	assert.throws(() => pushRebased({ repo: w, lease: '' }), /lease/);
+	sh(w, 'checkout', '-q', '-B', 'staging');
+	assert.throws(() => pushRebased({ repo: w, lease: 'abc', also: ['staging'] }), /protected/);
+});
+
+// ---- stack.mjs retarget: rebase, push with a lease, then point the PR at where the blocker merged
+const NOTE = stackNote({ number: 5, branch: 'task/a' });
+function fakeGh({ dependent = {}, blocker = {} } = {}) {
+	const calls = [];
+	const run = (argv) => {
+		calls.push(argv.join(' '));
+		if (argv[0] === 'pr' && argv[1] === 'view' && argv[2] === '7')
+			return JSON.stringify({ headRefName: 'task/b', baseRefName: 'task/a', body: `work\n\n${NOTE}`, ...dependent });
+		if (argv[0] === 'pr' && argv[1] === 'view' && argv[2] === '5') return JSON.stringify({ state: 'MERGED', baseRefName: 'develop', ...blocker });
+		if (argv[0] === 'pr' && argv[1] === 'edit') return '';
+		throw new Error(`unexpected gh call: ${argv.join(' ')}`);
+	};
+	return { run, calls };
+}
+
+test('retarget rebases onto the merged-into branch, pushes with a lease, then retargets the PR', async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, 0);
+	assert.deepEqual(r.out, { status: 'rebased', pushed: true, retargeted: true });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), sh(w, 'rev-parse', 'HEAD'));
+	assert.equal(sh(origin, 'rev-parse', 'task/b~1'), sh(origin, 'rev-parse', 'develop'), 'the branch sits on develop, not on the dead branch');
+	assert.equal(g.calls.at(-1), 'pr edit 7 --base develop', 'the PR moves last, after the push');
+	// GitHub already moved the base: nothing more to do
+	const moved = fakeGh({ dependent: { baseRefName: 'develop' }, blocker: { headRefOid: blockerHead } });
+	const again = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: moved.run });
+	assert.deepEqual(again.out, { status: 'current', pushed: false, retargeted: false });
+});
+
+test("retarget fetches the blocker's last head from refs/pull when the worktree does not have it", async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, dir } = squashed();
+	// the blocker gained a commit the dependent never saw, then merged; GitHub keeps it under refs/pull/5/head
+	const other = path.join(dir, 'late');
+	execFileSync('git', ['clone', '-q', origin, other], { stdio: 'ignore' });
+	configured(other);
+	sh(other, 'checkout', '-q', '-b', 'late', 'origin/develop');
+	fs.writeFileSync(path.join(other, 'late.txt'), 'late\n');
+	sh(other, 'add', '-A');
+	sh(other, 'commit', '-q', '-m', 'late');
+	const lateHead = sh(other, 'rev-parse', 'HEAD');
+	sh(other, 'push', '-q', 'origin', 'HEAD:refs/pull/5/head');
+	assert.throws(() => sh(w, 'cat-file', '-e', `${lateHead}^{commit}`));
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: fakeGh({ blocker: { headRefOid: lateHead } }).run });
+	assert.equal(r.code, 0, JSON.stringify(r.out));
+	assert.equal(sh(w, 'cat-file', '-t', lateHead), 'commit');
+});
+
+test('retarget on a conflict aborts, points the PR at the live base and exits 4 without pushing', async () => {
+	const { retargetFlow, CONFLICT } = await import('../scripts/stack.mjs');
+	const { w, write, commit, origin } = fixture();
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a.txt', '1\n');
+	commit('a1');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('base.txt', 'one\nDEPENDENT\nthree\n');
+	commit('b1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	sh(w, 'checkout', '-q', 'develop');
+	write('base.txt', 'one\nTRUNK\nthree\n');
+	commit('trunk change');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, CONFLICT);
+	assert.deepEqual(r.out, { status: 'conflict', files: ['base.txt'], retargeted: true });
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip, 'nothing pushed');
+	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+// task/b = d0, x' (a cherry-pick of the blocker's later commit x), d1; the blocker task/a (a1, x) squash-merged into develop
+function cherryPicked() {
+	const f = fixture();
+	const { w, write, commit } = f;
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a1.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('d0.txt', 'own work\n');
+	commit('d0');
+	const d0 = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/a');
+	write('x.txt', 'x\n');
+	commit('x');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/b');
+	sh(w, 'cherry-pick', blockerHead);
+	write('d1.txt', 'more own work\n');
+	commit('d1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'task/a');
+	commit('A squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	return { ...f, d0, blockerHead };
+}
+
+test("a blocker commit cherry-picked into the dependent never drops the dependent's own commits beneath it: it refuses", () => {
+	const { w, origin, d0, blockerHead } = cherryPicked();
+	const before = sh(w, 'rev-parse', 'HEAD');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'conflict');
+	assert.deepEqual(r.files, []);
+	assert.deepEqual(r.unaccounted, [d0]);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before, 'nothing rewritten');
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), before, 'nothing pushed');
+	// a commit reachable from the head of a blocker lower in the chain is accounted for
+	assert.equal(rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b', blockerHeads: [d0] }).status, 'rebased');
+});
+
+test('retarget exits 4 naming the commits it would drop, and counts the heads of the blockers below its blocker', async () => {
+	const { retargetFlow, CONFLICT } = await import('../scripts/stack.mjs');
+	const f = cherryPicked();
+	const calls = [];
+	const gh = (lowerNote) => (argv) => {
+		calls.push(argv.join(' '));
+		if (argv[1] === 'view' && argv[2] === '5')
+			return JSON.stringify({ state: 'MERGED', baseRefName: 'develop', headRefOid: f.blockerHead, body: lowerNote ? `x\n\n${lowerNote}` : '' });
+		if (argv[1] === 'view' && argv[2] === '4') return JSON.stringify({ headRefOid: f.d0, body: '' });
+		return fakeGh().run(argv);
+	};
+	const before = sh(f.w, 'rev-parse', 'HEAD');
+	const loud = retargetFlow({ pr: '7', worktree: f.w, to: 'develop', cfg: {}, gh: gh(null) });
+	assert.equal(loud.code, CONFLICT);
+	assert.deepEqual(loud.out.unaccounted, [f.d0]);
+	assert.match(loud.out.message, /would drop/);
+	assert.equal(sh(f.w, 'rev-parse', 'HEAD'), before);
+	assert.equal(sh(f.origin, 'rev-parse', 'task/b'), before, 'nothing pushed');
+	// #5 was itself stacked on #4, whose head holds d0: accounted for
+	const ok = retargetFlow({ pr: '7', worktree: f.w, to: 'develop', cfg: {}, gh: gh(stackNote({ number: 4, branch: 'task/z' })) });
+	assert.equal(ok.code, 0, JSON.stringify(ok.out));
+	assert.ok(calls.some((c) => c.startsWith('pr view 4 ')));
+});
+
+test('retarget exits 5 and leaves the PR on its old base when the push fails', async () => {
+	const { retargetFlow, PUSH_FAILED } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	sh(w, 'remote', 'set-url', '--push', 'origin', path.join(os.tmpdir(), 'df-no-such-origin.git'));
+	const g = fakeGh({ blocker: { headRefOid: blockerHead } });
+	const r = retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg: {}, gh: g.run });
+	assert.equal(r.code, PUSH_FAILED, JSON.stringify(r.out));
+	assert.equal(r.out.pushed, false);
+	assert.ok(r.out.error);
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip);
+	assert.ok(!g.calls.some((c) => c.startsWith('pr edit')), 'the PR is not retargeted');
+});
+
+test('retarget refuses, before changing anything, a blocker that did not merge or merged elsewhere, and a PR without the note', async () => {
+	const { retargetFlow } = await import('../scripts/stack.mjs');
+	const { w, origin, blockerHead } = squashed();
+	const tip = sh(origin, 'rev-parse', 'task/b');
+	const head = sh(w, 'rev-parse', 'HEAD');
+	const go =
+		(g, cfg = {}) =>
+		() =>
+			retargetFlow({ pr: '7', worktree: w, to: 'develop', cfg, gh: g.run });
+	assert.throws(go(fakeGh({ blocker: { state: 'OPEN', headRefOid: blockerHead } })), /not merged/);
+	assert.throws(go(fakeGh({ blocker: { baseRefName: 'main', headRefOid: blockerHead } })), /merged into main, not develop/);
+	assert.throws(go(fakeGh({ dependent: { body: 'no note' }, blocker: { headRefOid: blockerHead } })), /carries no stack note/);
+	assert.throws(go(fakeGh(), { git: { baseBranch: 'task/b' } }), /protected/);
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), head);
 });

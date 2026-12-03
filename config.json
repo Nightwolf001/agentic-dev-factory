@@ -100,6 +100,7 @@
 		"reviewedOnMergeInto": null,
 		"doneOnMergeInto": null,
 		"keepUpToDate": true,
+		"sharedBranches": [],
 		"sizeLabels": {
 			"small": 100,
 			"medium": 500,
@@ -154,6 +155,7 @@
 		"improver": "sonnet",
 		"promoter": "sonnet",
 		"effort": "high",
+		"builderContextWindow": 400000,
 		"efforts": {
 			"debugger": "high",
 			"researcher": "low",
@@ -214,7 +216,9 @@
 		"trackerHosts": []
 	},
 	"cleanup": {
-		"ports": []
+		"ports": [],
+		"minFreeGb": 10,
+		"mergedWorktrees": true
 	},
 	"qa": {
 		"accounts": [],
@@ -261,7 +265,7 @@
 	"telemetry": {
 		"maxRows": 200,
 		"maxWindowDays": 14,
-		"allowedRoles": [],
+		"allowedRoles": ["debugger"],
 		"scrubPatterns": []
 	},
 	"debug": {
@@ -292,6 +296,10 @@
 		"readFirst": [],
 		"bugbot": false,
 		"fixFailedChecks": false,
+		"peer": {
+			"enabled": false,
+			"promptsFrom": null
+		},
 		"bugbotComment": "bugbot run",
 		"bugbotAuthor": "cursor[bot]",
 		"specialistAxes": {

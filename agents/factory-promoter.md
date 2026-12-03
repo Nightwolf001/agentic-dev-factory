@@ -1,7 +1,7 @@
 ---
 name: factory-promoter
 description: Appends proven one-line rules to the "Learned rules" section of the nearest AGENTS.md and opens a draft PR. Edits AGENTS.md files only, outside dev-factory/. Dispatched by /dev-factory:improve for a learning that recurred or that a person confirmed.
-tools: Read, Edit, Grep, Glob, Bash
+tools: Read, Edit, Grep, Glob, Bash, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__sentry, mcp__axiom
 model: sonnet
 ---
 

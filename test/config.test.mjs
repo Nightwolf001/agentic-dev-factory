@@ -1015,6 +1015,18 @@ test('pr.keepUpToDate defaults to true and must be true or false', () => {
 	assert.deepEqual(validate({ ...c, pr: { ...c.pr, keepUpToDate: false } }), []);
 });
 
+test('pr.sharedBranches defaults to an empty list and must be a list of branch names', () => {
+	const c = load();
+	assert.deepEqual(c.pr.sharedBranches, []);
+	for (const bad of ['staging', [''], ['ok', 3], null, ['has space']]) {
+		assert.ok(
+			validate({ ...c, pr: { ...c.pr, sharedBranches: bad } }).some((p) => /pr\.sharedBranches must be a list of branch names/.test(p)),
+			JSON.stringify(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, pr: { ...c.pr, sharedBranches: ['staging', 'qa'] } }), []);
+});
+
 // ---- model and effort values ----
 
 const CONFIG_MJS = new URL('../scripts/config.mjs', import.meta.url).pathname;
@@ -1351,6 +1363,28 @@ test('review.fixFailedChecks is off by default and caps.maxCiFixRounds is a posi
 		);
 });
 
+test('review.peer.enabled must be true or false, and is off by default', () => {
+	assert.equal(get('review.peer.enabled', { config: load(), env: {} }), false);
+	assert.equal(get('review.peer.promptsFrom', { config: load(), env: {} }), null);
+	assert.deepEqual(withSetting('review.peer.enabled', true), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('review.peer.enabled', bad).some((p) => /review\.peer\.enabled must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('review.peer.promptsFrom must be null or a relative path inside the repository', () => {
+	for (const ok of [null, 'review/peer', '.devfactory/peer', 'prompts']) assert.deepEqual(withSetting('review.peer.promptsFrom', ok), [], ok);
+	for (const bad of ['', '../peer', 'a/../../b', '/etc/peer', 3, ['x'], true])
+		assert.ok(
+			withSetting('review.peer.promptsFrom', bad).some((p) =>
+				/review\.peer\.promptsFrom must be null or a folder inside the repository \(a relative path, no \.\.\)/.test(p),
+			),
+			JSON.stringify(bad),
+		);
+});
+
 test('scheduler.wakeWorkflows is an empty list by default: workflow names, never the tick workflow itself', () => {
 	assert.deepEqual(load().scheduler.wakeWorkflows, []);
 	assert.deepEqual(withSetting('scheduler.wakeWorkflows', ['CI', 'E2E tests']), []);
@@ -1408,4 +1442,16 @@ test('e2e-env.sh writes environment.hosts as extra_hosts lines and refuses a pub
 	const bad = run({ 'api.local': '8.8.8.8' });
 	assert.equal(bad.status, 1);
 	assert.match(bad.stderr, /loopback or private/);
+});
+
+test('models.builderContextWindow ships as 400000 and takes null or a token count of 100000 or more', () => {
+	assert.equal(load().models.builderContextWindow, 400000);
+	assert.deepEqual(validate(merge(load(), { models: { builderContextWindow: null } })), []);
+	assert.deepEqual(validate(merge(load(), { models: { builderContextWindow: 1000000 } })), []);
+	for (const bad of [99999, '400k', 250000.5, -1])
+		assert.match(
+			validate(merge(load(), { models: { builderContextWindow: bad } })).join('\n'),
+			/models\.builderContextWindow must be null or a whole number of tokens, 100000 or more/,
+			String(bad),
+		);
 });

@@ -144,7 +144,10 @@ test('the hook entry sees connector tools, and the setting is validated', async 
 		assert.ok(matcher.test(n), n);
 	assert.ok(!matcher.test('mcp__claude_ai_Slack__x'));
 	const { load, merge, validate } = await import('../scripts/config.mjs');
-	assert.deepEqual(load().telemetry.allowedRoles, []);
+	// only the debugger reads by default, so the tools every role now lists widen nothing without a choice
+	assert.deepEqual(load().telemetry.allowedRoles, ['debugger']);
+	assert.deepEqual(merge(load(), { telemetry: { allowedRoles: [] } }).telemetry.allowedRoles, [], 'a person who set [] keeps every role');
+	assert.deepEqual(validate(merge(load(), { telemetry: { allowedRoles: [] } })), []);
 	assert.deepEqual(validate(merge(load(), { telemetry: { allowedRoles: ['debugger'] } })), []);
 	assert.match(validate(merge(load(), { telemetry: { allowedRoles: ['wizard'] } })).join('\n'), /telemetry\.allowedRoles/);
 });

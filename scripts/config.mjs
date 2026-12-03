@@ -455,8 +455,12 @@ function modelProblems(config, env, ls) {
 		const source = sourceFrom(ls, dotted, { DF_CONFIG: env.DF_CONFIG });
 		return source === 'default' ? ' (default)' : ` (${source})`;
 	};
-	const known = [...MODEL_KEYS, 'effort', 'efforts'];
+	const known = [...MODEL_KEYS, 'effort', 'efforts', 'builderContextWindow'];
 	for (const k of Object.keys(models)) if (!known.includes(k)) problems.push(`models.${k} is not a setting (models takes ${known.join(', ')})`);
+	// the auto-compact window the pass session starts with (claude --autocompact); Claude Code takes 100000 tokens or more
+	const win = models.builderContextWindow;
+	if (win != null && !(Number.isInteger(win) && win >= 100000))
+		problems.push(`models.builderContextWindow must be null or a whole number of tokens, 100000 or more (it is ${show(win)})`);
 	for (const k of MODEL_KEYS) {
 		const v = models[k];
 		if (v == null) continue; // a missing key is reported by the required list
@@ -625,6 +629,9 @@ export function validate(config, { env = process.env } = {}) {
 	}
 	const keepUpToDate = dig(config, 'pr.keepUpToDate');
 	if (keepUpToDate !== undefined && typeof keepUpToDate !== 'boolean') problems.push('pr.keepUpToDate must be true or false');
+	const shared = dig(config, 'pr.sharedBranches');
+	if (shared !== undefined && !(Array.isArray(shared) && shared.every((b) => typeof b === 'string' && /^[A-Za-z0-9._/-]+$/.test(b))))
+		problems.push('pr.sharedBranches must be a list of branch names');
 	const autoMergeOn = dig(config, 'autoMerge.enabled');
 	if (autoMergeOn !== undefined && typeof autoMergeOn !== 'boolean') problems.push('autoMerge.enabled must be true or false');
 	const allowDecisions = dig(config, 'autoMerge.allowDecisions');
@@ -693,6 +700,11 @@ export function validate(config, { env = process.env } = {}) {
 	const cports = dig(config, 'cleanup.ports');
 	if (cports !== undefined && !(Array.isArray(cports) && cports.every((p) => Number.isInteger(p) && p > 0 && p < 65536)))
 		problems.push('cleanup.ports must be a list of port numbers');
+	const minFree = dig(config, 'cleanup.minFreeGb');
+	if (minFree !== undefined && !(typeof minFree === 'number' && Number.isFinite(minFree) && minFree >= 0))
+		problems.push('cleanup.minFreeGb must be a number of GB, 0 or more (0 turns the disk check off)');
+	const mergedWt = dig(config, 'cleanup.mergedWorktrees');
+	if (mergedWt !== undefined && typeof mergedWt !== 'boolean') problems.push('cleanup.mergedWorktrees must be true or false');
 	const preCommit = dig(config, 'environment.preCommit');
 	if (preCommit != null && (typeof preCommit !== 'string' || !preCommit)) problems.push('environment.preCommit must be a command or null');
 	const type = dig(config, 'environment.type');
@@ -820,6 +832,16 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
 	const fixFailedChecks = dig(config, 'review.fixFailedChecks');
 	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
+	const peerOn = dig(config, 'review.peer.enabled');
+	if (peerOn !== undefined && typeof peerOn !== 'boolean') problems.push('review.peer.enabled must be true or false');
+	// the peer prompts are read from the repository under review: a path that leaves it would let a setting point a reviewer at any file
+	const peerFrom = dig(config, 'review.peer.promptsFrom');
+	if (
+		peerFrom !== undefined &&
+		peerFrom !== null &&
+		!(typeof peerFrom === 'string' && peerFrom && !path.isAbsolute(peerFrom) && !peerFrom.split(/[\\/]/).includes('..'))
+	)
+		problems.push('review.peer.promptsFrom must be null or a folder inside the repository (a relative path, no ..)');
 	const ciRounds = dig(config, 'caps.maxCiFixRounds');
 	if (ciRounds !== undefined && !(Number.isInteger(ciRounds) && ciRounds >= 1)) problems.push('caps.maxCiFixRounds must be a positive integer');
 	const wakeWorkflows = dig(config, 'scheduler.wakeWorkflows');

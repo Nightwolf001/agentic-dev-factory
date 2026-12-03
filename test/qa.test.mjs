@@ -1545,9 +1545,9 @@ test('a manifest with caseDigests but no casesDir is judged against the legacy f
 
 // A walk that fails one case, so the run closes as a fail.
 let failSeed = 40;
-function failedRun(root, key, maxFixAttempts) {
+function failedRun(root, key, maxFixAttempts, assertion = 'arm button missing on screen') {
 	const m = start({ root, key, profile: 'web', maxFixAttempts });
-	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion: 'arm button missing on screen' });
+	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion });
 	record({
 		root,
 		run: m.run,
@@ -1621,8 +1621,8 @@ test('qaRetries counts the failed runs of this pass and of the whole worktree', 
 	m.startedAt = '2026-01-01T00:00:00.000Z';
 	fs.writeFileSync(first, JSON.stringify(m));
 	const since = new Date(Date.now() - 1000).toISOString();
-	failedRun(root, 'APP-1');
-	failedRun(root, 'APP-1');
+	failedRun(root, 'APP-1', undefined, 'menu missing');
+	failedRun(root, 'APP-1', undefined, 'title missing');
 	assert.deepEqual(qaRetries({ root, key: 'APP-1', since }), { pass: 2, total: 3 });
 	assert.deepEqual(qaRetries({ root, key: 'APP-1' }), { pass: 3, total: 3 }, 'without a pass start every run is this pass');
 	assert.deepEqual(qaRetries({ root, key: 'APP-2', since }), { pass: 0, total: 0 });
@@ -2176,4 +2176,830 @@ test('a probe to a mapped name connects to the mapped address with the name as i
 	} finally {
 		server.close();
 	}
+});
+
+// ---- the peer step: stages and executed claims ----
+import { PEER_RUN_TIMEOUT_MS, reviewRun, reviewStage } from '../bin/qa.mjs';
+
+const CLAIM = [{ severity: 'High', file: 'a.js', line: 1, note: 'the empty list is not handled; node --test a.test.mjs fails' }];
+function peerRepo(stage = 'find') {
+	const root = makeRepo();
+	fs.writeFileSync(path.join(root, 'a.js'), 'export const a = 1;\n');
+	fs.writeFileSync(path.join(root, 'notes.txt'), 'the token is s3cr3t-value here\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'change');
+	peerStage(root, stage);
+	return root;
+}
+function peerStage(root, stage, extra = {}) {
+	fs.mkdirSync(path.join(root, '.dev-factory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', role: 'reviewer', axis: 'peer', stage, ...extra }));
+}
+const peerFile = (root, name) => path.join(root, '.dev-factory', 'review', 'peer', name);
+const refusedAsync = async (p, re) => assert.rejects(p, (e) => e instanceof QaError && re.test(e.message));
+
+test('review stage find writes the find file at HEAD', () => {
+	const root = peerRepo();
+	const h = head(root);
+	const r = reviewStage({ root, stage: 'find', head: h.slice(0, 9), findings: JSON.stringify(CLAIM) });
+	assert.equal(r.stage, 'find');
+	assert.equal(r.head, h);
+	assert.equal(r.file, path.join('.dev-factory', 'review', 'peer', `${h}-find.json`));
+	const saved = JSON.parse(fs.readFileSync(peerFile(root, `${h}-find.json`), 'utf8'));
+	assert.deepEqual(saved.findings, CLAIM);
+	refused(() => reviewStage({ root, stage: 'find', head: 'deadbeef', findings: '[]' }), /not the current HEAD/);
+	refused(() => reviewStage({ root, stage: 'recheck', head: h, findings: '[]' }), /--stage must be find or verify/);
+});
+
+test('review stage verify before find is refused', () => {
+	const root = peerRepo('verify');
+	refused(() => reviewStage({ root, stage: 'verify', head: head(root), findings: '[]' }), /the find stage has not been recorded at this commit/);
+});
+
+test('a second find at the same head is refused, and verify findings say whether each claim is confirmed', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	refused(() => reviewStage({ root, stage: 'find', head: h, findings: '[]' }), /already recorded at this commit/);
+	refused(() => reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(CLAIM) }), /confirmed must be true or false/);
+	refused(
+		() => reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify([{ ...CLAIM[0], confirmed: true, runs: ['1'] }]) }),
+		/runs must be a list of run ids/,
+	);
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify([{ ...CLAIM[0], confirmed: false, runs: [] }]) });
+	refused(() => reviewStage({ root, stage: 'verify', head: h, findings: '[]' }), /already recorded at this commit/);
+	const other = peerRepo();
+	fs.writeFileSync(path.join(other, 'stray.txt'), 'x');
+	refused(() => reviewStage({ root: other, stage: 'find', head: head(other), findings: '[]' }), /not clean/);
+});
+
+test('review run records the exit code and a redacted tail and numbers runs from 1', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	const one = await reviewRun({ root, head: h, argv: ['cat', 'notes.txt'], secrets: ['s3cr3t-value'] });
+	assert.equal(one.id, 1);
+	assert.equal(one.exitCode, 0);
+	assert.ok(one.ms >= 0);
+	const tail = fs.readFileSync(path.join(root, one.file), 'utf8');
+	assert.match(tail, /the token is \[redacted:secret\] here/);
+	assert.doesNotMatch(tail, /s3cr3t-value/);
+	const two = await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	assert.equal(two.id, 2);
+	assert.notEqual(two.exitCode, 0);
+	const log = JSON.parse(fs.readFileSync(peerFile(root, `${h}-runs.json`), 'utf8'));
+	assert.deepEqual(
+		log.runs.map((r) => [r.id, r.head, r.command, r.exitCode]),
+		[
+			[1, h, 'cat notes.txt', 0],
+			[2, h, 'ls no-such-file', two.exitCode],
+		],
+	);
+	assert.match(log.runs[0].sha256, /^[0-9a-f]{64}$/);
+	assert.ok(PEER_RUN_TIMEOUT_MS > 0 && PEER_RUN_TIMEOUT_MS <= 600000);
+});
+
+test('review run takes the program and its words without a shell, inside the worktree, under the reviewer rules', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	// one word with spaces and nothing a shell would read is split into words; anything else must come as separate words
+	assert.equal((await reviewRun({ root, head: h, argv: ['cat notes.txt'] })).exitCode, 0);
+	await refusedAsync(reviewRun({ root, head: h, argv: ['cat notes.txt; rm a.js'] }), /separate words/);
+	await refusedAsync(reviewRun({ root, head: h, argv: ['cat notes.txt > x'] }), /separate words/);
+	// a word that looks like shell syntax is only text: nothing is expanded or redirected
+	const literal = await reviewRun({ root, head: h, argv: ['grep', '-c', 'token|$(touch pwned)', 'notes.txt'] });
+	assert.notEqual(literal.exitCode, 0);
+	assert.equal(fs.existsSync(path.join(root, 'pwned')), false);
+	for (const argv of [
+		['rm', '-rf', '.'],
+		['git', 'push'],
+		['bash', '-c', 'ls'],
+		['node', '-e', '1'],
+		['npm', 'install'],
+	])
+		await refusedAsync(reviewRun({ root, head: h, argv }), /dev-factory guard/);
+	await refusedAsync(reviewRun({ root, head: h, argv: [] }), /needs a command/);
+	await refusedAsync(reviewRun({ root, head: 'deadbeef', argv: ['ls'] }), /not the current HEAD/);
+	assert.ok(fs.existsSync(path.join(root, 'a.js')));
+});
+
+test('review run stops a command at its time limit and keeps only a bounded tail of a long output', async () => {
+	const root = peerRepo('verify');
+	fs.writeFileSync(path.join(root, 'big.txt'), 'line of output that repeats\n'.repeat(40000));
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'more');
+	const h = head(root);
+	const slow = await reviewRun({ root, head: h, argv: ['tail', '-f', 'notes.txt'], timeoutMs: 1500 });
+	assert.equal(slow.timedOut, true);
+	assert.notEqual(slow.exitCode, 0);
+	assert.ok(slow.ms < 10000, `stopped after ${slow.ms} ms`);
+	const big = await reviewRun({ root, head: h, argv: ['cat', 'big.txt'] });
+	assert.equal(big.exitCode, 0);
+	assert.ok(fs.statSync(path.join(root, big.file)).size <= 8 * 1024);
+});
+
+test('review run is refused in the find stage, and a non-reviewer or a reviewer of another axis cannot stage or run', () => {
+	const root = peerRepo('find');
+	const h = head(root);
+	const cli = (...args) =>
+		spawnSync('node', [QA, 'review', args[0], '--worktree', root, ...args.slice(1)], {
+			encoding: 'utf8',
+			env: { ...process.env, DF_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-state-')) },
+		});
+	const run = () => cli('run', '--head', h, '--', 'ls');
+	const stage = (s) => cli('stage', '--stage', s, '--head', h, '--findings', '[]');
+	assert.match(run().stderr, /review run is for the verify and recheck stages \(run\.json stage find\)/);
+	assert.match(stage('verify').stderr, /only the peer reviewer of the verify stage records it \(run\.json stage find\)/);
+	const ok = stage('find');
+	assert.equal(ok.status, 0, ok.stderr);
+	peerStage(root, 'verify');
+	const ran = run();
+	assert.equal(ran.status, 0, ran.stderr);
+	assert.equal(JSON.parse(ran.stdout).id, 1);
+	peerStage(root, 'recheck');
+	assert.equal(run().status, 0);
+	for (const other of [{ role: 'builder' }, { role: 'reviewer', axis: 'spec' }, { role: 'debugger' }]) {
+		fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', stage: 'verify', ...other }));
+		assert.notEqual(run().status, 0, JSON.stringify(other));
+		assert.notEqual(stage('verify').status, 0, JSON.stringify(other));
+		assert.match(run().stderr, /only the (reviewer the scheduler dispatched|peer reviewer)/);
+	}
+});
+
+// ---- the peer step: only the re-check records, only a confirmed High blocks, only the scheduler skips ----
+import { reviewSkip } from '../bin/qa.mjs';
+
+const PEER_ON = { enabled: true, promptsFrom: null };
+const PEER_SUMMARY = 'Re-read every confirmed claim against the code and its run log';
+// spec and standards clean, then the find and verify stages, with the verdicts given; returns the head
+async function peerReady(root, verdicts = [], { run = true } = {}) {
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	if (run) await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(verdicts) });
+	return h;
+}
+const peerRecord = (root, h, findings, stage = 'recheck') =>
+	reviewRecord({ root, axis: 'peer', head: h, summary: PEER_SUMMARY, findings: JSON.stringify(findings), stage });
+
+test('a peer record in the find or verify stage is refused', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root);
+	for (const stage of ['find', 'verify', null]) refused(() => peerRecord(root, h, [], stage), /a peer record is made only in the recheck stage/);
+	assert.equal(peerRecord(root, h, []).axis, 'peer');
+});
+
+test('a peer record without the verify file is refused, and the earlier steps must be clean first', async () => {
+	const root = peerRepo('verify');
+	const h = head(root);
+	refused(() => peerRecord(root, h, []), /the peer find stage has not been recorded at this commit/);
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	refused(() => peerRecord(root, h, []), /the peer verify stage has not been recorded at this commit/);
+	reviewStage({ root, stage: 'verify', head: h, findings: '[]' });
+	refused(() => peerRecord(root, h, []), /the spec step has not been recorded at this commit/);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: JSON.stringify([{ ...CLAIM[0], severity: 'High' }]) });
+	refused(() => peerRecord(root, h, []), /the standards step has open Critical or High findings/);
+});
+
+test('an unconfirmed High does not block', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root, [{ ...CLAIM[0], confirmed: false, runs: [1] }]);
+	const r = peerRecord(root, h, [{ ...CLAIM[0], confirmed: false, runs: [1] }]);
+	assert.deepEqual(r.counts, { critical: 0, high: 0, medium: 0, low: 0 });
+	assert.deepEqual(r.unconfirmed, { critical: 0, high: 1, medium: 0, low: 0 });
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer.blocking, 0);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+});
+
+test('a confirmed High citing a run made at this head blocks, and so does a confirmed Critical', async () => {
+	for (const severity of ['High', 'Critical']) {
+		const root = peerRepo('verify');
+		const finding = { ...CLAIM[0], severity, confirmed: true, runs: [1] };
+		const h = await peerReady(root, [finding]);
+		const r = peerRecord(root, h, [finding]);
+		assert.equal(r.findings[0].confirmed, true);
+		assert.equal(r.counts[severity.toLowerCase()], 1);
+		const st = reviewStatus({ root, peer: PEER_ON });
+		assert.equal(st.axes.peer.blocking, 1);
+		assert.equal(st.clean, false);
+		refused(() => verify({ root, head: h, run: passedRun(root), requireReview: true, peer: PEER_ON }), /review step peer has 1 open/);
+	}
+});
+
+test('a confirmed High citing a missing run id, a run of another commit or no run at all is stored unconfirmed and does not block', async () => {
+	const root = peerRepo('verify');
+	await reviewRun({ root, head: head(root), argv: ['ls'] }); // run 1, made at the commit before the next one
+	fs.writeFileSync(path.join(root, 'b.js'), 'export const b = 2;\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'next');
+	const cites = [[9], [1, 9], [], undefined, 'x'];
+	const findings = cites.map((runs) => ({ ...CLAIM[0], confirmed: true, runs }));
+	const h = await peerReady(root, [], { run: false });
+	const r = peerRecord(root, h, findings);
+	assert.deepEqual(
+		r.findings.map((f) => f.confirmed),
+		cites.map(() => false),
+	);
+	assert.match(r.findings[0].unconfirmedWhy, /cites no run made at this commit/);
+	assert.equal(r.counts.high, 0);
+	assert.equal(r.unconfirmed.high, cites.length);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+});
+
+test('with review.peer.enabled off verify and review status do not ask for a peer record', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	for (const peer of [undefined, null, {}, { enabled: false, promptsFrom: null }]) {
+		const out = verify({ root, head: h, run, requireReview: true, peer });
+		assert.deepEqual(out, verify({ root, head: h, run, requireReview: true }));
+		assert.equal(out.peerSkipped, undefined);
+		const st = reviewStatus({ root, peer });
+		assert.deepEqual(st, reviewStatus({ root }));
+		assert.equal('peer' in st.axes, false);
+		assert.equal(st.clean, true);
+	}
+});
+
+test('with it on verify fails without one and passes with a scheduler skip that gives a reason', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /review step peer is not recorded/);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, false);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null);
+	refused(() => reviewSkip({ root, axis: 'peer', head: h, reason: 'too short' }), /at least 20 characters/);
+	refused(() => reviewSkip({ root, axis: 'spec', head: h, reason: 'the peer prompts folder is missing verify.md' }), /only the peer step/);
+	refused(
+		() => reviewSkip({ root, axis: 'peer', head: 'deadbeef', reason: 'the peer prompts folder is missing verify.md' }),
+		/not the current HEAD/,
+	);
+	const skip = reviewSkip({ root, axis: 'peer', head: h, reason: 'review.peer.promptsFrom prompts: verify.md is missing' });
+	assert.equal(skip.skipped, true);
+	assert.equal(skip.by, 'scheduler');
+	const out = verify({ root, head: h, run, requireReview: true, peer: PEER_ON });
+	assert.equal(out.ok, true);
+	assert.equal(out.peerSkipped, 'review.peer.promptsFrom prompts: verify.md is missing');
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, true);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer.skipped, true);
+});
+
+test('a skip record written by a reviewer, or a skip with a short reason, is not accepted by verify', () => {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	const file = path.join(root, '.dev-factory', 'review', `${h}-peer.json`);
+	const forged = (o) =>
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				axis: 'peer',
+				head: h,
+				skipped: true,
+				counts: { critical: 0, high: 0, medium: 0, low: 0 },
+				findings: [],
+				at: new Date().toISOString(),
+				...o,
+			}),
+		);
+	forged({ by: 'reviewer', reason: 'the reviewer decided the peer step is not needed' });
+	refused(
+		() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }),
+		/review step peer was skipped, and only the scheduler skips it/,
+	);
+	forged({ by: 'scheduler', reason: 'short' });
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /review step peer was skipped without a reason/);
+	// a skip at another head is never taken for this one
+	refused(
+		() => reviewSkip({ root, axis: 'peer', head: h, reason: 'the scheduler skips it again here please' }),
+		/a peer record already exists at this commit/,
+	);
+});
+
+test('the CLI records a peer review only in the recheck stage and passes the peer setting to review status', async () => {
+	const root = peerRepo('verify');
+	const h = await peerReady(root);
+	// the base the diff is read against: without one every configured specialist step would be required first
+	const env = { ...process.env, DF_BASE_REF: 'HEAD~1' };
+	const cli = (...args) => spawnSync('node', [QA, 'review', ...args, '--worktree', root], { encoding: 'utf8', env });
+	const rec = () => cli('record', '--axis', 'peer', '--head', h, '--summary', PEER_SUMMARY, '--findings', '[]');
+	assert.match(rec().stderr, /a peer record is made only in the recheck stage \(run\.json stage verify\)/);
+	peerStage(root, 'recheck');
+	const ok = rec();
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).by, 'reviewer');
+	const off = JSON.parse(cli('status').stdout);
+	assert.equal(off.clean, true);
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory', 'config.json'), JSON.stringify({ review: { peer: { enabled: true } } }));
+	const on = spawnSync('node', [QA, 'review', 'status', '--worktree', root], { encoding: 'utf8', env, cwd: root });
+	assert.equal(JSON.parse(on.stdout).axes.peer.by, 'reviewer');
+});
+
+// ---- the review ledger ----
+import { ledgerFile, ledgerProblem } from '../bin/qa.mjs';
+
+// a state folder of its own, so the ledger starts empty for the test
+function freshLedger() {
+	process.env.DF_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ledger-'));
+	return ledgerFile();
+}
+function reviewedRun() {
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
+	return { root, run, h, file: (axis) => path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`) };
+}
+const ledgerLines = () =>
+	fs
+		.readFileSync(ledgerFile(), 'utf8')
+		.trim()
+		.split('\n')
+		.map((l) => JSON.parse(l));
+
+test('verify passes for records written by review record, and each write leaves a ledger line in the state folder', () => {
+	const ledger = freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	assert.equal(ledger, path.join(process.env.DF_STATE_DIR, 'review-ledger.jsonl'));
+	const lines = ledgerLines();
+	assert.deepEqual(
+		lines.map((l) => l.file),
+		[`.dev-factory/review/${h}-spec.json`, `.dev-factory/review/${h}-standards.json`],
+	);
+	assert.equal(lines[0].worktree, fs.realpathSync(root));
+	assert.match(lines[0].sha256, /^[0-9a-f]{64}$/);
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	assert.equal(ledgerProblem(root, file('spec')), null);
+});
+
+test('verify fails naming the file when a record is edited after recording', () => {
+	freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	const rec = JSON.parse(fs.readFileSync(file('standards'), 'utf8'));
+	fs.writeFileSync(file('standards'), JSON.stringify({ ...rec, summary: `${rec.summary}, and nothing else` }, null, 2) + '\n');
+	refused(
+		() => verify({ root, head: h, run, requireReview: true }),
+		new RegExp(`review step standards: \\.dev-factory/review/${h}-standards\\.json changed since it was recorded`),
+	);
+	// recording again at the same commit is how it is put right
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+});
+
+test('a record copied in by hand with no ledger line fails with "predates the review ledger", and a skip written by hand too', () => {
+	freshLedger();
+	const { root, run, h, file } = reviewedRun();
+	const forged = JSON.parse(fs.readFileSync(file('spec'), 'utf8'));
+	fs.writeFileSync(file('spec'), JSON.stringify({ ...forged, at: new Date().toISOString() }, null, 2));
+	fs.writeFileSync(
+		ledgerFile(),
+		fs
+			.readFileSync(ledgerFile(), 'utf8')
+			.split('\n')
+			.filter((l) => !l.includes('-spec.json'))
+			.join('\n'),
+	);
+	refused(
+		() => verify({ root, head: h, run, requireReview: true }),
+		/review step spec: [^;]*-spec\.json is not in the review ledger[^;]*predates the review ledger or was written by hand/,
+	);
+	// even with an old time written into it: its commit was made after the ledger began (a start set in the past, so the test does
+	// not hang on which second the commit fell in)
+	fs.writeFileSync(ledgerFile(), JSON.stringify({ since: '2020-06-01T00:00:00.000Z' }) + '\n' + fs.readFileSync(ledgerFile(), 'utf8'));
+	fs.writeFileSync(file('spec'), JSON.stringify({ ...forged, at: '2020-01-01T00:00:00.000Z' }, null, 2));
+	refused(() => verify({ root, head: h, run, requireReview: true }), /predates the review ledger/);
+});
+
+test('migration: a record made before the ledger began, at a commit made before it, is accepted; one made after is not', async () => {
+	const ledger = freshLedger();
+	const root = makeRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	// as an older version wrote them: no ledger line, a time before the upgrade
+	const old = new Date(Date.now() - 1000).toISOString();
+	for (const axis of ['spec', 'standards']) {
+		const file = path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+		fs.writeFileSync(file, JSON.stringify({ axis, head: h, by: 'reviewer', summary: SUMMARY, counts, findings: [], at: old }, null, 2));
+	}
+	// the ledger begins after the commit's second has passed (the upgrade)
+	fs.writeFileSync(ledger, JSON.stringify({ since: new Date(Date.now() + 2000).toISOString() }) + '\n');
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	// once the ledger began before the commit, the same records are refused
+	fs.writeFileSync(ledger, JSON.stringify({ since: '2020-01-01T00:00:00.000Z' }) + '\n');
+	refused(() => verify({ root, head: h, run, requireReview: true }), /review step spec: [^;]*predates the review ledger/);
+	// a machine with no ledger yet starts it at the first check, which then fixes the moment (after the commit's second has passed)
+	await new Promise((r) => setTimeout(r, 1100));
+	fs.rmSync(ledger);
+	assert.equal(verify({ root, head: h, run, requireReview: true }).ok, true);
+	assert.ok(ledgerLines()[0].since);
+});
+
+test('two records appended from two worktrees at once leave two whole lines', async () => {
+	const ledger = freshLedger();
+	const roots = [peerRepo('verify'), peerRepo('verify')];
+	for (const root of roots)
+		fs.writeFileSync(path.join(root, '.dev-factory', 'run.json'), JSON.stringify({ key: 'APP-1', role: 'reviewer', axis: 'spec' }));
+	const long = 'x'.repeat(3000);
+	const one = (root) =>
+		new Promise((resolve) => {
+			const p = spawn(
+				'node',
+				[
+					QA,
+					'review',
+					'record',
+					'--worktree',
+					root,
+					'--axis',
+					'spec',
+					'--head',
+					head(root),
+					'--summary',
+					`${SUMMARY} ${long}`,
+					'--findings',
+					'[]',
+				],
+				{
+					env: { ...process.env },
+				},
+			);
+			p.on('close', resolve);
+		});
+	const codes = await Promise.all([...roots, ...roots].map(one));
+	assert.deepEqual(codes, [0, 0, 0, 0]);
+	const lines = fs.readFileSync(ledger, 'utf8').trim().split('\n');
+	assert.equal(lines.length, 4);
+	for (const l of lines) assert.equal(JSON.parse(l).file.endsWith('-spec.json'), true);
+	assert.deepEqual(new Set(lines.map((l) => JSON.parse(l).worktree)), new Set(roots.map((r) => fs.realpathSync(r))));
+});
+
+test('a carried record (made before a base merge) is checked under its own file name', () => {
+	freshLedger();
+	const root = branchWithWork();
+	passedRun(root);
+	const before = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: before, summary: SUMMARY, findings: '[]' });
+	mergeBaseIn(root);
+	const after = head(root);
+	const out = verify({ root, head: after, key: 'APP-1', requireReview: true });
+	assert.equal(out.carriedFrom, before);
+	fs.appendFileSync(path.join(root, '.dev-factory', 'review', `${before}-standards.json`), ' ');
+	refused(
+		() => verify({ root, head: after, key: 'APP-1', requireReview: true }),
+		new RegExp(`${before}-standards\\.json changed since it was recorded`),
+	);
+});
+
+// ---- a QA failure that repeats ----
+import { failureFingerprint } from '../bin/qa.mjs';
+
+test('two assertions that differ only in a port, a timestamp, a hex id, case, quotes and spacing share a fingerprint', () => {
+	const a = failureFingerprint('login', 'POST http://localhost:3001/api/login at 2026-12-03T10:15:02Z returned 500 for user "a1b2c3d4e5"');
+	const b = failureFingerprint('login', "post  http://LOCALHOST:4123/api/login at 2027-01-09T23:59:59Z returned 500 for user 'ffe0c19ab2'");
+	assert.equal(a, b);
+	assert.match(a, /^[0-9a-f]{64}$/);
+	assert.notEqual(failureFingerprint('login', 'the banner says welcome back'), failureFingerprint('login', 'the banner says goodbye now'));
+});
+
+test('the same assertion on another slug does not share a fingerprint', () => {
+	assert.notEqual(failureFingerprint('login', 'the banner is missing'), failureFingerprint('arm', 'the banner is missing'));
+});
+
+// one run of APP-1 that fails the login case with this assertion (the arm case passes)
+function failingRun(root, assertion, n) {
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({ root, run: m.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible', screenshot: png(root, `arm${n}`, 40 + n) });
+	return () => record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion, screenshot: png(root, `login${n}`, 60 + n) });
+}
+
+test('the third identical failure is kept on record and exits 4, and start after it is refused with QA failure repeats', () => {
+	const root = makeRepo();
+	for (const [n, port] of [
+		[1, 3001],
+		[2, 3002],
+	]) {
+		const r = failingRun(root, `login answered 500 on port ${port}`, n)();
+		assert.match(r.case.fingerprint, /^[0-9a-f]{64}$/);
+	}
+	const third = failingRun(root, 'login answered 500 on port 3003', 3);
+	assert.throws(
+		third,
+		(e) =>
+			e instanceof QaError &&
+			e.code === 4 &&
+			/^QA failure repeats: login failed the same way in 3 runs; write \.dev-factory\/blocked\.json with a reason starting "QA failure repeats"/.test(
+				e.message,
+			),
+	);
+	const kept = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'qa', 'run-3.json'), 'utf8'));
+	assert.equal(kept.cases.find((c) => c.slug === 'login').status, 'fail', 'the result is stored before the refusal');
+	assert.throws(
+		() => start({ root, key: 'APP-1', profile: 'web' }),
+		(e) => e instanceof QaError && e.code === 4 && /QA failure repeats: login failed the same way in 3 runs/.test(e.message),
+	);
+	// another ticket in the same worktree is not held back by it
+	fs.mkdirSync(path.join(root, '.factory/qa/cases/APP-2'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.factory/qa/cases/APP-2/x.yaml'), 'appId: x\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'app-2 case');
+	assert.equal(start({ root, key: 'APP-2', profile: 'web' }).key, 'APP-2');
+});
+
+test('two identical failures and a different third do not trip it, and a failure fixed within its run does not count', () => {
+	const root = makeRepo();
+	failingRun(root, 'login answered 500 on port 3001', 1)();
+	failingRun(root, 'login answered 500 on port 3002', 2)();
+	const r = failingRun(root, 'the login form has no password field', 3)();
+	assert.equal(r.case.status, 'fail');
+	// a case recorded failed and then passed in the same run (a later step) keeps no fingerprint
+	const m = start({ root, key: 'APP-1', profile: 'web' });
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'fail',
+		assertion: 'login shows a spinner and nothing else',
+		screenshot: png(root, 'l4', 90),
+	});
+	const fixed = record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'pass',
+		assertion: 'login screen visible now',
+		screenshot: png(root, 'l5', 91),
+		step: 2,
+	});
+	assert.equal(fixed.case.fingerprint, undefined);
+	assert.equal(start({ root, key: 'APP-1', profile: 'web' }).key, 'APP-1');
+});
+
+test('failures recorded before fingerprints existed are not counted (migration)', () => {
+	const root = makeRepo();
+	for (let n = 1; n <= 3; n++) {
+		const file = path.join(root, '.dev-factory', 'qa', `run-${n}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				run: n,
+				key: 'APP-1',
+				head: head(root),
+				cases: [{ slug: 'login', status: 'fail', assertion: 'login answered 500' }],
+				evidence: [],
+				verdict: null,
+			}),
+		);
+	}
+	assert.equal(start({ root, key: 'APP-1', profile: 'web' }).run, 4);
+});
+
+// ---- a finding that repeats across review rounds ----
+import { findingFingerprint } from '../bin/qa.mjs';
+
+const UNFIXED = { severity: 'High', file: 'src/a.js', line: 3, note: 'the empty list returns undefined instead of []' };
+// a new commit on the branch: the next fix round
+function nextCommit(root, name) {
+	fs.writeFileSync(path.join(root, name), `${name}\n`);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', name);
+	return head(root);
+}
+
+test('a finding moved to another line with the same file, severity and note is flagged with repeatOf 1', () => {
+	const root = makeRepo();
+	const first = reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(first.round, 1);
+	assert.equal(first.findings[0].repeatOf, undefined);
+	const h2 = nextCommit(root, 'fix1.txt');
+	const moved = { ...UNFIXED, line: 40, note: 'The empty list returns  undefined instead of [] ' };
+	const fresh = { severity: 'Low', file: 'src/b.js', line: 1, note: 'a name could be clearer here' };
+	const second = reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([moved, fresh]) });
+	assert.equal(second.round, 2);
+	assert.equal(second.findings[0].repeatOf, 1);
+	assert.equal(second.findings[1].repeatOf, undefined);
+	assert.equal(findingFingerprint('spec', UNFIXED), findingFingerprint('spec', moved));
+	assert.notEqual(findingFingerprint('spec', UNFIXED), findingFingerprint('standards', UNFIXED), 'another axis is another finding');
+	assert.notEqual(findingFingerprint('spec', UNFIXED), findingFingerprint('spec', { ...UNFIXED, severity: 'Medium' }));
+	// a third round still points at the round it was first raised in
+	const h3 = nextCommit(root, 'fix2.txt');
+	assert.equal(reviewRecord({ root, axis: 'spec', head: h3, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) }).findings[0].repeatOf, 1);
+});
+
+test('a reworded note is not flagged (the limit of matching by text), and nothing new blocks', () => {
+	const root = makeRepo();
+	reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([{ ...UNFIXED, severity: 'Low' }]) });
+	const h2 = nextCommit(root, 'fix1.txt');
+	const reworded = { ...UNFIXED, severity: 'Low', note: 'an empty list gives undefined, not an empty array' };
+	const r = reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([reworded]) });
+	assert.equal(r.findings[0].repeatOf, undefined);
+	const again = nextCommit(root, 'fix2.txt');
+	const low = reviewRecord({ root, axis: 'spec', head: again, summary: SUMMARY, findings: JSON.stringify([reworded]) });
+	assert.equal(low.findings[0].repeatOf, 2);
+	assert.equal(reviewStatus({ root }).axes.spec.blocking, 0, 'a repeated Low finding stays a Low finding');
+});
+
+test('review status reports repeated per axis', () => {
+	const root = makeRepo();
+	reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(reviewStatus({ root }).axes.spec.repeated, undefined);
+	const h2 = nextCommit(root, 'fix1.txt');
+	reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([UNFIXED, { ...UNFIXED, file: 'src/c.js' }]) });
+	const st = reviewStatus({ root });
+	assert.equal(st.axes.spec.repeated, 1);
+	assert.equal(st.axes.standards, null);
+});
+
+test('a carried record (made before a base merge) does not count as a round', () => {
+	const root = branchWithWork();
+	const h0 = head(root);
+	reviewRecord({ root, axis: 'spec', head: h0, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	mergeBaseIn(root);
+	const h1 = head(root);
+	const r = reviewRecord({ root, axis: 'spec', head: h1, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(r.findings[0].repeatOf, undefined, 'the same change reviewed again after a merge of the base is not a new round');
+});
+
+test('qa.mjs review skip is refused while run.json names a role, in any word order, and recorded once the scheduler cleared it', () => {
+	freshLedger();
+	const root = makeRepo();
+	const h = head(root);
+	const run = path.join(root, '.dev-factory', 'run.json');
+	fs.mkdirSync(path.dirname(run), { recursive: true });
+	const reason = 'the prompts folder is missing verify.md';
+	const forms = [
+		['review', 'skip', '--worktree', root, '--axis', 'peer', '--head', h, '--reason', reason],
+		['review', '--worktree', root, '--axis', 'peer', '--head', h, '--reason', reason, 'skip'],
+	];
+	for (const role of ['builder', 'reviewer', 'debugger'])
+		for (const argv of forms) {
+			fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', role, axis: 'peer' }));
+			const r = spawnSync('node', [QA, ...argv], { encoding: 'utf8' });
+			assert.notEqual(r.status, 0, `${role}: ${argv.join(' ')}`);
+			assert.match(r.stderr, /review skip is the scheduler's[^\n]*run\.json names the role/);
+		}
+	assert.equal(fs.existsSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`)), false);
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1' }));
+	const ok = spawnSync('node', [QA, ...forms[1]], { encoding: 'utf8' });
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`), 'utf8')).by, 'scheduler');
+});
+
+test('a resumed ticket starts its QA again: only runs started after run.json qaSince count toward a repeated failure', () => {
+	const root = makeRepo();
+	for (const n of [1, 2]) failingRun(root, `login answered 500 on port 300${n}`, n)();
+	assert.throws(failingRun(root, 'login answered 500 on port 3003', 3), /QA failure repeats/);
+	assert.throws(() => start({ root, key: 'APP-1', profile: 'web' }), /QA failure repeats/);
+	// a person unblocked it and the scheduler resumed the run, writing when
+	const run = path.join(root, '.dev-factory', 'run.json');
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', role: 'builder', qaSince: new Date(Date.now() + 5).toISOString() }));
+	const until = Date.now() + 10;
+	while (Date.now() < until);
+	const again = start({ root, key: 'APP-1', profile: 'web' });
+	assert.equal(again.run, 4, 'the old runs stay on record');
+	// it counts from there: two more of the same pass, a third is refused again
+	record({ root, run: again.run, caseSlug: 'arm', status: 'pass', assertion: 'armed banner visible', screenshot: png(root, 'arm4', 70) });
+	record({
+		root,
+		run: again.run,
+		caseSlug: 'login',
+		status: 'fail',
+		assertion: 'login answered 500 on port 3004',
+		screenshot: png(root, 'login4', 71),
+	});
+	failingRun(root, 'login answered 500 on port 3005', 5)();
+	assert.throws(failingRun(root, 'login answered 500 on port 3006', 6), /QA failure repeats: login failed the same way in 3 runs/);
+	// a qaSince that is not a time counts every run (the safe side)
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', qaSince: 'soon' }));
+	assert.throws(() => start({ root, key: 'APP-1', profile: 'web' }), /QA failure repeats: login failed the same way in [0-9]+ runs/);
+});
+
+test('the ledger is the repository folder a scheduled pass uses, whether DF_STATE_DIR is unset, the machine folder or that folder', () => {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ledger-home-'));
+	const root = makeRepo();
+	const { DF_STATE_DIR, ...rest } = process.env;
+	void DF_STATE_DIR;
+	const unset = ledgerFile({ ...rest, HOME: home, DF_REPO: '' }, root);
+	assert.equal(path.dirname(path.dirname(unset)), path.join(home, '.dev-factory'), 'a folder of the repository under the machine folder');
+	assert.match(path.basename(path.dirname(unset)), new RegExp(`^${path.basename(root).replace(/[^A-Za-z0-9]/g, '-')}-[0-9]{1,6}$`));
+	assert.equal(
+		ledgerFile({ ...rest, HOME: home, DF_REPO: '', DF_STATE_DIR: path.join(home, '.dev-factory') }, root),
+		unset,
+		'the machine folder pin is dropped, as tick.sh does',
+	);
+	assert.equal(ledgerFile({ ...rest, HOME: home, DF_REPO: '', DF_STATE_DIR: path.dirname(unset) }, root), unset, 'the folder tick.sh exports');
+	// a linked worktree of the repository has the same ledger
+	const linked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-linked-')), 'wt');
+	g(root, 'worktree', 'add', '-q', '-b', 'task/APP-2-x', linked);
+	assert.equal(ledgerFile({ ...rest, HOME: home, DF_REPO: '' }, linked), unset);
+	// a review recorded in one and verified in the other environment agrees
+	process.env.DF_STATE_DIR = path.dirname(unset);
+	const run = passedRun(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: head(root), summary: SUMMARY, findings: '[]' });
+	const saved = { ...process.env };
+	try {
+		delete process.env.DF_STATE_DIR;
+		process.env.HOME = home;
+		process.env.DF_REPO = '';
+		assert.equal(verify({ root, head: head(root), run, requireReview: true }).ok, true);
+	} finally {
+		for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+		Object.assign(process.env, saved);
+	}
+});
+
+test('migration is open for 14 days after the ledger began: an old record with an old (or backdated) commit is refused after that', () => {
+	const ledger = freshLedger();
+	const root = makeRepo();
+	// a commit with a committer time long ago, as an old commit has or a backdated one claims
+	fs.writeFileSync(path.join(root, 'old.txt'), 'old\n');
+	g(root, 'add', '-A');
+	execFileSync('git', ['commit', '-qm', 'old'], {
+		cwd: root,
+		env: { ...process.env, GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z', GIT_AUTHOR_DATE: '2020-01-01T00:00:00Z' },
+	});
+	const run = passedRun(root);
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) {
+		const file = path.join(root, '.dev-factory', 'review', `${h}-${axis}.json`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+		fs.writeFileSync(
+			file,
+			JSON.stringify({ axis, head: h, by: 'reviewer', summary: SUMMARY, counts, findings: [], at: '2020-01-02T00:00:00.000Z' }, null, 2),
+		);
+	}
+	const day = 24 * 3600 * 1000;
+	const startedAgo = (days) => fs.writeFileSync(ledger, JSON.stringify({ since: new Date(Date.now() - days * day).toISOString() }) + '\n');
+	startedAgo(5);
+	const ok = verify({ root, head: h, run, requireReview: true, key: 'APP-1' });
+	assert.equal(ok.ok, true);
+	startedAgo(15);
+	refused(
+		() => verify({ root, head: h, run, requireReview: true, key: 'APP-1' }),
+		/review step spec: [^;]*not in the review ledger[^;]*the 14 days in which records made before it are accepted have passed/,
+	);
+});
+
+test('what a claim run leaves in the tree is put back, so the next run and the recheck stage find it clean', async () => {
+	const root = peerRepo('verify');
+	// a repository test that writes a report, changes a tracked file and deletes another, as a careless test can
+	fs.writeFileSync(path.join(root, 'gone.txt'), 'kept\n');
+	fs.writeFileSync(
+		path.join(root, 'messy.test.mjs'),
+		"import fs from 'node:fs';\nimport { test } from 'node:test';\ntest('x', () => { fs.mkdirSync('reports', { recursive: true }); fs.writeFileSync('reports/out.xml', '<x/>'); fs.appendFileSync('a.js', '// touched\\n'); fs.rmSync('gone.txt'); });\n",
+	);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'messy test');
+	const h = head(root);
+	// node --test inside a test reports to the outer runner unless this is unset
+	const saved = process.env.NODE_TEST_CONTEXT;
+	delete process.env.NODE_TEST_CONTEXT;
+	try {
+		const r = await reviewRun({ root, head: h, argv: ['node', '--test', 'messy.test.mjs'] });
+		assert.equal(r.exitCode, 0);
+		assert.deepEqual([...r.restored].sort(), ['a.js', 'gone.txt', 'reports/out.xml']);
+		assert.deepEqual(dirtyFiles(root), []);
+		assert.equal(fs.readFileSync(path.join(root, 'a.js'), 'utf8'), 'export const a = 1;\n');
+		assert.equal(fs.existsSync(path.join(root, 'gone.txt')), true);
+		assert.deepEqual(JSON.parse(fs.readFileSync(peerFile(root, `${h}-runs.json`), 'utf8')).runs[0].restored.sort(), [
+			'a.js',
+			'gone.txt',
+			'reports/out.xml',
+		]);
+		// so a second run is not refused for a dirty tree
+		assert.equal((await reviewRun({ root, head: h, argv: ['cat', 'a.js'] })).exitCode, 0);
+	} finally {
+		if (saved !== undefined) process.env.NODE_TEST_CONTEXT = saved;
+	}
+});
+
+test('a peer stage file or run log written past qa.mjs is not trusted by the recheck record', async () => {
+	freshLedger();
+	const root = peerRepo('find');
+	const h = head(root);
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]', base: 'HEAD~1' });
+	reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) });
+	peerStage(root, 'verify');
+	const ran = await reviewRun({ root, head: h, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: h, findings: JSON.stringify(CLAIM.map((f) => ({ ...f, confirmed: true, runs: [ran.id] }))) });
+	peerStage(root, 'recheck');
+	// the run log rewritten by hand, adding a run that never happened
+	const runs = peerFile(root, `${h}-runs.json`);
+	const log = JSON.parse(fs.readFileSync(runs, 'utf8'));
+	fs.writeFileSync(runs, JSON.stringify({ ...log, runs: [...log.runs, { ...log.runs[0], id: 2 }] }, null, 2));
+	assert.throws(
+		() => reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }),
+		(e) => e instanceof QaError && new RegExp(`${h}-runs\\.json changed since it was recorded`).test(e.message),
+	);
+	fs.writeFileSync(runs, JSON.stringify(log, null, 2) + '\n');
+	assert.equal(reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }).axis, 'peer');
 });

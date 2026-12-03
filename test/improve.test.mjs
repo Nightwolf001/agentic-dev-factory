@@ -439,3 +439,36 @@ test('one damaged line in runs.jsonl does not stop the readings that follow, and
 	assert.deepEqual(indexLearnings(idx, rows), { indexed: 0, skipped: 2 }, 'a damaged line is ignored');
 	assert.equal(fs.readFileSync(idx, 'utf8').split('\n').filter(Boolean).length, 4);
 });
+
+test('the ticket record lists the QA failure fingerprints and in how many runs each failed', () => {
+	const root = wt({ key: 'APP-8' });
+	const qa = path.join(root, '.dev-factory', 'qa');
+	fs.mkdirSync(qa, { recursive: true });
+	const fail = (slug, fingerprint) => ({ slug, status: 'fail', fingerprint });
+	fs.writeFileSync(path.join(qa, 'run-1.json'), JSON.stringify({ run: 1, key: 'APP-8', cases: [fail('login', 'f1'), fail('arm', 'f2')] }));
+	fs.writeFileSync(
+		path.join(qa, 'run-2.json'),
+		JSON.stringify({ run: 2, key: 'APP-8', cases: [fail('login', 'f1'), { slug: 'arm', status: 'pass' }] }),
+	);
+	fs.writeFileSync(path.join(qa, 'run-3.json'), JSON.stringify({ run: 3, key: 'APP-9', cases: [fail('login', 'f1')] }));
+	const r = buildTicketRecord({ worktree: root });
+	assert.deepEqual(r.qaFingerprints, [
+		{ slug: 'login', fingerprint: 'f1', runs: 2 },
+		{ slug: 'arm', fingerprint: 'f2', runs: 1 },
+	]);
+});
+
+test('the ticket record carries reviewRepeats: the findings raised again in a later round', () => {
+	const root = wt({ key: 'APP-8' });
+	const dir = path.join(root, '.dev-factory', 'review');
+	fs.mkdirSync(dir, { recursive: true });
+	const f = { severity: 'High', file: 'src/a.js', line: 3, note: 'the empty list returns undefined' };
+	fs.writeFileSync(path.join(dir, 'h1-spec.json'), JSON.stringify({ axis: 'spec', head: 'h1', round: 1, counts: { high: 1 }, findings: [f] }));
+	fs.writeFileSync(
+		path.join(dir, 'h2-spec.json'),
+		JSON.stringify({ axis: 'spec', head: 'h2', round: 2, counts: { high: 1 }, findings: [{ ...f, line: 9, repeatOf: 1 }] }),
+	);
+	assert.deepEqual(buildTicketRecord({ worktree: root }).reviewRepeats, [
+		{ axis: 'spec', round: 2, repeatOf: 1, file: 'src/a.js', severity: 'High' },
+	]);
+});

@@ -1061,6 +1061,56 @@ function denyForReadOnly(seg, extra = []) {
 		: 'a reviewer may only read the diff and record its review (git diff/log/show, grep, ls, cat, qa.mjs review)';
 }
 
+// The words qa.mjs reads as commands, the way its own parser does: every word up to `--` that is not an option (`--x`) or the value
+// after one. So `qa.mjs --worktree W review --axis peer skip` is `review skip`, as qa.mjs runs it.
+function qaPositionals(words) {
+	const out = [];
+	for (let i = 0; i < words.length; i++) {
+		if (words[i] === '--') break;
+		if (words[i].startsWith('--')) i++;
+		else out.push(words[i]);
+	}
+	return out;
+}
+
+// When a segment runs the QA recorder's review command (a launcher of scripts or a shell naming qa.mjs, the file started as a program,
+// `dev-factory qa`, or the CLI script with `qa`): its subcommand first, then every word after the recorder (so `--` and the claim after
+// it are there); else null.
+function qaReviewWords(cmd, args) {
+	let i = -2;
+	if (base(cmd).toLowerCase() === 'qa.mjs') i = -1;
+	else if (cmd.toLowerCase() === 'dev-factory') i = args[0] === 'qa' ? 0 : -2;
+	else if (SCRIPT_RUNNERS.has(cmd) || RUNTIMES.has(cmd)) {
+		i = args.findIndex((a) => base(a).toLowerCase() === 'qa.mjs');
+		if (i < 0) {
+			const cli = args.findIndex((a) => ['cli.mjs', 'dev-factory'].includes(base(a).toLowerCase()));
+			i = cli >= 0 && args[cli + 1] === 'qa' ? cli + 1 : -2;
+		}
+	}
+	if (i === -2) return null;
+	const words = args.slice(i + 1);
+	const [command, sub] = qaPositionals(words);
+	if (command !== 'review') return null;
+	return [sub ?? null, ...words];
+}
+
+// A word as the reviewer's shell rules read it: plain, or in single quotes, where nothing is expanded (qa.mjs review run executes its
+// words without a shell, so this is exactly what runs).
+const quoteWord = (w) => (/^[A-Za-z0-9_\-.,/:=@%+]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
+
+// Whether a reviewer may run this one command as a claim of the peer step (qa.mjs review run -- <command>): one plain command its own
+// shell rules allow (reads and the repository's tests), never the recorder itself.
+export function reviewerMayRun(command) {
+	const c = String(command ?? '').trim();
+	if (!c || /(^|[\s/'"])qa\.mjs\b/.test(c)) return false;
+	try {
+		const segs = segments(c, 0, {});
+		return segs.length === 1 && denyForReadOnly(segs[0], REVIEWER_EXTRA) === null;
+	} catch {
+		return false;
+	}
+}
+
 // Stopping things other than the run's own. The cleanup script tears down exactly what the run started; anything beyond that
 // (killing other processes, stopping other containers, shutting simulators down) is the takeover toggle's, and even then a
 // few targets stay refused: pid 0/1/-1, the parent, the shell, Claude, the terminal, the scheduler's own job, mass docker
@@ -1852,6 +1902,25 @@ function judge(command, ctx) {
 		// runs it in no form (before the read-only roles' own rules, which would not stop it)
 		if (FACTORY_ROLES.has(ctx.role) && runsRunContext(cmd, args))
 			return deny('run-context.mjs is run only by the scheduler; a factory agent binds with the exact bind command and nothing else');
+		// the peer step: a skip stands in for a review, so only the scheduler records one; a claim a reviewer runs through the recorder
+		// is judged by the reviewer's own rules, as if typed here
+		const review = qaReviewWords(cmd, args);
+		if (review && FACTORY_ROLES.has(ctx.role) && review[0] === 'skip')
+			return deny("qa.mjs review skip is the scheduler's: only it records that the peer step did not run");
+		if (review && review[0] === 'run') {
+			const dash = review.indexOf('--');
+			const claim =
+				dash >= 0
+					? review
+							.slice(dash + 1)
+							.map(quoteWord)
+							.join(' ')
+					: '';
+			if (!reviewerMayRun(claim))
+				return deny(
+					'qa.mjs review run runs one command a reviewer may run itself (a read or the repository tests), given after --, with no shell syntax',
+				);
+		}
 		if (cmd === 'cd' || cmd === 'pushd') {
 			const target = args.find((a) => !a.startsWith('-'));
 			const to = target ? candidates(target, st.vars)[0] : home;

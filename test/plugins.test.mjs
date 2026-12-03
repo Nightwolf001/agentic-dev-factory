@@ -323,7 +323,10 @@ test('applyPlugins records only what succeeded, keeps the mcp record, and uninst
 		f.changes().map((c) => c.args.join(' ')),
 		[`plugin uninstall ${CS} --scope user`, `plugin install ${FD} --scope user`, `plugin install ${SP} --scope user`],
 	);
-	assert.deepEqual(readManaged(env), { mcp: { user: ['sentry'], local: { [repo]: ['21st'] } }, plugins: { user: [SP], local: {} } });
+	const after = readManaged(env);
+	assert.deepEqual(after.mcp.user, ['sentry']);
+	assert.deepEqual(after.mcp.local, { [repo]: ['21st'] });
+	assert.deepEqual(after.plugins, { user: [SP], local: {} });
 });
 
 test('a plugin that is already gone counts as uninstalled', () => {

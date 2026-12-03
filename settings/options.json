@@ -273,6 +273,12 @@
 			"type": "map",
 			"scopeHint": "user"
 		},
+		"models.builderContextWindow": {
+			"group": "Models",
+			"title": "Builder auto-compact window (tokens)",
+			"type": "number",
+			"scopeHint": "user"
+		},
 		"caps.maxOpenPrs": {
 			"group": "Caps and budgets",
 			"title": "Open factory PRs at once",
@@ -462,6 +468,12 @@
 			"group": "Git and pull requests",
 			"title": "Keep factory PRs mergeable",
 			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"pr.sharedBranches": {
+			"group": "Git and pull requests",
+			"title": "Long-lived shared branches",
+			"type": "list",
 			"scopeHint": "project"
 		},
 		"pr.sizeLabels": {
@@ -916,6 +928,18 @@
 			"scopeHint": "project",
 			"env": "DF_FIX_FAILED_CHECKS"
 		},
+		"review.peer.enabled": {
+			"group": "Review and QA",
+			"title": "Peer review step (find, verify by running, re-check)",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"review.peer.promptsFrom": {
+			"group": "Review and QA",
+			"title": "Folder with the peer prompts (empty: the plugin's own)",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"review.bugbotComment": {
 			"group": "Review and QA",
 			"title": "Bugbot trigger comment",
@@ -1044,6 +1068,18 @@
 			"group": "Runtime",
 			"title": "Extra ports a takeover frees",
 			"type": "list",
+			"scopeHint": "project"
+		},
+		"cleanup.minFreeGb": {
+			"group": "Runtime",
+			"title": "Free disk a pass needs before it claims (GB)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"cleanup.mergedWorktrees": {
+			"group": "Runtime",
+			"title": "Remove merged worktrees at the start of each pass",
+			"type": "boolean",
 			"scopeHint": "project"
 		}
 	}

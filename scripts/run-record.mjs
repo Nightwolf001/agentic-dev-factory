@@ -80,9 +80,18 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 		reviewRounds: new Set(reviews.map((r) => r.head)).size,
 		reviewHigh: counts.reduce((n, c) => n + (c.critical ?? 0) + (c.high ?? 0), 0),
 		reviewAxes: [...new Set(reviews.map((r) => r.axis))],
+		// findings raised again in a later round (bin/qa.mjs markRepeats): what the builder's fixes did not settle
+		reviewRepeats: reviews
+			.flatMap((r) =>
+				(Array.isArray(r.findings) ? r.findings : [])
+					.filter((f) => Number.isInteger(f?.repeatOf))
+					.map((f) => ({ axis: r.axis, round: r.round ?? null, repeatOf: f.repeatOf, file: f.file, severity: f.severity })),
+			)
+			.sort((a, b) => (a.round ?? 0) - (b.round ?? 0)),
 		qaAttempts: qaRuns,
 		// the failed QA runs this pass and in all: the budget runs across passes, so a reader sees how the ticket spends it
 		qaRetries: run.key ? qaRetries({ root: worktree, key: run.key, since: passStart(worktree) }) : { pass: 0, total: 0 },
+		qaFingerprints: qaFingerprints(qaDir, run.key ?? null),
 		debugRounds: debug.filter((d) => d.trigger !== 'validate').length,
 		fingerprints: debug.map((d) => d.fingerprint),
 		blockedReason: blocked?.reason ?? null,
@@ -93,6 +102,28 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 		...(usage?.approx ? { approx: true } : {}),
 		outcome: outcome ?? (blocked ? 'blocked' : has('ship.done') ? 'shipped' : 'incomplete'),
 	};
+}
+
+// The failing QA cases of this ticket by fingerprint (bin/qa.mjs failureFingerprint), with the number of runs each failed in, most first:
+// the improvement scan sees a failure the builder kept repeating.
+function qaFingerprints(qaDir, key) {
+	const seen = new Map();
+	let files = [];
+	try {
+		files = fs.readdirSync(qaDir).filter((f) => /^run-\d+\.json$/.test(f));
+	} catch {
+		return [];
+	}
+	for (const f of files) {
+		const m = readJson(path.join(qaDir, f));
+		if (!m || (key && m.key !== key) || !Array.isArray(m.cases)) continue;
+		for (const c of new Map(m.cases.filter((c) => c?.status === 'fail' && c.fingerprint).map((c) => [c.fingerprint, c])).values()) {
+			const had = seen.get(c.fingerprint) ?? { slug: c.slug, fingerprint: c.fingerprint, runs: 0 };
+			had.runs++;
+			seen.set(c.fingerprint, had);
+		}
+	}
+	return [...seen.values()].sort((a, b) => b.runs - a.runs);
 }
 
 // One scheduled pass. `duration_ms` in claude's result covers only the last session, so a pass that resumed or ran several

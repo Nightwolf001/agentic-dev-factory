@@ -2,6 +2,8 @@
 //   role builder (default), until "build": may stop at build.done (environment, implementation and QA finished)
 //   role builder, until "ship":            may stop at ship.done (PR open, QA and review verified)
 //   role reviewer, axis spec|standards:    may stop once a review record exists for that axis at HEAD
+//   role reviewer, axis peer:              stage find or verify: once that stage's file exists at HEAD (review/peer/<head>-<stage>.json);
+//                                          stage recheck: once the peer record exists at HEAD, like any other axis
 //   role debugger:                         may stop once a new debug round is recorded, or blocked.json exists
 //   a bug ticket (kind bug) may not stop at build.done without a recorded root cause; needs_debug.json always lets a builder stop
 // blocked.json always lets a builder stop. A build.done is only accepted when the tree is committed, QA passed at HEAD and the file

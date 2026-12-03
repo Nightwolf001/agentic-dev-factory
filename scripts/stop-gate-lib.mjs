@@ -38,6 +38,14 @@ export const ownsRun = (agentType, run) => {
 // person reads when the gate gives up.
 export function decide({ run, has, head = '', debug = { rounds: 0, open: [], hasRootCause: false }, build = null, root = null }) {
 	const qa = (sub) => qaCommand(root ? `${sub} --worktree "${root}"` : sub);
+	if (run.role === 'reviewer' && run.axis === 'peer' && ['find', 'verify'].includes(run.stage)) {
+		// the peer step's first two stages end on their own file at HEAD; only the recheck stage records the axis
+		return {
+			finished: has(`review/peer/${head}-${run.stage}.json`),
+			next: `Finish the peer ${run.stage} stage by recording it: ${qa('review stage')} --stage ${run.stage} --head ${head.slice(0, 12)} --findings '[...]'.`,
+			unmet: `no peer ${run.stage} stage recorded at ${head.slice(0, 9)}`,
+		};
+	}
 	if (run.role === 'reviewer') {
 		return {
 			finished: has(`review/${head}-${run.axis}.json`),

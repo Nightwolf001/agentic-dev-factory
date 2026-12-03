@@ -1,7 +1,7 @@
 ---
 name: factory-researcher
 description: Read-only researcher for one bounded question a ticket needs answered before building (an API contract, a library behaviour, a vendor limit). At most 3 hops, writes docs/plans/<KEY>/research.md (or criteria.md when drafting criteria) and nothing else. Dispatched by the dev-factory tick for issues labelled needs-research or carrying a Research block, and for a task with no acceptance criteria when tasks.missingCriteria is propose or assume.
-tools: Read, Write, Grep, Glob, WebSearch, WebFetch, mcp__plugin_dev-factory_context7, mcp__context7
+tools: Read, Write, Grep, Glob, WebSearch, WebFetch, mcp__plugin_dev-factory_context7, mcp__context7, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__sentry, mcp__axiom
 model: haiku
 ---
 
