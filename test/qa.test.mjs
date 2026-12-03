@@ -2732,3 +2732,36 @@ test('migration is open for 14 days after the ledger began: an old record with a
 		/review step spec: [^;]*not in the review ledger[^;]*the 14 days in which records made before it are accepted have passed/,
 	);
 });
+
+test('what a claim run leaves in the tree is put back, so the next run and the recheck stage find it clean', async () => {
+	const root = peerRepo('verify');
+	// a repository test that writes a report, changes a tracked file and deletes another, as a careless test can
+	fs.writeFileSync(path.join(root, 'gone.txt'), 'kept\n');
+	fs.writeFileSync(
+		path.join(root, 'messy.test.mjs'),
+		"import fs from 'node:fs';\nimport { test } from 'node:test';\ntest('x', () => { fs.mkdirSync('reports', { recursive: true }); fs.writeFileSync('reports/out.xml', '<x/>'); fs.appendFileSync('a.js', '// touched\\n'); fs.rmSync('gone.txt'); });\n",
+	);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'messy test');
+	const h = head(root);
+	// node --test inside a test reports to the outer runner unless this is unset
+	const saved = process.env.NODE_TEST_CONTEXT;
+	delete process.env.NODE_TEST_CONTEXT;
+	try {
+		const r = await reviewRun({ root, head: h, argv: ['node', '--test', 'messy.test.mjs'] });
+		assert.equal(r.exitCode, 0);
+		assert.deepEqual([...r.restored].sort(), ['a.js', 'gone.txt', 'reports/out.xml']);
+		assert.deepEqual(dirtyFiles(root), []);
+		assert.equal(fs.readFileSync(path.join(root, 'a.js'), 'utf8'), 'export const a = 1;\n');
+		assert.equal(fs.existsSync(path.join(root, 'gone.txt')), true);
+		assert.deepEqual(JSON.parse(fs.readFileSync(peerFile(root, `${h}-runs.json`), 'utf8')).runs[0].restored.sort(), [
+			'a.js',
+			'gone.txt',
+			'reports/out.xml',
+		]);
+		// so a second run is not refused for a dirty tree
+		assert.equal((await reviewRun({ root, head: h, argv: ['cat', 'a.js'] })).exitCode, 0);
+	} finally {
+		if (saved !== undefined) process.env.NODE_TEST_CONTEXT = saved;
+	}
+});

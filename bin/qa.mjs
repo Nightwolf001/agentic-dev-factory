@@ -1219,6 +1219,9 @@ export async function reviewRun({ root, head, argv, timeoutMs = PEER_RUN_TIMEOUT
 	const started = Date.now();
 	const ran = await runBounded(words, { cwd: root, timeoutMs });
 	const ms = Date.now() - started;
+	// the tree was clean before the run, so whatever is changed now the run did (a report a test writes, a file it touched): put it back,
+	// or every later stage would be refused for a dirty tree that a read-only reviewer cannot clean
+	const restored = restoreTree(root);
 	const tail = logTail(ran.text, patterns, secrets);
 	const id = peerRuns(root, full).reduce((n, r) => Math.max(n, Number(r.id) || 0), 0) + 1;
 	const rel = path.join('.dev-factory', 'review', 'peer', `${full}-run-${id}.txt`);
@@ -1236,10 +1239,23 @@ export async function reviewRun({ root, head, argv, timeoutMs = PEER_RUN_TIMEOUT
 		file: rel,
 		sha256: createHash('sha256').update(tail.text).digest('hex'),
 		redactions: tail.redactions,
+		...(restored.length ? { restored } : {}),
 		at: new Date().toISOString(),
 	};
 	writeJson(peerRunsFile(root, full), { head: full, runs: [...peerRuns(root, full), entry] });
-	return { id, exitCode: ran.exitCode, ms, file: rel, timedOut: ran.timedOut };
+	return { id, exitCode: ran.exitCode, ms, file: rel, timedOut: ran.timedOut, restored };
+}
+
+// Puts the tree back to HEAD after a claim run: a changed or deleted tracked file is checked out again, a new file is removed. Only what
+// dirtyFiles reports, so ignored files (build output, caches) and the factory's own folders stay. -> the paths put back
+function restoreTree(root) {
+	const left = dirtyFiles(root);
+	for (const f of left) {
+		const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', f], { cwd: root, stdio: 'ignore' }).status === 0;
+		if (tracked) execFileSync('git', ['checkout', '--', f], { cwd: root, stdio: 'ignore' });
+		else fs.rmSync(path.join(root, f), { force: true, recursive: true });
+	}
+	return left;
 }
 
 // Runs a program in its own process group, keeping the newest PEER_RUN_KEEP_BYTES of its output (stdout and stderr together). At the
