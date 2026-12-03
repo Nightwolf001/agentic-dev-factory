@@ -443,3 +443,18 @@ test('the ticket record lists the QA failure fingerprints and in how many runs e
 		{ slug: 'arm', fingerprint: 'f2', runs: 1 },
 	]);
 });
+
+test('the ticket record carries reviewRepeats: the findings raised again in a later round', () => {
+	const root = wt({ key: 'APP-8' });
+	const dir = path.join(root, '.dev-factory', 'review');
+	fs.mkdirSync(dir, { recursive: true });
+	const f = { severity: 'High', file: 'src/a.js', line: 3, note: 'the empty list returns undefined' };
+	fs.writeFileSync(path.join(dir, 'h1-spec.json'), JSON.stringify({ axis: 'spec', head: 'h1', round: 1, counts: { high: 1 }, findings: [f] }));
+	fs.writeFileSync(
+		path.join(dir, 'h2-spec.json'),
+		JSON.stringify({ axis: 'spec', head: 'h2', round: 2, counts: { high: 1 }, findings: [{ ...f, line: 9, repeatOf: 1 }] }),
+	);
+	assert.deepEqual(buildTicketRecord({ worktree: root }).reviewRepeats, [
+		{ axis: 'spec', round: 2, repeatOf: 1, file: 'src/a.js', severity: 'High' },
+	]);
+});

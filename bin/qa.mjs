@@ -789,6 +789,44 @@ export function parseFindings(raw) {
 	return list;
 }
 
+// A finding's fingerprint: the axis, the file, the severity and the note lowercased with spacing collapsed. The line is left out, so a
+// finding the fix moved but did not settle still matches; a note reworded is a new finding (matching is by text, so it only flags).
+export function findingFingerprint(axis, f) {
+	const note = String(f?.note ?? '')
+		.toLowerCase()
+		.replace(/\s+/g, ' ')
+		.trim();
+	return createHash('sha256')
+		.update(`${axis}\n${f?.file ?? ''}\n${f?.severity ?? ''}\n${note}`)
+		.digest('hex');
+}
+
+// Marks each finding raised in an earlier round of this axis with `repeatOf`, the round it was first raised in. A record of the same change
+// (the same diffHash: the review carried across a merge of the base) is not an earlier round. Only flags; nothing blocks on it.
+function markRepeats(root, axis, full, hash, list) {
+	const dir = reviewDir(root);
+	if (!fs.existsSync(dir) || !list.length) return;
+	const first = new Map();
+	for (const f of fs.readdirSync(dir).filter((name) => name.endsWith(`-${axis}.json`))) {
+		let r;
+		try {
+			r = readJson(path.join(dir, f));
+		} catch {
+			continue;
+		}
+		if (!r || r.head === full || (hash && r.diffHash === hash) || !Number.isInteger(r.round) || !Array.isArray(r.findings)) continue;
+		for (const old of r.findings) {
+			const fp = findingFingerprint(axis, old);
+			const round = Number.isInteger(old.repeatOf) ? old.repeatOf : r.round;
+			if (!first.has(fp) || first.get(fp) > round) first.set(fp, round);
+		}
+	}
+	for (const f of list) {
+		const round = first.get(findingFingerprint(axis, f));
+		if (round !== undefined) f.repeatOf = round;
+	}
+}
+
 const countBy = (findings) => Object.fromEntries(SEVERITIES.map((sv) => [sv.toLowerCase(), findings.filter((f) => f.severity === sv).length]));
 const blocking = (c) => c.critical + c.high;
 
@@ -824,10 +862,12 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, s
 			: [],
 	);
 	heads.add(full);
+	const hash = diffHash(root, full, base);
+	markRepeats(root, axis, full, hash, list);
 	const record = {
 		axis,
 		head: full,
-		diffHash: diffHash(root, full, base),
+		diffHash: hash,
 		round: heads.size,
 		by,
 		summary: summary.trim(),
@@ -1043,6 +1083,7 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 			at: r.at,
 			...(found.carriedFrom ? { carriedFrom: found.carriedFrom } : {}),
 			...(r.skipped ? { skipped: true, reason: r.reason ?? null } : {}),
+			...(!found.carriedFrom && (r.findings ?? []).some((f) => f.repeatOf) ? { repeated: r.findings.filter((f) => f.repeatOf).length } : {}),
 		};
 	}
 	out.clean = required.every((a) => out.axes[a] && out.axes[a].blocking === 0);

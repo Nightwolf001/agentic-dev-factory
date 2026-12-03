@@ -2503,7 +2503,14 @@ test('two identical failures and a different third do not trip it, and a failure
 	assert.equal(r.case.status, 'fail');
 	// a case recorded failed and then passed in the same run (a later step) keeps no fingerprint
 	const m = start({ root, key: 'APP-1', profile: 'web' });
-	record({ root, run: m.run, caseSlug: 'login', status: 'fail', assertion: 'login shows a spinner and nothing else', screenshot: png(root, 'l4', 90) });
+	record({
+		root,
+		run: m.run,
+		caseSlug: 'login',
+		status: 'fail',
+		assertion: 'login shows a spinner and nothing else',
+		screenshot: png(root, 'l4', 90),
+	});
 	const fixed = record({
 		root,
 		run: m.run,
@@ -2535,4 +2542,70 @@ test('failures recorded before fingerprints existed are not counted (migration)'
 		);
 	}
 	assert.equal(start({ root, key: 'APP-1', profile: 'web' }).run, 4);
+});
+
+// ---- a finding that repeats across review rounds ----
+import { findingFingerprint } from '../bin/qa.mjs';
+
+const UNFIXED = { severity: 'High', file: 'src/a.js', line: 3, note: 'the empty list returns undefined instead of []' };
+// a new commit on the branch: the next fix round
+function nextCommit(root, name) {
+	fs.writeFileSync(path.join(root, name), `${name}\n`);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', name);
+	return head(root);
+}
+
+test('a finding moved to another line with the same file, severity and note is flagged with repeatOf 1', () => {
+	const root = makeRepo();
+	const first = reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(first.round, 1);
+	assert.equal(first.findings[0].repeatOf, undefined);
+	const h2 = nextCommit(root, 'fix1.txt');
+	const moved = { ...UNFIXED, line: 40, note: 'The empty list returns  undefined instead of [] ' };
+	const fresh = { severity: 'Low', file: 'src/b.js', line: 1, note: 'a name could be clearer here' };
+	const second = reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([moved, fresh]) });
+	assert.equal(second.round, 2);
+	assert.equal(second.findings[0].repeatOf, 1);
+	assert.equal(second.findings[1].repeatOf, undefined);
+	assert.equal(findingFingerprint('spec', UNFIXED), findingFingerprint('spec', moved));
+	assert.notEqual(findingFingerprint('spec', UNFIXED), findingFingerprint('standards', UNFIXED), 'another axis is another finding');
+	assert.notEqual(findingFingerprint('spec', UNFIXED), findingFingerprint('spec', { ...UNFIXED, severity: 'Medium' }));
+	// a third round still points at the round it was first raised in
+	const h3 = nextCommit(root, 'fix2.txt');
+	assert.equal(reviewRecord({ root, axis: 'spec', head: h3, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) }).findings[0].repeatOf, 1);
+});
+
+test('a reworded note is not flagged (the limit of matching by text), and nothing new blocks', () => {
+	const root = makeRepo();
+	reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([{ ...UNFIXED, severity: 'Low' }]) });
+	const h2 = nextCommit(root, 'fix1.txt');
+	const reworded = { ...UNFIXED, severity: 'Low', note: 'an empty list gives undefined, not an empty array' };
+	const r = reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([reworded]) });
+	assert.equal(r.findings[0].repeatOf, undefined);
+	const again = nextCommit(root, 'fix2.txt');
+	const low = reviewRecord({ root, axis: 'spec', head: again, summary: SUMMARY, findings: JSON.stringify([reworded]) });
+	assert.equal(low.findings[0].repeatOf, 2);
+	assert.equal(reviewStatus({ root }).axes.spec.blocking, 0, 'a repeated Low finding stays a Low finding');
+});
+
+test('review status reports repeated per axis', () => {
+	const root = makeRepo();
+	reviewRecord({ root, axis: 'spec', head: head(root), summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(reviewStatus({ root }).axes.spec.repeated, undefined);
+	const h2 = nextCommit(root, 'fix1.txt');
+	reviewRecord({ root, axis: 'spec', head: h2, summary: SUMMARY, findings: JSON.stringify([UNFIXED, { ...UNFIXED, file: 'src/c.js' }]) });
+	const st = reviewStatus({ root });
+	assert.equal(st.axes.spec.repeated, 1);
+	assert.equal(st.axes.standards, null);
+});
+
+test('a carried record (made before a base merge) does not count as a round', () => {
+	const root = branchWithWork();
+	const h0 = head(root);
+	reviewRecord({ root, axis: 'spec', head: h0, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	mergeBaseIn(root);
+	const h1 = head(root);
+	const r = reviewRecord({ root, axis: 'spec', head: h1, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
+	assert.equal(r.findings[0].repeatOf, undefined, 'the same change reviewed again after a merge of the base is not a new round');
 });

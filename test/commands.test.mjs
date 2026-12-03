@@ -811,3 +811,11 @@ test('tick runs the peer step only when review.peer.enabled is true and records 
 	for (const f of ['build.md', 'quick.md']) assert.match(read(f), /review/i, f);
 	assert.match(read('build.md'), /exactly as `commands\/tick\.md` section 4 step 6 describes/);
 });
+
+test('the fix dispatch names repeated findings, and the block after the last round lists them', () => {
+	const tick = read('tick.md');
+	const fix = tick.split('\n').find((l) => l.trimStart().startsWith('4. Fix step:')) ?? '';
+	assert.match(fix, /repeatOf/);
+	assert.match(fix, /raised in round <N> and not fixed/);
+	assert.match(fix, /review not clean after <n> rounds[^\n]*repeated/);
+});

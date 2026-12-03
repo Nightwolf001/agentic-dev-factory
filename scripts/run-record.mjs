@@ -79,6 +79,14 @@ export function buildTicketRecord({ worktree, env = null, costUsd = null, durati
 		reviewRounds: new Set(reviews.map((r) => r.head)).size,
 		reviewHigh: counts.reduce((n, c) => n + (c.critical ?? 0) + (c.high ?? 0), 0),
 		reviewAxes: [...new Set(reviews.map((r) => r.axis))],
+		// findings raised again in a later round (bin/qa.mjs markRepeats): what the builder's fixes did not settle
+		reviewRepeats: reviews
+			.flatMap((r) =>
+				(Array.isArray(r.findings) ? r.findings : [])
+					.filter((f) => Number.isInteger(f?.repeatOf))
+					.map((f) => ({ axis: r.axis, round: r.round ?? null, repeatOf: f.repeatOf, file: f.file, severity: f.severity })),
+			)
+			.sort((a, b) => (a.round ?? 0) - (b.round ?? 0)),
 		qaAttempts: qaRuns,
 		qaFingerprints: qaFingerprints(qaDir, run.key ?? null),
 		debugRounds: debug.filter((d) => d.trigger !== 'validate').length,
