@@ -402,10 +402,10 @@ test('jira: comments come back oldest first as text, with mentions read as @name
 	const c = await src.comments('APP-12');
 	assert.match(url, /\/rest\/api\/3\/issue\/APP-12\/comment\?orderBy=created/);
 	assert.deepEqual(
-		c.map((x) => [x.id, x.author]),
+		c.map((x) => [x.id, x.editId, x.author]),
 		[
-			['10', 'acc-1'],
-			['11', 'acc-2'],
+			['10', '10', 'acc-1'],
+			['11', '11', 'acc-2'],
 		],
 	);
 	assert.match(c[0].body, /\[dev-factory\] blocked: question$/);
@@ -532,4 +532,93 @@ test('local: a title that starts with "[" stays a title, and a list field is sti
 	const t = await src.get(a.key);
 	assert.equal(t.title, '[Bug] Export fails');
 	assert.deepEqual(t.labels, ['dev-factory', 'bug']);
+});
+
+// ---- status comments: a comment can be returned and edited ----
+
+test('github comment returns the id from the printed URL', async () => {
+	const calls = [];
+	const gh = (args, input) => (calls.push({ args, input }), 'https://github.com/o/r/issues/5#issuecomment-987654\n');
+	const src = githubSource(cfgFor({ tasks: { source: 'github' }, sources: { github: { repo: 'o/r' } } }), { env: {}, gh });
+	assert.deepEqual(await src.comment('GH-5', 'hello'), { id: '987654' });
+	assert.deepEqual(calls[0].args, ['issue', 'comment', '5', '--body-file', '-', '--repo', 'o/r']);
+	assert.equal(calls[0].input, 'hello');
+});
+
+test('github editComment patches with the body on stdin and refuses a non-numeric id', async () => {
+	const calls = [];
+	const gh = (args, input) => (calls.push({ args, input }), '{}');
+	const withRepo = githubSource(cfgFor({ tasks: { source: 'github' }, sources: { github: { repo: 'o/r' } } }), { env: {}, gh });
+	await withRepo.editComment('GH-5', '987654', 'new body `$(rm -rf /)`');
+	assert.deepEqual(calls[0].args, ['api', '-X', 'PATCH', 'repos/o/r/issues/comments/987654', '--input', '-']);
+	assert.deepEqual(JSON.parse(calls[0].input), { body: 'new body `$(rm -rf /)`' });
+	const noRepo = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	await noRepo.editComment('GH-5', '12', 'b');
+	assert.equal(calls[1].args[3], 'repos/{owner}/{repo}/issues/comments/12');
+	for (const bad of ['IC_kwDO', '12/../../x', '', '12 ', '-1'])
+		await assert.rejects(withRepo.editComment('GH-5', bad, 'b'), /comment id/, `refused: ${JSON.stringify(bad)}`);
+	assert.equal(calls.length, 2, 'nothing sent for a refused id');
+});
+
+test('github comments carry editId from the comment url', async () => {
+	const gh = () =>
+		JSON.stringify({
+			comments: [
+				{ id: 'IC_1', url: 'https://github.com/o/r/issues/5#issuecomment-111', author: { login: 'jane' }, createdAt: 'c', body: 'x' },
+				{ id: 'IC_2', author: { login: 'omar' }, createdAt: 'd', body: 'y' },
+			],
+		});
+	const src = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	const c = await src.comments('GH-5');
+	assert.equal(c[0].id, 'IC_1', 'the id stays as it is: the frontier fingerprints it');
+	assert.equal(c[0].editId, '111');
+	assert.equal('editId' in c[1], false, 'no url, no editId');
+});
+
+test('local editComment replaces one activity line and keeps its timestamp', async () => {
+	const { src } = localFixture();
+	const a = await src.create({ title: 'A', body: 'Body' });
+	const first = await src.comment(a.key, 'first\n\n[dev-factory] phase: claim started run=1');
+	assert.deepEqual(first, { id: `${a.key}#0` });
+	assert.deepEqual(await src.comment(a.key, 'person says hi'), { id: `${a.key}#1` });
+	const before = await src.comments(a.key);
+	assert.equal(before[0].editId, `${a.key}#0`);
+	await src.editComment(a.key, `${a.key}#0`, 'edited\n\n[dev-factory] phase: build done run=1');
+	const after = await src.comments(a.key);
+	assert.equal(after.length, 2);
+	assert.equal(after[0].created, before[0].created);
+	assert.equal(after[0].body, 'edited\n\n[dev-factory] phase: build done run=1');
+	assert.equal(after[1].body, 'person says hi');
+	await assert.rejects(src.editComment(a.key, `${a.key}#7`, 'x'), /no comment/);
+});
+
+test('local editComment refuses another task’s id', async () => {
+	const { src } = localFixture();
+	const a = await src.create({ title: 'A', body: 'Body' });
+	const b = await src.create({ title: 'B', body: 'Body' });
+	await src.comment(a.key, 'a0');
+	await src.comment(b.key, 'b0');
+	await assert.rejects(src.editComment(a.key, `${b.key}#0`, 'x'), /not a comment of/);
+	await assert.rejects(src.editComment(a.key, '0', 'x'), /not a comment of/);
+	assert.equal((await src.comments(b.key))[0].body, 'b0');
+});
+
+test('a parentId is ignored by github and local', async () => {
+	const calls = [];
+	const gh = (args, input) => (calls.push({ args, input }), 'https://github.com/o/r/issues/5#issuecomment-3\n');
+	const src = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	assert.deepEqual(await src.comment('GH-5', 'x', { parentId: '99' }), { id: '3' });
+	assert.equal(calls[0].args.includes('99'), false);
+	const { src: local } = localFixture();
+	const a = await local.create({ title: 'A', body: 'Body' });
+	assert.deepEqual(await local.comment(a.key, 'x', { parentId: '99' }), { id: `${a.key}#0` });
+});
+
+test('github self is the login gh is signed in as, read once', async () => {
+	const calls = [];
+	const gh = (args) => (calls.push(args), 'factory-bot\n');
+	const src = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	assert.equal(await src.self(), 'factory-bot');
+	assert.equal(await src.self(), 'factory-bot');
+	assert.deepEqual(calls, [['api', 'user', '--jq', '.login']]);
 });

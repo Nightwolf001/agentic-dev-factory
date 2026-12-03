@@ -565,6 +565,26 @@ test('a stray left by a shared budget stop is resumed without counting toward ca
 	assert.match(strays, /does not count toward `caps\.maxResumes`/, 'a budget resume is not counted');
 });
 
+// A run's phases go into one status comment (scripts/status-lib.mjs), which carries the run's earlier phases forward, so a rule that
+// counted phase comments by eye would miss phases inside it or count them twice; every such rule reads comment.mjs phases.
+test('tick reads phase history through comment.mjs phases and writes phases through STATUS', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /comment\.mjs" phases --file/, 'phase history is read through comment.mjs phases');
+	assert.match(tick, /\bSTATUS\b/, 'phases are written through the STATUS operation');
+	assert.doesNotMatch(tick, /every phase exit writes one COMMENT/);
+	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));
+	assert.match(strays, /comment\.mjs" phases/, 'resume counting reads the phase history');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4.'));
+	assert.match(claim, /STATUS the phase `claim started`/);
+	assert.match(claim, /fix versus fresh[^\n]*comment\.mjs" phases|comment\.mjs" phases[^\n]*fix pass/i, 'fix versus fresh reads the phase history');
+	const source = read('../skills/task-source/SKILL.md');
+	assert.match(source, /\| `STATUS key run phase/);
+	for (const f of ['github.md', 'local.md']) assert.match(read(`../skills/task-source/${f}`), /tasks\.mjs" status/, f);
+	assert.match(read('../skills/task-source/jira.md'), /editJiraIssueComment/);
+	assert.match(read('../skills/task-source/notion.md'), /STATUS[^\n]*new comment/);
+	assert.match(read('build.md'), /STATUS the phase `claim started/, '/dev-factory:build claims the same way');
+});
+
 test('a task cannot be resumed forever: every resume, (budget) ones included, counts toward a second limit', () => {
 	const tick = read('tick.md');
 	const strays = tick.slice(tick.indexOf('## 1b. Strays'), tick.indexOf('## 2. Frontier'));

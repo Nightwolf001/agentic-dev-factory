@@ -691,6 +691,14 @@ test('tasks.mjs link is refused to a factory agent like every other tracker writ
 	assert.equal(evaluate(link, { branch: 'task/APP-1-x' }).deny, false, 'the scheduler may');
 });
 
+test('tasks.mjs status, which writes or edits the run’s status comment, is refused to every factory agent', () => {
+	const status = `node "${PLUGIN_ROOT}/scripts/tasks.mjs" status TASK-1 --run 17 --phase "build done"`;
+	for (const role of ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'])
+		assert.equal(evaluate(status, { role, branch: 'task/APP-1-x' }).deny, true, role);
+	assert.match(evaluate(status, { role: 'builder', branch: 'task/APP-1-x' }).reason, /scheduler/);
+	assert.equal(evaluate(status, { branch: 'task/APP-1-x' }).deny, false, 'the scheduler may');
+});
+
 // the reviewer, debugger and researcher are read-only roles: the read-only allowlist refuses node of any script before the
 // auto-merge rule is reached, so for them only the refusal is asserted, for the others the rule's own reason as well
 const FACTORY_ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];

@@ -74,7 +74,7 @@ export function jiraSource(cfg, { env = process.env, fetchImpl = fetch } = {}) {
 			if (!r.ok) throw new Error(`jira search ${r.status}`);
 			return ((await r.json()).issues ?? []).map((i) => normalise(i, cfg, env)).filter((t) => matches(t, filter));
 		},
-		// the ticket's comments, oldest first, as text: [{ id, author, created, body }]
+		// the ticket's comments, oldest first, as text: [{ id, editId, author, created, body }] (a Jira comment is edited by its id)
 		async comments(key) {
 			if (!/^[A-Za-z][A-Za-z0-9_]*-\d+$/.test(String(key))) throw new Error(`${key} is not a Jira issue key`);
 			// paged: a reply is the newest comment, which is on the last page of a long thread
@@ -92,6 +92,7 @@ export function jiraSource(cfg, { env = process.env, fetchImpl = fetch } = {}) {
 			}
 			return all.map((c) => ({
 				id: String(c.id),
+				editId: String(c.id),
 				author: c.author?.accountId ?? c.author?.displayName ?? null,
 				created: c.created,
 				body: typeof c.body === 'string' ? c.body : adfToText(c.body),
