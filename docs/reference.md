@@ -691,7 +691,7 @@ A repository with several packages or test runs lists each report, or a glob suc
 | `telemetry.allowedRoles`  | `["debugger"]` | Roles that may read telemetry inside a run (`builder`, `reviewer`, `debugger`, `researcher`, `improver`, `promoter`). Every agent lists the Sentry and Axiom tools, so this list alone decides who reads. Empty: every role. |
 | `telemetry.scrubPatterns` | `[]`           | Extra regular expressions the scrub check refuses in comments and PR bodies.                                                                                                                                                 |
 
-Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, and the default of `telemetry.allowedRoles` moved from `[]` to `["debugger"]`, so who reads telemetry does not widen without a choice. A repository or user layer that already sets the value keeps it; set `[]` to let every role read, or list the roles that should.
+Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, and the default of `telemetry.allowedRoles` moved from `[]` to `["debugger"]`, so who reads telemetry does not widen without a choice. Inside a run the list also applies to a session with no factory role (the scheduler dispatches the debugger and never reads telemetry itself). A repository or user layer that already sets the value keeps it; set `[]` to let every role read, or list the roles that should.
 
 #### Debug budget
 
