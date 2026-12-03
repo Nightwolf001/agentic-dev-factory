@@ -590,6 +590,12 @@
 			"type": "map",
 			"scopeHint": "project"
 		},
+		"environment.hosts": {
+			"group": "Environment",
+			"title": "Host names the stack resolves",
+			"type": "map",
+			"scopeHint": "project"
+		},
 		"environment.submodules": {
 			"group": "Environment",
 			"title": "Submodules to populate",

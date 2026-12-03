@@ -94,6 +94,7 @@ test('the maps are the objects whose keys a project names itself', () => {
 		[...maps].sort(),
 		[
 			'environment.directEnv',
+			'environment.hosts',
 			'environments',
 			'git.branchTypes',
 			'models.efforts',

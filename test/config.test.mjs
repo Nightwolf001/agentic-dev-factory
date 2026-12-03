@@ -1360,3 +1360,41 @@ test('scheduler.wakeWorkflows is an empty list by default: workflow names, never
 			JSON.stringify(bad),
 		);
 });
+
+test('environment.hosts maps host names to loopback or private addresses, and nothing else', () => {
+	const c = load();
+	assert.deepEqual(c.environment.hosts, {}, 'empty by default');
+	c.environment.hosts = { 'api.local': '127.0.0.1', 'db.internal': '10.1.2.3', 'cache-1': '172.20.0.5', lan: '192.168.1.9', v6: '::1' };
+	assert.deepEqual(validate(c), []);
+	for (const [hosts, re] of [
+		[{ 'api.local': '8.8.8.8' }, /loopback or private/],
+		[{ 'api.local': '172.32.0.1' }, /loopback or private/],
+		[{ 'api.local': '2001:db8::1' }, /loopback or private/],
+		[{ 'api.local': 'localhost' }, /loopback or private/],
+		[{ 'bad name!': '127.0.0.1' }, /host name/],
+		[{ '10.0.0.1': '127.0.0.1' }, /host name/],
+		[['api.local'], /must map/],
+	]) {
+		c.environment.hosts = hosts;
+		assert.ok(
+			validate(c).some((p) => p.startsWith('environment.hosts') && re.test(p)),
+			`${JSON.stringify(hosts)}: ${validate(c).join('; ')}`,
+		);
+	}
+});
+
+// e2e-env.sh's hosts_lines, run on its own: the override's extra_hosts lines, with the same refusal validate makes
+test('e2e-env.sh writes environment.hosts as extra_hosts lines and refuses a public address', () => {
+	const scripts = new URL('../scripts/', import.meta.url).pathname;
+	const run = (hosts) =>
+		spawnSync('bash', ['-c', 'cfg() { printf "%s" "$HOSTS"; }; eval "$(sed -n "$PICK" "$SELF_DIR/e2e-env.sh")"; hosts_lines'], {
+			encoding: 'utf8',
+			env: { ...process.env, SELF_DIR: scripts, HOSTS: JSON.stringify(hosts), PICK: '/^hosts_lines() {/,/^}/p' },
+		});
+	const ok = run({ 'api.local': '127.0.0.1', v6: '::1' });
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.equal(ok.stdout, '      api.local: "127.0.0.1"\n      v6: "::1"\n');
+	const bad = run({ 'api.local': '8.8.8.8' });
+	assert.equal(bad.status, 1);
+	assert.match(bad.stderr, /loopback or private/);
+});

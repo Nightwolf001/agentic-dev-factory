@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { PROJECT_FILES, ensureProjectDir, projectRoot } from './project-dir.mjs';
+import { isPrivateAddress } from './probe-lib.mjs';
 import { machineDir } from './state-env.mjs';
 
 const PLUGIN_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -185,6 +186,7 @@ const NUMERIC = [
 ];
 
 const isObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const HOST_NAME = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
 // Objects merge key by key; arrays and scalars in the override replace the default.
 export function merge(base, over) {
@@ -724,6 +726,19 @@ export function validate(config, { env = process.env } = {}) {
 			problems.push(
 				"environment.directEnv must map variable names (letters, digits and _) to text of at most 2000 characters, with {host} and {origin} where the stack's own address goes",
 			);
+	}
+	const hosts = dig(config, 'environment.hosts');
+	if (hosts !== undefined) {
+		if (!isObject(hosts)) problems.push('environment.hosts must map host names to addresses, such as {"api.local": "127.0.0.1"}');
+		else
+			for (const [name, addr] of Object.entries(hosts)) {
+				if (!HOST_NAME.test(name) || /^[\d.]+$/.test(name))
+					problems.push(`environment.hosts: ${JSON.stringify(name)} is not a host name (letters, digits, - and . only)`);
+				if (!isPrivateAddress(addr))
+					problems.push(
+						`environment.hosts.${name} is ${JSON.stringify(addr)}: the address must be a loopback or private one (127.0.0.0/8, ::1, 10/8, 172.16/12, 192.168/16), so a host entry never points a probe at the internet`,
+					);
+			}
 	}
 	const buildFiles = dig(config, 'environment.buildFiles');
 	if (buildFiles !== undefined && !(Array.isArray(buildFiles) && buildFiles.every((g) => typeof g === 'string' && g)))

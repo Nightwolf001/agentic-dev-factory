@@ -24,6 +24,9 @@
 # probes it the same way, and records it as directIp and directIpUrl (the base address with the IP as its host) beside webBaseUrl.
 # Both hosts are in env.json's hosts, and mobile-env.sh picks the address for its platform.
 #
+# environment.hosts (name -> loopback or private address) becomes an extra_hosts entry on every service of the override, so the
+# stack resolves those names; qa.mjs probe may reach a listed name while this machine resolves it to a private address.
+#
 # Remote QA: `up --remote ENV [--account NAME] [--device]` starts nothing. It checks that the deployed address in
 # environments.ENV.remote.url answers, and records mode remote in env.json with the NAMES of the variables that hold the QA
 # account (DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD, set by the owner in the state folder's .env.local), never their values.
@@ -160,13 +163,33 @@ direct_env_lines() {
     }' "$(cfg directEnv)" "$1"
 }
 
+# hosts_lines: the YAML lines (under a service's `extra_hosts:`) for environment.hosts, one `name: "address"` each. The check
+# config.mjs validate makes is made again here, with the same test: a name is a host name and the address a loopback or private one,
+# so the stack is never pointed at an address outside this machine or its private network. Exit 1, saying why, otherwise.
+hosts_lines() {
+  node -e '
+    const [lib, raw] = process.argv.slice(1);
+    import(require("url").pathToFileURL(lib).href).then(({ isPrivateAddress }) => {
+      let map;
+      try { map = JSON.parse(raw || "{}"); } catch (e) { map = null; }
+      const name = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+      const ok = map && typeof map === "object" && !Array.isArray(map) &&
+        Object.entries(map).every(([k, v]) => name.test(k) && !/^[0-9.]+$/.test(k) && isPrivateAddress(v));
+      if (!ok) { console.error("environment.hosts must map host names to loopback or private addresses"); process.exit(1); }
+      for (const [k, v] of Object.entries(map)) console.log("      " + k + ": \"" + v + "\"");
+    });' "$SELF_DIR/probe-lib.mjs" "$(cfg hosts)"
+}
+
 # Writes the override: no host ports and labels on every service, so isolated environments never collide on host ports and
 # every object this script owns can be found by label. The owner (the pid mark_live records) and the worktree are labels too:
 # a sweep run from another state folder has no live/ file for the stack, but it can read who owns it from the stack itself.
 # environment.directEnv goes to environment.service of a direct stack, whose address it names, and to no other service or mode.
 write_override() { # write_override [DIRECT_URL]
   mkdir -p "$RUN_DIR"
-  local services owner wt env_lines=""
+  local services owner wt env_lines="" host_lines=""
+  if [ -n "$(cfg hosts | tr -d '{} \n')" ]; then
+    host_lines="$(hosts_lines)" || die "environment.hosts is not usable (see above)"
+  fi
   if [ "$PORTS" = direct ] && [ -n "${1:-}" ] && [ -n "$(cfg directEnv | tr -d '{} \n')" ]; then
     env_lines="$(direct_env_lines "$1")" || die "environment.directEnv is not usable (see above)"
   fi
@@ -184,6 +207,7 @@ write_override() { # write_override [DIRECT_URL]
       echo "      dev-factory.worktree: \"$wt\""
       case "$PORTS" in none|direct) echo "    ports: !reset []" ;; esac
       if [ -n "$env_lines" ] && [ "$s" = "$SERVICE" ]; then echo "    environment:"; printf '%s\n' "$env_lines"; fi
+      if [ -n "$host_lines" ]; then echo "    extra_hosts:"; printf '%s\n' "$host_lines"; fi
     done
   } > "$OVERRIDE"
 }

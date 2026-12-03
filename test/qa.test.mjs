@@ -684,7 +684,7 @@ test('only files that match the globs and are changed are sealed', () => {
 // ---- api and worker cases, probes, videos and logs ----
 import http from 'node:http';
 import { caseSummary, listCaseFiles, probe } from '../bin/qa.mjs';
-import { LIMITS, allowedHosts, checkRequest, probe as sendProbe } from '../scripts/probe-lib.mjs';
+import { LIMITS, allowedHosts, checkRequest, isPrivateAddress, probe as sendProbe } from '../scripts/probe-lib.mjs';
 
 function serviceRepo({ env = null } = {}) {
 	const root = makeRepo();
@@ -2000,4 +2000,35 @@ test('qa.mjs ticket criteria prints the parsed criteria file and the run.json de
 			followup: 'a person confirms or corrects it and removes the factory-confirm label',
 		},
 	]);
+});
+
+test('isPrivateAddress: loopback and the private ranges only', () => {
+	for (const a of ['127.0.0.1', '127.9.9.9', '10.0.0.1', '172.16.0.1', '172.31.255.255', '192.168.0.1', '::1', '::ffff:127.0.0.1'])
+		assert.ok(isPrivateAddress(a), a);
+	for (const a of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.169.0.1', '2001:db8::1', '::ffff:8.8.8.8', 'localhost', '', null])
+		assert.ok(!isPrivateAddress(a), String(a));
+});
+
+test('a probe may reach a name environment.hosts lists, only while this machine resolves it to a private address', async () => {
+	const hostMap = { 'api.local': '127.0.0.1', 'evil.local': '8.8.8.8' };
+	assert.ok(checkRequest({ url: 'http://api.local:8080/x', hostMap }).url);
+	assert.throws(() => checkRequest({ url: 'http://evil.local/x', hostMap }), /not this machine/, 'a public address in the map widens nothing');
+	assert.throws(() => checkRequest({ url: 'http://other.local/x', hostMap }), /not this machine/);
+	const answer = async () => new Response('ok', { status: 200 });
+	const looked = [];
+	const lookupImpl = (addrs) => async (name) => {
+		looked.push(name);
+		return addrs.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+	};
+	const rec = await sendProbe({ url: 'http://api.local/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1']) });
+	assert.equal(rec.status, 200);
+	assert.deepEqual(looked, ['api.local']);
+	await assert.rejects(
+		sendProbe({ url: 'http://api.local/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['127.0.0.1', '93.184.216.34']) }),
+		/resolves .* outside/,
+	);
+	// a host env.json names is not looked up: it was allowed before the map existed
+	looked.length = 0;
+	await sendProbe({ url: 'http://localhost/x', hostMap, fetchImpl: answer, lookupImpl: lookupImpl(['8.8.8.8']) });
+	assert.deepEqual(looked, []);
 });

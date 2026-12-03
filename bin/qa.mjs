@@ -578,6 +578,8 @@ export async function probe({
 	fetchImpl,
 	patterns = [],
 	secrets = [],
+	hostMap = {},
+	lookupImpl,
 }) {
 	const m = openRun(root, run);
 	if (!m.cases.some((x) => x.slug === caseSlug)) throw new QaError(`case ${caseSlug} is not part of run ${run}`);
@@ -588,7 +590,19 @@ export async function probe({
 	}
 	let rec;
 	try {
-		rec = await sendProbe({ url, method, headers, body: payload, expectStatus, env: m.env ?? {}, fetchImpl, secrets, extraPatterns: patterns });
+		rec = await sendProbe({
+			url,
+			method,
+			headers,
+			body: payload,
+			expectStatus,
+			env: m.env ?? {},
+			fetchImpl,
+			secrets,
+			extraPatterns: patterns,
+			hostMap,
+			...(lookupImpl ? { lookupImpl } : {}),
+		});
 	} catch (e) {
 		if (e instanceof ProbeError) throw new QaError(`probe refused or failed: ${e.message}`);
 		throw e;
@@ -1252,6 +1266,7 @@ async function main() {
 					step: num(a.step),
 					patterns: scrubPatterns(),
 					secrets: qaSecrets(root),
+					hostMap: cfg().environment?.hosts ?? {},
 				});
 				break;
 			case 'done':
