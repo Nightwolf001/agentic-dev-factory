@@ -114,15 +114,16 @@ export function inRunTree(cwd = process.cwd()) {
 }
 
 // The environment the settings are read with: inside a run, without the caller's DF_CONFIG, and with the machine folder as the
-// state folder unless DF_STATE_DIR is that folder or one of its own (the user's home from the password database, not HOME).
+// state folder unless DF_STATE_DIR is that folder or one of its own. The machine folder is found from HOME, as everywhere else
+// (a test points HOME at a folder of its own); a run cannot move HOME for these scripts, because the shell guard refuses setting it
+// in a command that reaches one.
 export function trustedEnv(env = process.env, cwd = process.cwd()) {
 	if (!inRunTree(cwd)) return env;
-	const home = os.userInfo().homedir;
-	const machine = path.join(home, '.dev-factory');
+	const machine = path.join(env.HOME || os.homedir(), '.dev-factory');
 	const given = env.DF_STATE_DIR ? path.resolve(env.DF_STATE_DIR) : null;
 	const kept = given && (given === machine || path.dirname(given) === machine) ? given : machine;
 	const { DF_CONFIG, ...rest } = env;
-	return { ...rest, HOME: home, DF_STATE_DIR: kept };
+	return { ...rest, DF_STATE_DIR: kept };
 }
 
 export const ciAllowed = (env = process.env, cwd = process.cwd()) =>

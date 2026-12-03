@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, validate } from '../scripts/config.mjs';
-import { account, accountProblems, accountVars, allAccounts, ciAllowed, offered, remoteVars } from '../scripts/qa-accounts.mjs';
+import { account, accountProblems, accountVars, allAccounts, ciAllowed, offered, remoteVars, trustedEnv } from '../scripts/qa-accounts.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
 
 const SCRIPTS = path.resolve(import.meta.dirname, '../scripts');
@@ -417,6 +417,19 @@ test('inside a run the QA-account scripts ignore DF_CONFIG and a foreign DF_STAT
 		assert.ok(!leaked(r));
 		assert.equal(f.run(['login', 'fake'], more).status, 2);
 	}
+	// the user layer comes from HOME's machine folder, never the real home of whoever runs the suite
+	const userDir = path.join(f.home, '.dev-factory');
+	fs.mkdirSync(userDir);
+	fs.writeFileSync(path.join(userDir, 'config.json'), JSON.stringify({ mobile: { appId: 'com.example.home' } }));
+	const setting = spawnSync(process.execPath, [path.join(SCRIPTS, 'qa-accounts.mjs'), 'setting', 'mobile.appId'], {
+		encoding: 'utf8',
+		env: { ...process.env, HOME: f.home, DF_STATE_DIR: x, DF_CONFIG: '' },
+		cwd: f.wt,
+	});
+	assert.equal(setting.stdout.trim(), 'com.example.home', setting.stderr);
+	assert.equal(trustedEnv({ HOME: f.home, DF_STATE_DIR: x }, f.wt).DF_STATE_DIR, userDir);
+	assert.equal(trustedEnv({ HOME: f.home, DF_STATE_DIR: path.join(userDir, 'repo') }, f.wt).DF_STATE_DIR, path.join(userDir, 'repo'));
+	assert.equal(trustedEnv({ HOME: f.home, DF_CONFIG: 'c.json' }, f.wt).DF_CONFIG, undefined);
 	// the repository's own settings still hold
 	const own = f.run(['seed', 'local-admin'], { DF_CONFIG: path.join(x, 'cfg.json') });
 	assert.equal(own.status, 0, own.stderr);
@@ -433,7 +446,7 @@ test('inside a run the QA-account scripts ignore DF_CONFIG and a foreign DF_STAT
 	}
 	const login = spawnSync('bash', [path.join(SCRIPTS, 'qa-login.sh'), '--worktree', other, '--account', 'local-admin'], {
 		encoding: 'utf8',
-		env: { ...process.env, DF_CONFIG: '' },
+		env: { ...process.env, HOME: f.home, DF_CONFIG: '' },
 		cwd: f.wt,
 	});
 	assert.equal(login.status, 3, login.stderr);
