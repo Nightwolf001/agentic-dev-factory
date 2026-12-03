@@ -550,17 +550,20 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Models
 
-| Key                   | Default           | What it does                                                                                                                   |
-| --------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `models.orchestrator` | `"sonnet"`        | Model of the scheduled pass (the `claude -p` session of `tick.sh`).                                                            |
-| `models.builder`      | `"sonnet"`        | Model of the builder agent, and of the researcher agent that settles a blocked task (`blocked.agentDecides`).                  |
-| `models.reviewer`     | `"sonnet"`        | Model of the reviewers.                                                                                                        |
-| `models.debugger`     | `"sonnet"`        | Model of the debugger.                                                                                                         |
-| `models.researcher`   | `"haiku"`         | Model of the researcher.                                                                                                       |
-| `models.improver`     | `"sonnet"`        | Model of the improver agent, and of the improvement scan session (`improve.sh`), which shares the improver's keys.             |
-| `models.promoter`     | `"sonnet"`        | Model of the promoter. Required: it no longer falls back to the builder's model.                                               |
-| `models.effort`       | `"high"`          | Effort of every operation without an entry in `models.efforts`, the scheduled pass included.                                   |
-| `models.efforts`      | `see config.json` | Effort per role, overriding `models.effort`: `orchestrator` (the scheduled pass) and any of the six agent roles; no other key. |
+| Key                           | Default           | What it does                                                                                                                                                                         |
+| ----------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `models.orchestrator`         | `"sonnet"`        | Model of the scheduled pass (the `claude -p` session of `tick.sh`).                                                                                                                  |
+| `models.builder`              | `"sonnet"`        | Model of the builder agent, and of the researcher agent that settles a blocked task (`blocked.agentDecides`).                                                                        |
+| `models.reviewer`             | `"sonnet"`        | Model of the reviewers.                                                                                                                                                              |
+| `models.debugger`             | `"sonnet"`        | Model of the debugger.                                                                                                                                                               |
+| `models.researcher`           | `"haiku"`         | Model of the researcher.                                                                                                                                                             |
+| `models.improver`             | `"sonnet"`        | Model of the improver agent, and of the improvement scan session (`improve.sh`), which shares the improver's keys.                                                                   |
+| `models.promoter`             | `"sonnet"`        | Model of the promoter. Required: it no longer falls back to the builder's model.                                                                                                     |
+| `models.effort`               | `"high"`          | Effort of every operation without an entry in `models.efforts`, the scheduled pass included.                                                                                         |
+| `models.efforts`              | `see config.json` | Effort per role, overriding `models.effort`: `orchestrator` (the scheduled pass) and any of the six agent roles; no other key.                                                       |
+| `models.builderContextWindow` | `400000`          | The builder's auto-compact window in tokens: how full its context gets before Claude Code compacts it. `null` leaves Claude Code's own window. Applied per pass session (see below). |
+
+`models.builderContextWindow` takes `null` or a whole number of 100000 or more, the minimum Claude Code accepts. Claude Code sets an auto-compact window per session (the `--autocompact` flag, the `autoCompactWindow` setting or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) or in an agent's definition (the `autoCompactWindow` frontmatter field, a fixed value that can only lower the window), and the Agent tool takes no window per dispatch ([model configuration](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window), [subagents](https://code.claude.com/docs/en/sub-agents#subagent-auto-compact-window)). So `tick.sh` starts the pass session with `--autocompact <value>`, and every agent the pass dispatches inherits it, the reviewers and the debugger included; Claude Code caps it at the model's context window. An interactive `/build` or `/quick` runs in your own session and keeps your window (set it there with `/autocompact`). The default matches the window Claude Code itself picks for a 1M model, so long builds still compact near 400K tokens when the pass runs where Claude Code would otherwise use the full 1M.
 
 What each key accepts depends on where its value goes, so `dev-factory config validate` checks it before any session is paid for:
 

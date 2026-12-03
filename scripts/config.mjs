@@ -452,8 +452,12 @@ function modelProblems(config, env, ls) {
 		const source = sourceFrom(ls, dotted, { DF_CONFIG: env.DF_CONFIG });
 		return source === 'default' ? ' (default)' : ` (${source})`;
 	};
-	const known = [...MODEL_KEYS, 'effort', 'efforts'];
+	const known = [...MODEL_KEYS, 'effort', 'efforts', 'builderContextWindow'];
 	for (const k of Object.keys(models)) if (!known.includes(k)) problems.push(`models.${k} is not a setting (models takes ${known.join(', ')})`);
+	// the auto-compact window the pass session starts with (claude --autocompact); Claude Code takes 100000 tokens or more
+	const win = models.builderContextWindow;
+	if (win != null && !(Number.isInteger(win) && win >= 100000))
+		problems.push(`models.builderContextWindow must be null or a whole number of tokens, 100000 or more (it is ${show(win)})`);
 	for (const k of MODEL_KEYS) {
 		const v = models[k];
 		if (v == null) continue; // a missing key is reported by the required list

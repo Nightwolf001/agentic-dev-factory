@@ -1360,3 +1360,15 @@ test('scheduler.wakeWorkflows is an empty list by default: workflow names, never
 			JSON.stringify(bad),
 		);
 });
+
+test('models.builderContextWindow ships as 400000 and takes null or a token count of 100000 or more', () => {
+	assert.equal(load().models.builderContextWindow, 400000);
+	assert.deepEqual(validate(merge(load(), { models: { builderContextWindow: null } })), []);
+	assert.deepEqual(validate(merge(load(), { models: { builderContextWindow: 1000000 } })), []);
+	for (const bad of [99999, '400k', 250000.5, -1])
+		assert.match(
+			validate(merge(load(), { models: { builderContextWindow: bad } })).join('\n'),
+			/models\.builderContextWindow must be null or a whole number of tokens, 100000 or more/,
+			String(bad),
+		);
+});

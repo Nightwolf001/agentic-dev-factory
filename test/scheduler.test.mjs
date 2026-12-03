@@ -752,6 +752,28 @@ for (const script of ['tick', 'improve']) {
 		assert.equal(at('--effort'), script === 'tick' ? 'max' : 'medium', log);
 	});
 
+	// Claude Code sets an auto-compact window per session (--autocompact) or per agent definition (a fixed autoCompactWindow), never
+	// per Agent-tool call, so models.builderContextWindow reaches the builder through the pass session it runs in.
+	if (script === 'tick')
+		test('tick.sh starts claude with --autocompact from models.builderContextWindow, and with none when it is null', () => {
+			const write = (models) =>
+				fs.writeFileSync(
+					path.join(f.repo, 'dev-factory.config.json'),
+					JSON.stringify({ tasks: { source: 'local' }, sources: { local: { dir: '.factory/tasks' } }, models }),
+				);
+			const f = passFixture(RESULT);
+			f.env.DF_LOG = path.join(f.home, 'tick.log');
+			write({});
+			let { args, log } = runPass(f, 'tick');
+			assert.equal(args[args.indexOf('--autocompact') + 1], '400000', log);
+			write({ builderContextWindow: 250000 });
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args[args.indexOf('--autocompact') + 1], '250000', log);
+			write({ builderContextWindow: null });
+			({ args, log } = runPass(f, 'tick'));
+			assert.equal(args.includes('--autocompact'), false, 'null leaves the window to Claude Code');
+		});
+
 	test(`${script}.sh refuses to start claude on an invalid model or effort and logs why`, () => {
 		const plugin = pluginWithoutDoctor();
 		const f = passFixture(RESULT);

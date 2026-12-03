@@ -154,6 +154,7 @@
 		"improver": "sonnet",
 		"promoter": "sonnet",
 		"effort": "high",
+		"builderContextWindow": 400000,
 		"efforts": {
 			"debugger": "high",
 			"researcher": "low",

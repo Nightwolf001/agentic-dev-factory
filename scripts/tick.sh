@@ -109,6 +109,11 @@ mkdir -p "$STATE/passes"
 STREAM="$STATE/passes/$STARTED.jsonl"
 : > "$STREAM"
 df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
+# the builder's auto-compact window (models.builderContextWindow): Claude Code sets one per session or per fixed agent definition,
+# never per Agent-tool call, so it is the pass session's window and every agent the pass dispatches inherits it. null: Claude Code's own.
+WINDOW_ARGS=()
+WINDOW="$(df_setting models.builderContextWindow "")"
+[ -n "$WINDOW" ] && WINDOW_ARGS=(--autocompact "$WINDOW")
 claude -p "/dev-factory:tick" \
   --plugin-dir "$DIR" \
   ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
@@ -116,6 +121,7 @@ claude -p "/dev-factory:tick" \
   --permission-prompts none \
   --model "$MODEL" \
   --effort "$EFFORT" \
+  ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} \
   --max-budget-usd "$BUDGET" \
   --output-format stream-json --verbose \
   --no-session-persistence > "$STREAM" 2>> "$LOG"
