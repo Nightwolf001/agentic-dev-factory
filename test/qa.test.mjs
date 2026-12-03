@@ -2353,7 +2353,9 @@ test('a record copied in by hand with no ledger line fails with "predates the re
 		() => verify({ root, head: h, run, requireReview: true }),
 		/review step spec: [^;]*-spec\.json is not in the review ledger[^;]*predates the review ledger or was written by hand/,
 	);
-	// even with an old time written into it: its commit was made after the ledger began
+	// even with an old time written into it: its commit was made after the ledger began (a start set in the past, so the test does
+	// not hang on which second the commit fell in)
+	fs.writeFileSync(ledgerFile(), JSON.stringify({ since: '2020-06-01T00:00:00.000Z' }) + '\n' + fs.readFileSync(ledgerFile(), 'utf8'));
 	fs.writeFileSync(file('spec'), JSON.stringify({ ...forged, at: '2020-01-01T00:00:00.000Z' }, null, 2));
 	refused(() => verify({ root, head: h, run, requireReview: true }), /predates the review ledger/);
 });
@@ -2608,4 +2610,29 @@ test('a carried record (made before a base merge) does not count as a round', ()
 	const h1 = head(root);
 	const r = reviewRecord({ root, axis: 'spec', head: h1, summary: SUMMARY, findings: JSON.stringify([UNFIXED]) });
 	assert.equal(r.findings[0].repeatOf, undefined, 'the same change reviewed again after a merge of the base is not a new round');
+});
+
+test('qa.mjs review skip is refused while run.json names a role, in any word order, and recorded once the scheduler cleared it', () => {
+	freshLedger();
+	const root = makeRepo();
+	const h = head(root);
+	const run = path.join(root, '.dev-factory', 'run.json');
+	fs.mkdirSync(path.dirname(run), { recursive: true });
+	const reason = 'the prompts folder is missing verify.md';
+	const forms = [
+		['review', 'skip', '--worktree', root, '--axis', 'peer', '--head', h, '--reason', reason],
+		['review', '--worktree', root, '--axis', 'peer', '--head', h, '--reason', reason, 'skip'],
+	];
+	for (const role of ['builder', 'reviewer', 'debugger'])
+		for (const argv of forms) {
+			fs.writeFileSync(run, JSON.stringify({ key: 'APP-1', role, axis: 'peer' }));
+			const r = spawnSync('node', [QA, ...argv], { encoding: 'utf8' });
+			assert.notEqual(r.status, 0, `${role}: ${argv.join(' ')}`);
+			assert.match(r.stderr, /review skip is the scheduler's[^\n]*run\.json names the role/);
+		}
+	assert.equal(fs.existsSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`)), false);
+	fs.writeFileSync(run, JSON.stringify({ key: 'APP-1' }));
+	const ok = spawnSync('node', [QA, ...forms[1]], { encoding: 'utf8' });
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`), 'utf8')).by, 'scheduler');
 });

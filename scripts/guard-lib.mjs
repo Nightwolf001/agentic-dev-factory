@@ -940,8 +940,21 @@ function denyForReadOnly(seg, extra = []) {
 		: 'a reviewer may only read the diff and record its review (git diff/log/show, grep, ls, cat, qa.mjs review)';
 }
 
-// The words after `qa.mjs review` when a segment runs the QA recorder (a launcher of scripts or a shell naming qa.mjs, the file started
-// as a program, `dev-factory qa`, or the CLI script with `qa`), else null.
+// The words qa.mjs reads as commands, the way its own parser does: every word up to `--` that is not an option (`--x`) or the value
+// after one. So `qa.mjs --worktree W review --axis peer skip` is `review skip`, as qa.mjs runs it.
+function qaPositionals(words) {
+	const out = [];
+	for (let i = 0; i < words.length; i++) {
+		if (words[i] === '--') break;
+		if (words[i].startsWith('--')) i++;
+		else out.push(words[i]);
+	}
+	return out;
+}
+
+// When a segment runs the QA recorder's review command (a launcher of scripts or a shell naming qa.mjs, the file started as a program,
+// `dev-factory qa`, or the CLI script with `qa`): its subcommand first, then every word after the recorder (so `--` and the claim after
+// it are there); else null.
 function qaReviewWords(cmd, args) {
 	let i = -2;
 	if (base(cmd).toLowerCase() === 'qa.mjs') i = -1;
@@ -953,8 +966,11 @@ function qaReviewWords(cmd, args) {
 			i = cli >= 0 && args[cli + 1] === 'qa' ? cli + 1 : -2;
 		}
 	}
-	if (i === -2 || args[i + 1] !== 'review') return null;
-	return args.slice(i + 2);
+	if (i === -2) return null;
+	const words = args.slice(i + 1);
+	const [command, sub] = qaPositionals(words);
+	if (command !== 'review') return null;
+	return [sub ?? null, ...words];
 }
 
 // A word as the reviewer's shell rules read it: plain, or in single quotes, where nothing is expanded (qa.mjs review run executes its

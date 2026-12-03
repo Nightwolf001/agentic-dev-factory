@@ -1749,8 +1749,15 @@ async function main() {
 						specialistAxes,
 					});
 				} else if (a._[0] === 'status') result = reviewStatus({ root, head: a.head, specialistAxes, peer: cfg().review?.peer });
-				else if (a._[0] === 'skip') result = reviewSkip({ root, axis: a.axis, head: a.head, reason: a.reason });
-				else if (a._[0] === 'stage') {
+				else if (a._[0] === 'skip') {
+					// the scheduler clears the run's role before it records a skip; a run that still names one has an agent in it
+					const run = runJson(root);
+					if (run?.role)
+						throw new QaError(
+							`review skip is the scheduler's, recorded when no agent holds the run: run.json names the role ${run.role} (the scheduler writes role null first)`,
+						);
+					result = reviewSkip({ root, axis: a.axis, head: a.head, reason: a.reason });
+				} else if (a._[0] === 'stage') {
 					const run = requirePeer(root, 'records a peer stage');
 					if (run.stage !== a.stage)
 						throw new QaError(`only the peer reviewer of the ${a.stage} stage records it (run.json stage ${run.stage ?? 'none'})`);

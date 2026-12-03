@@ -819,3 +819,12 @@ test('the fix dispatch names repeated findings, and the block after the last rou
 	assert.match(fix, /raised in round <N> and not fixed/);
 	assert.match(fix, /review not clean after <n> rounds[^\n]*repeated/);
 });
+
+test('the scheduler clears the run role before it records a peer skip', () => {
+	const tick = read('tick.md');
+	const peer = tick.slice(tick.indexOf('2b. The peer step'), tick.indexOf('3. All required steps clean'));
+	assert.match(
+		peer,
+		/run-context\.mjs write` with `role`, `axis` and `stage` null[^\n]*then `node "\$\{CLAUDE_PLUGIN_ROOT\}\/bin\/qa\.mjs" review skip/,
+	);
+});

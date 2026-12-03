@@ -1773,6 +1773,10 @@ test('review skip is refused for a builder, a reviewer and a debugger, in any la
 		'node ./bin/qa.mjs review skip --axis peer',
 		'dev-factory qa review skip --axis peer',
 		'echo ok; node bin/qa.mjs review skip --axis peer',
+		// options first: qa.mjs reads the first words that are not options or their values as the command, so these are a skip too
+		`node "${qa}" review --worktree /w --axis peer --head abc --reason "the prompts folder is missing verify.md" skip`,
+		`node "${qa}" --worktree /w review --axis peer skip`,
+		'dev-factory qa --worktree /w review --head abc skip --axis peer',
 	];
 	for (const role of ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'])
 		for (const c of forms) assert.equal(evaluate(c, { role, branch: 'task/APP-12-fix-thing' }).deny, true, `${role}: ${c}`);
@@ -1815,4 +1819,16 @@ test('review run -- npm test is allowed for a peer reviewer; git push, rm and sh
 	assert.equal(reviewerMayRun('rm -rf .'), false);
 	assert.equal(reviewerMayRun('cat a > b'), false);
 	assert.equal(reviewerMayRun(''), false);
+});
+
+test('a review run claim after options is still judged, and an option value that reads like a command is not the command', () => {
+	const qa = `node "${PLUGIN_ROOT}/bin/qa.mjs"`;
+	const builder = { role: 'builder', branch: 'task/APP-12-fix-thing' };
+	assert.equal(evaluate(`${qa} review --worktree /w --head abc run -- git push`, builder).deny, true);
+	assert.equal(evaluate(`${qa} --worktree /w review --head abc run -- rm -rf src`, builder).deny, true);
+	assert.equal(evaluate(`${qa} --worktree /w review --head abc run -- npm test`, builder).deny, false);
+	// `skip` here is the value of --reason, not the command: qa.mjs runs review status
+	assert.equal(evaluate(`${qa} review --reason skip status`, builder).deny, false);
+	// a reviewer's own rules want the subcommand right after review, so it is refused any reordered form (the safe side)
+	assert.equal(evaluate(`${qa} --worktree /w review --head abc run -- npm test`, { role: 'reviewer' }).deny, true);
 });
