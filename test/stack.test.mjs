@@ -885,8 +885,13 @@ test('a chain of three: once the middle blocker merges, only the top branch’s 
 	commit('B squash');
 	sh(w, 'push', '-q', 'origin', 'develop');
 	sh(w, 'checkout', '-q', 'task/c');
-	void aHead;
-	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c' });
+	// without the head of the blocker below (A), A's original commits are left out unaccounted for: it refuses loudly
+	const before = sh(w, 'rev-parse', 'HEAD');
+	const blind = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c' });
+	assert.equal(blind.status, 'conflict');
+	assert.equal(blind.unaccounted.length, 2, JSON.stringify(blind));
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before);
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: bHead, branch: 'task/c', blockerHeads: [aHead] });
 	assert.equal(r.status, 'rebased', JSON.stringify(r));
 	assert.equal(sh(w, 'log', '--format=%s', 'origin/develop..HEAD'), 'c1');
 	assert.equal(sh(w, 'diff', '--name-only', 'origin/develop...HEAD'), 'c.txt');
@@ -1009,6 +1014,73 @@ test('retarget on a conflict aborts, points the PR at the live base and exits 4 
 	assert.deepEqual(r.out, { status: 'conflict', files: ['base.txt'], retargeted: true });
 	assert.equal(sh(origin, 'rev-parse', 'task/b'), tip, 'nothing pushed');
 	assert.equal(sh(w, 'status', '--porcelain'), '');
+});
+
+// task/b = d0, x' (a cherry-pick of the blocker's later commit x), d1; the blocker task/a (a1, x) squash-merged into develop
+function cherryPicked() {
+	const f = fixture();
+	const { w, write, commit } = f;
+	sh(w, 'checkout', '-q', '-b', 'task/a');
+	write('a1.txt', '1\n');
+	commit('a1');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	sh(w, 'checkout', '-q', '-b', 'task/b');
+	write('d0.txt', 'own work\n');
+	commit('d0');
+	const d0 = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/a');
+	write('x.txt', 'x\n');
+	commit('x');
+	sh(w, 'push', '-q', 'origin', 'task/a');
+	const blockerHead = sh(w, 'rev-parse', 'HEAD');
+	sh(w, 'checkout', '-q', 'task/b');
+	sh(w, 'cherry-pick', blockerHead);
+	write('d1.txt', 'more own work\n');
+	commit('d1');
+	sh(w, 'push', '-q', 'origin', 'task/b');
+	sh(w, 'checkout', '-q', 'develop');
+	sh(w, 'merge', '-q', '--squash', 'task/a');
+	commit('A squash');
+	sh(w, 'push', '-q', 'origin', 'develop');
+	sh(w, 'checkout', '-q', 'task/b');
+	return { ...f, d0, blockerHead };
+}
+
+test("a blocker commit cherry-picked into the dependent never drops the dependent's own commits beneath it: it refuses", () => {
+	const { w, origin, d0, blockerHead } = cherryPicked();
+	const before = sh(w, 'rev-parse', 'HEAD');
+	const r = rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b' });
+	assert.equal(r.status, 'conflict');
+	assert.deepEqual(r.files, []);
+	assert.deepEqual(r.unaccounted, [d0]);
+	assert.equal(sh(w, 'rev-parse', 'HEAD'), before, 'nothing rewritten');
+	assert.equal(sh(origin, 'rev-parse', 'task/b'), before, 'nothing pushed');
+	// a commit reachable from the head of a blocker lower in the chain is accounted for
+	assert.equal(rebaseBranch({ repo: w, onto: 'origin/develop', upstream: blockerHead, branch: 'task/b', blockerHeads: [d0] }).status, 'rebased');
+});
+
+test('retarget exits 4 naming the commits it would drop, and counts the heads of the blockers below its blocker', async () => {
+	const { retargetFlow, CONFLICT } = await import('../scripts/stack.mjs');
+	const f = cherryPicked();
+	const calls = [];
+	const gh = (lowerNote) => (argv) => {
+		calls.push(argv.join(' '));
+		if (argv[1] === 'view' && argv[2] === '5')
+			return JSON.stringify({ state: 'MERGED', baseRefName: 'develop', headRefOid: f.blockerHead, body: lowerNote ? `x\n\n${lowerNote}` : '' });
+		if (argv[1] === 'view' && argv[2] === '4') return JSON.stringify({ headRefOid: f.d0, body: '' });
+		return fakeGh().run(argv);
+	};
+	const before = sh(f.w, 'rev-parse', 'HEAD');
+	const loud = retargetFlow({ pr: '7', worktree: f.w, to: 'develop', cfg: {}, gh: gh(null) });
+	assert.equal(loud.code, CONFLICT);
+	assert.deepEqual(loud.out.unaccounted, [f.d0]);
+	assert.match(loud.out.message, /would drop/);
+	assert.equal(sh(f.w, 'rev-parse', 'HEAD'), before);
+	assert.equal(sh(f.origin, 'rev-parse', 'task/b'), before, 'nothing pushed');
+	// #5 was itself stacked on #4, whose head holds d0: accounted for
+	const ok = retargetFlow({ pr: '7', worktree: f.w, to: 'develop', cfg: {}, gh: gh(stackNote({ number: 4, branch: 'task/z' })) });
+	assert.equal(ok.code, 0, JSON.stringify(ok.out));
+	assert.ok(calls.some((c) => c.startsWith('pr view 4 ')));
 });
 
 test('retarget exits 5 and leaves the PR on its old base when the push fails', async () => {

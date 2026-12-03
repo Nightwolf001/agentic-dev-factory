@@ -239,10 +239,20 @@ function patchIds(repo, range) {
 // rebased (a stack of three, its own blocker merged first) and its new head merged in, HEAD still carries the blocker's original
 // commits and those of the blocker's blocker; a commit with the same patch as one of the blocker's own marks where they end.
 // Merge commits are left out: what they brought in is the blocker's or the base's.
-function ownCommits(repo, { onto, upstream }) {
+// Every other commit left out must be accounted for: the same patch as one of the blocker's own, or reachable from a blocker head
+// (`blockerHeads`: the heads of the blockers below it in the chain). One that is not (the dependent's own work beneath a blocker
+// commit someone cherry-picked into it) is returned in `unaccounted`, and nothing is replayed: dropping it would lose work silently.
+// Returns { own, unaccounted }.
+function ownCommits(repo, { onto, upstream, blockerHeads = [] }) {
 	const theirs = new Set(patchIds(repo, [upstream, `^${onto}`]).keys());
-	const marks = [...patchIds(repo, ['HEAD', `^${upstream}`, `^${onto}`])].filter(([pid]) => theirs.has(pid)).map(([, c]) => `^${c}`);
-	return lines(git(repo, 'rev-list', '--reverse', '--no-merges', 'HEAD', `^${upstream}`, `^${onto}`, ...marks));
+	const candidates = patchIds(repo, ['HEAD', `^${upstream}`, `^${onto}`]);
+	const marks = [...candidates].filter(([pid]) => theirs.has(pid)).map(([, c]) => `^${c}`);
+	const own = lines(git(repo, 'rev-list', '--reverse', '--no-merges', 'HEAD', `^${upstream}`, `^${onto}`, ...marks));
+	const kept = new Set(own);
+	const unaccounted = [...candidates]
+		.filter(([pid, c]) => !kept.has(c) && !theirs.has(pid) && !blockerHeads.some((h) => isAncestor(repo, c, h)))
+		.map(([, c]) => c);
+	return { own, unaccounted };
 }
 
 // Whether origin's tip of the branch was in this worktree's hands: reachable from HEAD, or from an earlier tip of the branch (the
@@ -264,15 +274,17 @@ function held(repo, branch, tip) {
 // as it was and the files are named. Before anything changes, origin's copy of `branch` must have been in this worktree's hands
 // (held), because the rebased branch replaces it: commits this worktree never had would be lost. A retry after a failed push
 // works the same way, whether or not the base moved since: only the own commits are replayed.
-// Returns { status: 'current' | 'rebased' | 'conflict', files?, lease }, lease being origin's tip of the branch the rebase replaces
+// A commit that would be left out unaccounted for (ownCommits) is a conflict too, before anything changes: { unaccounted }.
+// Returns { status: 'current' | 'rebased' | 'conflict', files?, unaccounted?, lease }, lease being origin's tip of the branch the rebase replaces
 // (the --force-with-lease value for pushRebased).
-export function rebaseBranch({ repo, onto, upstream, branch, fetch = true }) {
+export function rebaseBranch({ repo, onto, upstream, branch, fetch = true, blockerHeads = [] }) {
 	if (fetch) git(repo, 'fetch', '--quiet', 'origin');
 	git(repo, 'rev-parse', '--verify', '--quiet', `${upstream}^{commit}`);
 	const lease = originTip(repo, branch);
 	if (lease && !held(repo, branch, lease))
 		throw new Error(`origin has commits on ${branch} that this worktree lacks: nothing is rebased or pushed`);
-	const own = ownCommits(repo, { onto, upstream });
+	const { own, unaccounted } = ownCommits(repo, { onto, upstream, blockerHeads });
+	if (unaccounted.length) return { status: 'conflict', files: [], unaccounted, lease };
 	const between = lines(git(repo, 'rev-list', '--reverse', 'HEAD', `^${onto}`));
 	if (isAncestor(repo, onto, 'HEAD') && between.join() === own.join()) return { status: 'current', lease };
 	// the rebase replays exactly the own commits: its todo list is replaced by ours

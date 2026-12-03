@@ -93,19 +93,55 @@ export function retargetFlow({ pr, worktree, to, cfg, gh: run = gh }) {
 	const view = JSON.parse(run(['pr', 'view', String(pr), '--json', 'headRefName,baseRefName,body']));
 	retargetable({ pr: view, branch });
 	const note = parseStackNote(view.body);
-	const blocker = JSON.parse(run(['pr', 'view', String(note.number), '--json', 'state,headRefOid,baseRefName']));
+	const blocker = JSON.parse(run(['pr', 'view', String(note.number), '--json', 'state,headRefOid,baseRefName,body']));
 	if (blocker.state !== 'MERGED') throw new Error(`blocker PR #${note.number} is ${blocker.state}, not merged: nothing to retarget`);
 	if (blocker.baseRefName !== to) throw new Error(`blocker PR #${note.number} merged into ${blocker.baseRefName}, not ${to}`);
 	const upstream = blocker.headRefOid;
 	if (typeof upstream !== 'string' || !/^[0-9a-f]{7,64}$/i.test(upstream)) throw new Error(`blocker PR #${note.number} has no head commit`);
 	// the blocker's branch may be gone; GitHub keeps its last head under refs/pull/<M>/head
 	if (!hasCommit(worktree, upstream)) gitIn(worktree, 'fetch', '--quiet', 'origin', `refs/pull/${note.number}/head`);
-	const r = rebaseBranch({ repo: worktree, onto: `origin/${to}`, upstream, branch });
+	// the heads of the blockers below the blocker (a longer chain): commits reachable from them are theirs, not the dependent's.
+	// A head that cannot be read or fetched is left out, which only makes the check below stricter.
+	const blockerHeads = [];
+	for (let n = parseStackNote(blocker.body), i = 0; n && i < 10; i++) {
+		let lower;
+		try {
+			lower = JSON.parse(run(['pr', 'view', String(n.number), '--json', 'headRefOid,body']));
+		} catch {
+			break;
+		}
+		const oid = lower?.headRefOid;
+		if (typeof oid === 'string' && /^[0-9a-f]{7,64}$/i.test(oid)) {
+			if (!hasCommit(worktree, oid))
+				try {
+					gitIn(worktree, 'fetch', '--quiet', 'origin', `refs/pull/${n.number}/head`);
+				} catch {
+					/* not on origin */
+				}
+			if (hasCommit(worktree, oid)) blockerHeads.push(oid);
+		}
+		n = parseStackNote(lower?.body);
+	}
+	const r = rebaseBranch({ repo: worktree, onto: `origin/${to}`, upstream, branch, blockerHeads });
 	const point = () => {
 		if (view.baseRefName === to) return false;
 		run(['pr', 'edit', String(pr), '--base', to]);
 		return true;
 	};
+	// commits that would be left out and are not the blockers': nothing is rebased, and a person (or the conflict fix pass) decides
+	if (r.unaccounted?.length) {
+		const list = r.unaccounted.map((c) => c.slice(0, 12)).join(', ');
+		return {
+			code: CONFLICT,
+			out: {
+				status: 'conflict',
+				files: [],
+				unaccounted: r.unaccounted,
+				message: `the rebase would drop ${list}, which are not the blocker's: nothing was rebased`,
+				retargeted: point(),
+			},
+		};
+	}
 	if (r.status === 'conflict') return { code: CONFLICT, out: { status: 'conflict', files: r.files, retargeted: point() } };
 	let pushed;
 	try {
