@@ -1,11 +1,15 @@
 // Stacked PRs: building a task whose blockers are not done yet, on top of the branch of a blocker that already has
 // an open PR. Everything here is a pure decision over data the caller gathered (planStack, stackAction) except
-// syncBranch (which only merges) and pushBranch (which only pushes the checked-out branch, never forced, never a
-// protected one). No function here rebases or resolves a conflict.
+// syncBranch (which merges a live blocker's new commits), pushBranch (which pushes the checked-out branch, never forced),
+// rebaseBranch (which moves a dependent off a blocker that merged) and pushRebased (which pushes that rebase with a lease).
+// None of them touches a protected branch, and no function here resolves a conflict.
 //
 // Vocabulary: the blocker is the task being built on; its PR is the stack base; the dependent is the task built on it.
 // A PR carries one line (stackNote) naming the PR it was stacked on, which is how every later pass finds the stack.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { get } from './config.mjs';
 import { normaliseRef, parseBlockedBy } from './sources/common.mjs';
 import { parseBase, validName } from './worktree.mjs';
@@ -157,11 +161,16 @@ export function syncBranch({ repo, ref, fetch = true }) {
 // The guard's protected branches (guard-lib.mjs) and trunk; `also` adds the repository's own (protectedFrom).
 const PROTECTED = new Set(['main', 'master', 'develop', 'preprod', 'trunk']);
 
-// The branches a repository's configuration treats as shared: its base branch and the branches a merge into marks a
-// task reviewed or done. None of them is a ticket branch, so the factory never pushes one.
+// The branches a repository's configuration treats as shared: its base branch, the branches a merge into marks a task reviewed
+// or done, and pr.sharedBranches (long-lived ones such as a QA branch). None of them is a ticket branch, so the factory never
+// pushes one, and auto-merge never calls one a dead base.
 export function protectedFrom(cfg) {
-	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto].filter((b) => typeof b === 'string' && b);
+	const shared = Array.isArray(cfg?.pr?.sharedBranches) ? cfg.pr.sharedBranches : [];
+	return [cfg?.git?.baseBranch, cfg?.pr?.reviewedOnMergeInto, cfg?.pr?.doneOnMergeInto, ...shared].filter((b) => typeof b === 'string' && b);
 }
+
+// A trunk, release or configured shared branch (`also`, from protectedFrom): never a ticket branch.
+export const isProtectedBranch = (branch, also = []) => PROTECTED.has(branch) || also.includes(branch) || String(branch).startsWith('release/');
 
 // The checked-out branch, when it is one the factory may push: not detached, a usable name, not a trunk, release or
 // configured shared branch. Throws otherwise, so a caller asks before it merges anything.
@@ -173,8 +182,7 @@ export function pushableBranch({ repo, also = [] }) {
 		throw new Error('HEAD is detached: there is no branch to push');
 	}
 	if (!validName(branch)) throw new Error(`'${branch}' is not a usable branch name`);
-	if (PROTECTED.has(branch) || also.includes(branch) || branch.startsWith('release/'))
-		throw new Error(`branch ${branch} is protected: the factory does not push it`);
+	if (isProtectedBranch(branch, also)) throw new Error(`branch ${branch} is protected: the factory does not push it`);
 	return branch;
 }
 
@@ -192,5 +200,143 @@ export function pushBranch({ repo, also = [] }) {
 	}
 	if (!ahead) return { pushed: false, branch };
 	git(repo, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
+	return { pushed: true, branch };
+}
+
+const isAncestor = (repo, a, b) => {
+	try {
+		git(repo, 'merge-base', '--is-ancestor', a, b);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+const originTip = (repo, branch) => {
+	try {
+		return git(repo, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`) || null;
+	} catch {
+		return null;
+	}
+};
+
+const lines = (s) => s.split('\n').filter(Boolean);
+
+// The patch ids of the non-merge commits in a rev-list range: { patchId -> commit }.
+function patchIds(repo, range) {
+	const log = execFileSync('git', ['-C', repo, 'log', '-p', '--no-merges', '--format=commit %H', ...range], {
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'pipe'],
+		maxBuffer: 256 * 1024 * 1024,
+	});
+	if (!log.trim()) return new Map();
+	const out = execFileSync('git', ['-C', repo, 'patch-id', '--stable'], { input: log, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+	return new Map(lines(out).map((l) => l.split(' ')));
+}
+
+// The dependent's own commits, oldest first: the non-merge commits of HEAD that are neither on the new base nor in the blocker's
+// last head, nor below an older copy of a blocker commit. That older copy is how a chain is read: when the blocker was itself
+// rebased (a stack of three, its own blocker merged first) and its new head merged in, HEAD still carries the blocker's original
+// commits and those of the blocker's blocker; a commit with the same patch as one of the blocker's own marks where they end.
+// Merge commits are left out: what they brought in is the blocker's or the base's.
+// Every other commit left out must be accounted for: the same patch as one of the blocker's own, or reachable from a blocker head
+// (`blockerHeads`: the heads of the blockers below it in the chain). One that is not (the dependent's own work beneath a blocker
+// commit someone cherry-picked into it) is returned in `unaccounted`, and nothing is replayed: dropping it would lose work silently.
+// Returns { own, unaccounted }.
+function ownCommits(repo, { onto, upstream, blockerHeads = [] }) {
+	const theirs = new Set(patchIds(repo, [upstream, `^${onto}`]).keys());
+	const candidates = patchIds(repo, ['HEAD', `^${upstream}`, `^${onto}`]);
+	const marks = [...candidates].filter(([pid]) => theirs.has(pid)).map(([, c]) => `^${c}`);
+	const own = lines(git(repo, 'rev-list', '--reverse', '--no-merges', 'HEAD', `^${upstream}`, `^${onto}`, ...marks));
+	const kept = new Set(own);
+	const unaccounted = [...candidates]
+		.filter(([pid, c]) => !kept.has(c) && !theirs.has(pid) && !blockerHeads.some((h) => isAncestor(repo, c, h)))
+		.map(([, c]) => c);
+	return { own, unaccounted };
+}
+
+// Whether origin's tip of the branch was in this worktree's hands: reachable from HEAD, or from an earlier tip of the branch (the
+// branch's reflog: a rebase whose push failed rewrote it on purpose). Anything else, a person's merge commit included, would be lost.
+function held(repo, branch, tip) {
+	if (isAncestor(repo, tip, 'HEAD')) return true;
+	let tips = [];
+	try {
+		tips = lines(git(repo, 'reflog', 'show', '--format=%H', '-n', '200', `refs/heads/${branch}`));
+	} catch {
+		/* no reflog */
+	}
+	return tips.some((t) => isAncestor(repo, tip, t));
+}
+
+// Moves the dependent's own commits (ownCommits) onto `onto` (origin/<where the blocker merged>), once the blocker's PR has merged
+// and its branch is dead. A rebase, not a merge: merging the new base into a branch that still carries the blocker's original
+// commits would keep a dead branch's history in the PR. A conflict is never resolved: the rebase is aborted, the branch is left
+// as it was and the files are named. Before anything changes, origin's copy of `branch` must have been in this worktree's hands
+// (held), because the rebased branch replaces it: commits this worktree never had would be lost. A retry after a failed push
+// works the same way, whether or not the base moved since: only the own commits are replayed.
+// A commit that would be left out unaccounted for (ownCommits) is a conflict too, before anything changes: { unaccounted }.
+// Returns { status: 'current' | 'rebased' | 'conflict', files?, unaccounted?, lease }, lease being origin's tip of the branch the rebase replaces
+// (the --force-with-lease value for pushRebased).
+export function rebaseBranch({ repo, onto, upstream, branch, fetch = true, blockerHeads = [] }) {
+	if (fetch) git(repo, 'fetch', '--quiet', 'origin');
+	git(repo, 'rev-parse', '--verify', '--quiet', `${upstream}^{commit}`);
+	const lease = originTip(repo, branch);
+	if (lease && !held(repo, branch, lease))
+		throw new Error(`origin has commits on ${branch} that this worktree lacks: nothing is rebased or pushed`);
+	const { own, unaccounted } = ownCommits(repo, { onto, upstream, blockerHeads });
+	if (unaccounted.length) return { status: 'conflict', files: [], unaccounted, lease };
+	const between = lines(git(repo, 'rev-list', '--reverse', 'HEAD', `^${onto}`));
+	if (isAncestor(repo, onto, 'HEAD') && between.join() === own.join()) return { status: 'current', lease };
+	// the rebase replays exactly the own commits: its todo list is replaced by ours
+	const todo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-rebase-')), 'todo');
+	fs.writeFileSync(todo, own.length ? own.map((c) => `pick ${c}\n`).join('') : 'noop\n');
+	try {
+		execFileSync(
+			'git',
+			[
+				'-C',
+				repo,
+				'-c',
+				'rebase.autoSquash=false',
+				'-c',
+				'rebase.updateRefs=false',
+				'rebase',
+				'--quiet',
+				'-i',
+				'--empty=drop',
+				'--onto',
+				onto,
+				onto,
+			],
+			{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_SEQUENCE_EDITOR: `cp "${todo}"`, GIT_EDITOR: 'true' } },
+		);
+		return { status: 'rebased', lease };
+	} catch {
+		let files = [];
+		try {
+			files = git(repo, 'diff', '--name-only', '--diff-filter=U').split('\n').filter(Boolean);
+		} catch {
+			/* no index to read */
+		}
+		try {
+			git(repo, 'rebase', '--abort');
+		} catch {
+			/* nothing to abort */
+		}
+		return { status: 'conflict', files, lease };
+	} finally {
+		fs.rmSync(path.dirname(todo), { recursive: true, force: true });
+	}
+}
+
+// Pushes a rebased branch with --force-with-lease pinned to `lease`, the tip rebaseBranch replaced: a branch someone moved on
+// origin since then makes the push fail instead of losing their commits. The same branch rules as pushBranch: never a protected
+// or detached branch. Pushes nothing when origin is already at HEAD. Returns { pushed, branch }.
+export function pushRebased({ repo, also = [], lease }) {
+	const branch = pushableBranch({ repo, also });
+	if (typeof lease !== 'string' || !/^[0-9a-f]{7,64}$/i.test(lease))
+		throw new Error(`no lease for ${branch}: a rebased branch is only pushed over the tip it replaced`);
+	if (git(repo, 'rev-parse', 'HEAD') === lease) return { pushed: false, branch };
+	git(repo, 'push', '--quiet', `--force-with-lease=refs/heads/${branch}:${lease}`, 'origin', `HEAD:refs/heads/${branch}`);
 	return { pushed: true, branch };
 }

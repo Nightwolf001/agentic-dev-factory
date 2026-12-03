@@ -626,6 +626,9 @@ export function validate(config, { env = process.env } = {}) {
 	}
 	const keepUpToDate = dig(config, 'pr.keepUpToDate');
 	if (keepUpToDate !== undefined && typeof keepUpToDate !== 'boolean') problems.push('pr.keepUpToDate must be true or false');
+	const shared = dig(config, 'pr.sharedBranches');
+	if (shared !== undefined && !(Array.isArray(shared) && shared.every((b) => typeof b === 'string' && /^[A-Za-z0-9._/-]+$/.test(b))))
+		problems.push('pr.sharedBranches must be a list of branch names');
 	const autoMergeOn = dig(config, 'autoMerge.enabled');
 	if (autoMergeOn !== undefined && typeof autoMergeOn !== 'boolean') problems.push('autoMerge.enabled must be true or false');
 	const allowDecisions = dig(config, 'autoMerge.allowDecisions');
@@ -805,6 +808,16 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
 	const fixFailedChecks = dig(config, 'review.fixFailedChecks');
 	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
+	const peerOn = dig(config, 'review.peer.enabled');
+	if (peerOn !== undefined && typeof peerOn !== 'boolean') problems.push('review.peer.enabled must be true or false');
+	// the peer prompts are read from the repository under review: a path that leaves it would let a setting point a reviewer at any file
+	const peerFrom = dig(config, 'review.peer.promptsFrom');
+	if (
+		peerFrom !== undefined &&
+		peerFrom !== null &&
+		!(typeof peerFrom === 'string' && peerFrom && !path.isAbsolute(peerFrom) && !peerFrom.split(/[\\/]/).includes('..'))
+	)
+		problems.push('review.peer.promptsFrom must be null or a folder inside the repository (a relative path, no ..)');
 	const ciRounds = dig(config, 'caps.maxCiFixRounds');
 	if (ciRounds !== undefined && !(Number.isInteger(ciRounds) && ciRounds >= 1)) problems.push('caps.maxCiFixRounds must be a positive integer');
 	const wakeWorkflows = dig(config, 'scheduler.wakeWorkflows');

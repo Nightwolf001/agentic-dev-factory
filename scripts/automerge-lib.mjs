@@ -8,9 +8,10 @@
 //   ready    eligible, but still a draft: mark it ready for review first
 //   merge    eligible and ready: merge it at exactly this commit
 //
-// A stacked PR is never refused for that; it produces a note, and waits until its blocker PR is merged and it has been retargeted
-// onto the branch the blocker merged into (the caller passes the blocker as `blocker: { pr, state, base? }`, base being the
-// branch the blocker's PR targets). A PR that carries decisions an agent made without a person (a "Decisions made without a
+// A stacked PR is never refused for being stacked; it produces a note, and waits until its blocker PR is merged (the caller passes
+// the blocker as `blocker: { pr, state, base? }`, base being the branch the blocker's PR targets). Once the blocker merged, a PR
+// still targeting the blocker's branch is refused ("base is a merged branch; rebase first") until the tick has rebased and
+// retargeted it, and so is any PR whose base branch is gone or is the head of a merged PR (`base: { name, exists, mergedPr }`). A PR that carries decisions an agent made without a person (a "Decisions made without a
 // person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
 // `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge. A task carrying
 // `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says, and so is a work-in-progress draft (a
@@ -88,6 +89,16 @@ export function decide(input = {}) {
 	const prLabels = labelSet((Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name)));
 	if (/^\s*\[wip\]/i.test(String(pr.title ?? '')) || (partial !== '' && (have.has(partial) || prLabels.has(partial))))
 		refused.push('it is a work-in-progress draft');
+	// a base that is a dead branch: merged now, the PR would land where nobody reads. The tick rebases it onto the live base first.
+	// base is { name, exists, mergedPr } for a base that is not a trunk (the caller reads it), or { name, unknown } when that failed.
+	const baseFact = input.base;
+	if (baseFact?.exists === false) refused.push(`base branch ${baseFact.name} no longer exists; rebase first`);
+	else if (baseFact?.mergedPr) refused.push(`base is a merged branch (PR #${baseFact.mergedPr}); rebase first`);
+	else if (stack && input.blocker?.pr === Number(stack[1]) && input.blocker.state === 'MERGED') {
+		// the blocker merged, but this PR still targets the blocker's branch. Both bases must be known to say so.
+		const b = input.blocker;
+		if (b.base && pr.baseRefName && b.base !== pr.baseRefName) refused.push('base is a merged branch; rebase first');
+	}
 	if (refused.length > 0) return result('refused', via, refused);
 
 	const waiting = [];
@@ -107,11 +118,8 @@ export function decide(input = {}) {
 		if (state === 'OPEN') waiting.push(`its blocker PR #${m} is not merged yet`);
 		else if (state === 'CLOSED') waiting.push(`its blocker PR #${m} was closed without merging`);
 		else if (state !== 'MERGED') waiting.push(`its blocker PR #${m} state is unknown`);
-		// the blocker merged, but this PR still targets the blocker's branch: merged now it would land on a branch nobody reads.
-		// The tick retargets it onto where the blocker merged first. Both bases must be known to say so.
-		else if (b.base && pr.baseRefName && b.base !== pr.baseRefName)
-			waiting.push("its base is still the blocker's branch; the tick retargets it first");
 	}
+	if (baseFact?.unknown) waiting.push(`base branch ${baseFact.name} state unknown`);
 	if (!pr.isDraft && pr.mergeStateStatus !== 'CLEAN') waiting.push(`the merge state is ${pr.mergeStateStatus || 'unknown'}, not CLEAN`);
 	if (waiting.length > 0) return result('wait', via, waiting);
 

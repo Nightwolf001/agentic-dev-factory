@@ -470,6 +470,12 @@
 			"type": "boolean",
 			"scopeHint": "project"
 		},
+		"pr.sharedBranches": {
+			"group": "Git and pull requests",
+			"title": "Long-lived shared branches",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"pr.sizeLabels": {
 			"group": "Git and pull requests",
 			"title": "PR size labels",
@@ -891,6 +897,18 @@
 			"type": "boolean",
 			"scopeHint": "project",
 			"env": "DF_FIX_FAILED_CHECKS"
+		},
+		"review.peer.enabled": {
+			"group": "Review and QA",
+			"title": "Peer review step (find, verify by running, re-check)",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"review.peer.promptsFrom": {
+			"group": "Review and QA",
+			"title": "Folder with the peer prompts (empty: the plugin's own)",
+			"type": "string",
+			"scopeHint": "project"
 		},
 		"review.bugbotComment": {
 			"group": "Review and QA",

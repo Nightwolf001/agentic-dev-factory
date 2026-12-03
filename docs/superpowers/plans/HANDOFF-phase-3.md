@@ -13,13 +13,13 @@ For the next agent or session. Read `AGENTS.md`, then this file, then `docs/supe
 
 Versions were renumbered: phase 1 ends at 0.33.0 and phase 2 takes 0.34.0 to 0.37.0, so the plan's version numbers are behind; follow this table.
 
-| Slice                    | Branch                                           | Version | State                                    |
-| ------------------------ | ------------------------------------------------ | ------- | ---------------------------------------- |
-| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)         | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)   |
-| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in) | 0.39.0  | Done, local, unreviewed (tasks 8 to 12)  |
-| 12 events and unblocking | `feat/events-unblocking` (cut from 11)           | 0.40.0  | Done, local, unreviewed (tasks 13 to 16) |
-| 13 (phase 3b)            | not started                                      | 0.41.0  | Not started                              |
-| 14 (phase 3b)            | not started                                      | 0.42.0+ | Not started                              |
+| Slice                    | Branch                                                     | Version | State                                    |
+| ------------------------ | ---------------------------------------------------------- | ------- | ---------------------------------------- |
+| 10 guard hardening       | `feat/guard-hardening` (cut from `main`)                   | 0.38.0  | Done, local, unreviewed (tasks 1 to 7)   |
+| 11 autonomy              | `feat/autonomy` (cut from 10, phase 2 merged in)           | 0.39.0  | Done, local, unreviewed (tasks 8 to 12)  |
+| 12 events and unblocking | `feat/events-unblocking` (cut from 11)                     | 0.40.0  | Done, local, unreviewed (tasks 13 to 16) |
+| 13 review depth          | `feat/review-depth` (cut from 12, main merged)             | 0.41.0  | Done, pushed, unreviewed (tasks 1 to 9)  |
+| 14 (phase 3b)            | `feat/stack-rebase`, `feat/ops-backlog`, `feat/qa-backlog` | 0.42.0+ | Design calls made; being built           |
 
 `feat/guard-hardening` was cut from `main` at 0.33.0 (phase 1 merged) and does not contain phase 2, which is on its own unmerged branches; nothing in slice 10 depends on it. `feat/autonomy` was cut from it and has `origin/feat/qa-report` (all of phase 2) merged in: the merge had conflicts only in the two version files (taken as 0.39.0); `guard-lib.mjs` merged on its own and keeps slice 10's hardening and phase 2's `tasks.mjs status` and `report.mjs publish` refusals. The gate files were green after the merge alone, apart from the known `guard.test.mjs` failure.
 
@@ -141,3 +141,60 @@ Every new behaviour is behind a setting that defaults off (`scheduler.wake`, `re
 -   No scheduled pass ran the Failing checks bullet: `gh run view --log-failed` output shape (the excerpt groups `job<TAB>step<TAB>time text` lines and keeps other lines under the file name), the round count from the phase history, and the builder's handling of the excerpt.
 -   No real person's PR was stacked on: `gh pr list --state open --limit 100` misses an older PR in a repository with more than 100 open PRs (the blocker then waits); readStack of a person's PR whose body happens to hold a stack-note line.
 -   Test notes: `cloud.test.mjs` fails one test in this linked worktree (`the worktree folder is configurable...`: it expects the folder beside this checkout, `worktree.mjs` resolves the main repository's), which no change here touches; `guard.test.mjs` still has its one known failure.
+
+## Slice 13: what was built
+
+Phases 1, 2 and 3a were merged to `main` (0.40.0) and `main` was merged into `feat/review-depth` before task 4. The peer step is behind `review.peer.enabled` (default false): with it off, `review status`, `verify`, the stop gate, the guard and the tick take the old paths, and tests say so. The ledger, the repeated-QA-failure refusal and the repeated-finding flag are not behind the setting; they only tighten or flag.
+
+-   Task 1: `review.peer` (`enabled`, `promptsFrom`) in `config.json`, `config.mjs`, `settings/options.json` and the reference; `scripts/peer-lib.mjs` (`PEER_STAGES`, `peerPrompts`: a `promptsFrom` folder must resolve inside the repository, links included, and hold `find.md`, `verify.md`, `recheck.md`; CLI `prompts --worktree`); the plugin's own prompts in `skills/review/peer/`.
+-   Task 2: `qa.mjs review stage --stage find|verify` (written once per commit, at HEAD, on a clean tree; verify needs find; confirmed is a boolean and runs a list of run ids) and `review run -- <program> <args>`: no shell (one word is split only when it holds no shell syntax), the claim passes the guard's own `evaluate` as a reviewer, runs in its own process group killed at 540 s or on a signal, and logs `{id, stage, command, exitCode, ms, timedOut, bytes, sha256, redactions}` in `<head>-runs.json` with a redacted 8 KB tail beside it.
+-   Task 3: `review record --axis peer` only at stage `recheck`, after both stage files and with spec, standards and triggered axes clean; a confirmed finding must cite runs in that head's log, else it is kept as unconfirmed. Peer `counts` count confirmed findings only, with `unconfirmed` beside them. `review skip --axis peer --reason` (20 characters at least, only the peer axis, never over a record). `verify` requires a peer record (or the scheduler's skip with a reason) only when the setting is on.
+-   Task 4: the guard refuses `review skip` to every factory role and refuses a `review run` claim a reviewer could not run itself (`reviewerMayRun`); the stop gate finishes the find and verify stages on their stage files; `handoff.mjs` waits on `peer:find` and `peer:verify`.
+-   Task 5: `tick.md` sub-step 2b (gated on `config.mjs get review.peer.enabled`), the reviewer agent's peer step, the review skill and the reference.
+-   Task 6: a Test quality (standards step) checklist in `skills/review/SKILL.md` (a test that mocks the unit under test, or would pass with the change reverted, is High), named by the reviewer agent.
+-   Task 7: the review ledger, `<state folder>/review-ledger.jsonl`: every `review record` and `review skip` appends `{worktree, file, sha256, at}` before writing the file; `verify --require-review` checks every record it relies on (a carried one under its own name).
+-   Task 8: `failureFingerprint`; a failed case stores it; the fail that makes a fingerprint's third run is stored and then exits 4 with `QA failure repeats`, and `start` refuses while one stands; a factory block in `tick.md`; `qaFingerprints` in the ticket record.
+-   Task 9: `findingFingerprint` (axis, file, severity, normalised note); `review record` marks `repeatOf` (the round first raised); `review status` counts `repeated`; the fix dispatch names them; `reviewRepeats` in the ticket record. Version 0.41.0.
+
+## Slice 13: review fixes
+
+An independent review found these; each was fixed test-first.
+
+-   A peer skip with its options first (`qa.mjs review --worktree W --axis peer ... skip`) passed the guard, which read only the word after `review`. The guard now reads the command words as qa.mjs parses them (for `skip` and for `review run` claims), and `qa.mjs review skip` is refused while run.json names a role; the tick writes `role`, `axis` and `stage` null before it records a skip.
+-   The repeated-QA-failure refusal wedged a resumed ticket. run.json gains `qaSince` (written by the tick's resume step and by `worktree.mjs add` when it clears a `blocked.json`); only QA runs started after it count.
+-   The ledger depended on `DF_STATE_DIR`, which a pass sets and a terminal does not. It is now the repository's own state folder however qa.mjs is run (`runtime.sh df_state_dir` from the worktree's main repository; a pin to the machine folder is dropped, as `tick.sh` does).
+-   The migration rule trusted a committer time, which can be set by hand; it now closes 14 days after the ledger began.
+-   The verify prompt and the reviewer give the Bash tool `timeout` 600000 for `review run`; the reference says a killed tool call leaves the run's process group behind.
+-   A claim run that left files made every later stage fail on a dirty tree; what a run leaves is now put back (`restored` in its log entry).
+-   The peer stage files and run log are hashed into the ledger, and the re-check record checks them.
+-   Not changed: digit runs still collapse to one `#` in a QA fingerprint, as the plan says; the reference now says so.
+
+## Slice 13: migration rules
+
+-   Ledger: the ledger (one per repository) begins at its first line (the first `review record`, `review skip` or `verify` of this version, which writes a `since` line if there is none), and the rule below holds only for 14 days after that. A record with no line is accepted when its own `at` and its commit's committer time both fall before that moment, so a task reviewed before the upgrade is not stopped; a record for a commit made after it needs its line. A line with the same file name and hash clears a record from any worktree, so a re-created or moved worktree keeps its records. A record edited after recording fails as `changed`; recording again at the same commit puts it right.
+-   QA fingerprints: failures recorded before fingerprints existed carry none and are not counted; a resume (`qaSince`) starts the count again.
+-   Repeated findings: records without `round` or `findings` are skipped; only flags.
+
+## Slice 13: deviations
+
+-   Peer `counts` hold confirmed findings only (the plan had `counts.confirmedBlocking`), so every existing reader of `counts` (blocking, the learnings rule, the run record, the report) treats an unconfirmed claim as non-blocking without change.
+-   The stage files are in `review/peer/`, so readers that list `review/*.json` ignore them; the run tail is a file of its own, not inline in the log.
+-   `review run` times out at 540 s, not 600 s, so it ends before the 10-minute Bash tool limit kills the reviewer's call.
+-   The ledger's missing-line message says `not in the review ledger ... predates the review ledger or was written by hand; run the review again`. The ledger line is written before the file, and a ledger that cannot be written refuses the record.
+-   The repeated-QA-failure limit is 3 runs of the same fingerprint, independent of `caps.maxQaFixAttempts`, and not a setting.
+
+## Slice 13: skipped and why
+
+-   Nothing was skipped. Not done (narrowed): `qa.mjs review skip` has no role check of its own (the guard is the barrier, as for the other scheduler-only commands); the ledger carries no signature, because a key would sit in the same state folder the ledger does.
+
+## Slice 13: not verified
+
+-   No real pass ran with `review.peer.enabled` on: the three dispatches, the reviewer actually running claims through `review run` under the pass sandbox, and the cost and duration of the extra step.
+-   That the pass sandbox lets `qa.mjs` append to the ledger in the state folder (`factory-settings.mjs` adds the state folder to the sandbox's `allowWrite`; not run under a real sandbox). A job that pins `DF_STATE_DIR` to a folder of its own other than the repository's still has a ledger of its own.
+-   `review run`'s group kill with a claim that starts its own process group or daemon (it escapes the kill).
+-   Fingerprint normalisation on real assertions (both fingerprints match by text, so a reworded failure or note is new).
+-   Test notes: the known `guard.test.mjs` and `cloud.test.mjs` failures remain.
+
+## Slice 14: design calls made
+
+Slice 14 (garbage collection and disk check and the long tail in the phase 3b plan) was a backlog awaiting the owner's design calls. Those calls are now made in `docs/superpowers/specs/2026-12-03-slice-14-backlog-decisions.md`, and the items are being built on `feat/stack-rebase`, `feat/ops-backlog` and `feat/qa-backlog`.

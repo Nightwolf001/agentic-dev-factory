@@ -44,6 +44,7 @@ function harness({
 	reviewedHead = null,
 	config = cfg,
 	blocker = {},
+	bases = {},
 } = {}) {
 	const ghCalls = [];
 	const wt = fs.mkdtempSync(path.join(root, 'wt-'));
@@ -69,6 +70,18 @@ function harness({
 					data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: threads ?? [] } } } },
 				})
 			);
+		}
+		// the base branch of a PR that is not on a trunk: bases[name] = { sha, merged: [{ number, headRefOid }] } | 'gone' | Error
+		const ref = /^repos\/\{owner\}\/\{repo\}\/git\/ref\/heads\/(.+)$/.exec(argv[1] ?? '');
+		if (argv[0] === 'api' && ref && bases[ref[1]] !== undefined) {
+			const b = bases[ref[1]];
+			if (b instanceof Error) throw b;
+			if (b === 'gone') throw Object.assign(new Error('gh: Not Found (HTTP 404)'), { stderr: 'gh: Not Found (HTTP 404)' });
+			return `${b.sha}\n`;
+		}
+		if (key === 'pr list' && argv.includes('merged')) {
+			const b = bases[argv[argv.indexOf('--head') + 1]];
+			return JSON.stringify(b?.merged ?? []);
 		}
 		if (key === 'pr ready' || key === 'pr merge') return '';
 		throw new Error(`unexpected gh call: ${argv.join(' ')}`);
@@ -424,15 +437,50 @@ test('a stacked PR asks for its blocker state and waits until the blocker is mer
 	assert.ok(r.result.notes.includes('stacked on PR #5'));
 });
 
-test('a stacked PR whose blocker merged waits until it is retargeted, then merges', async () => {
+test('a stacked PR whose blocker merged is refused until it is rebased and retargeted, then merges', async () => {
 	const body = 'This PR is stacked on PR #5 (branch `task/APP-0-y`): review only the commits after it.';
-	const stale = harness({ pr: view({ body, baseRefName: 'task/APP-0-y' }), blocker: { 5: { state: 'MERGED', base: 'develop' } } });
-	const waiting = await run(stale.args(), stale.deps);
-	assert.equal(waiting.code, EXIT.WAIT);
-	assert.match(waiting.result.reasons[0], /retarget/);
+	const stale = harness({
+		pr: view({ body, baseRefName: 'task/APP-0-y' }),
+		blocker: { 5: { state: 'MERGED', base: 'develop' } },
+		bases: { 'task/APP-0-y': { sha: 'f00d', merged: [{ number: 5, headRefOid: 'f00d' }] } },
+	});
+	const refused = await run(stale.args(), stale.deps);
+	assert.equal(refused.code, EXIT.REFUSED);
+	assert.deepEqual(refused.result.reasons, ['base is a merged branch (PR #5); rebase first']);
 	assert.deepEqual(stale.writes(), []);
 	const moved = harness({ pr: view({ body, baseRefName: 'develop' }), blocker: { 5: { state: 'MERGED', base: 'develop' } } });
 	assert.equal((await run(moved.args(), moved.deps)).result.action, 'merged');
+});
+
+test('a PR whose base branch is gone is refused; one that is live merges; an unreadable one waits', async () => {
+	const pr = view({ baseRefName: 'feat/shared' });
+	const gone = harness({ pr, bases: { 'feat/shared': 'gone' } });
+	const r = await run(gone.args(), gone.deps);
+	assert.equal(r.code, EXIT.REFUSED);
+	assert.deepEqual(r.result.reasons, ['base branch feat/shared no longer exists; rebase first']);
+	assert.deepEqual(gone.writes(), []);
+	// a merged PR from the branch that has moved on since (a new tip) is a live branch
+	const live = harness({ pr, bases: { 'feat/shared': { sha: 'new1', merged: [{ number: 3, headRefOid: 'old1' }] } } });
+	assert.equal((await run(live.args(), live.deps)).result.action, 'merged');
+	const unknown = harness({ pr, bases: { 'feat/shared': new Error('gh: connection reset') } });
+	const w = await run(unknown.args(), unknown.deps);
+	assert.equal(w.code, EXIT.WAIT);
+	assert.deepEqual(w.result.reasons, ['base branch feat/shared state unknown']);
+});
+
+test('a base listed in pr.sharedBranches is never called dead, even when its tip is a merged PR head', async () => {
+	const config = withCfg({ pr: { ...cfg.pr, sharedBranches: ['qa'] } });
+	const h = harness({ pr: view({ baseRefName: 'qa' }), config, bases: { qa: { sha: 'f00d', merged: [{ number: 9, headRefOid: 'f00d' }] } } });
+	assert.equal((await run(h.args(), h.deps)).result.action, 'merged');
+	assert.ok(!h.ghCalls.some((a) => a[0] === 'api'));
+});
+
+test('a PR on a trunk or configured shared branch makes no base-branch call', async () => {
+	for (const baseRefName of ['main', 'develop', 'staging', undefined]) {
+		const h = harness({ pr: view({ baseRefName }), config: withCfg({ git: { baseBranch: 'staging' } }) });
+		assert.equal((await run(h.args(), h.deps)).result.action, 'merged', String(baseRefName));
+		assert.ok(!h.ghCalls.some((a) => a[0] === 'api' || (a[0] === 'pr' && a[1] === 'list')), String(baseRefName));
+	}
 });
 
 test('a PR that is not stacked makes no blocker call', async () => {

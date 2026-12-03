@@ -1015,6 +1015,18 @@ test('pr.keepUpToDate defaults to true and must be true or false', () => {
 	assert.deepEqual(validate({ ...c, pr: { ...c.pr, keepUpToDate: false } }), []);
 });
 
+test('pr.sharedBranches defaults to an empty list and must be a list of branch names', () => {
+	const c = load();
+	assert.deepEqual(c.pr.sharedBranches, []);
+	for (const bad of ['staging', [''], ['ok', 3], null, ['has space']]) {
+		assert.ok(
+			validate({ ...c, pr: { ...c.pr, sharedBranches: bad } }).some((p) => /pr\.sharedBranches must be a list of branch names/.test(p)),
+			JSON.stringify(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, pr: { ...c.pr, sharedBranches: ['staging', 'qa'] } }), []);
+});
+
 // ---- model and effort values ----
 
 const CONFIG_MJS = new URL('../scripts/config.mjs', import.meta.url).pathname;
@@ -1347,6 +1359,28 @@ test('review.fixFailedChecks is off by default and caps.maxCiFixRounds is a posi
 	for (const bad of [0, -1, 1.5, '2'])
 		assert.ok(
 			withSetting('caps.maxCiFixRounds', bad).some((p) => /caps\.maxCiFixRounds must be a positive integer/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('review.peer.enabled must be true or false, and is off by default', () => {
+	assert.equal(get('review.peer.enabled', { config: load(), env: {} }), false);
+	assert.equal(get('review.peer.promptsFrom', { config: load(), env: {} }), null);
+	assert.deepEqual(withSetting('review.peer.enabled', true), []);
+	for (const bad of ['yes', 1, null])
+		assert.ok(
+			withSetting('review.peer.enabled', bad).some((p) => /review\.peer\.enabled must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
+test('review.peer.promptsFrom must be null or a relative path inside the repository', () => {
+	for (const ok of [null, 'review/peer', '.devfactory/peer', 'prompts']) assert.deepEqual(withSetting('review.peer.promptsFrom', ok), [], ok);
+	for (const bad of ['', '../peer', 'a/../../b', '/etc/peer', 3, ['x'], true])
+		assert.ok(
+			withSetting('review.peer.promptsFrom', bad).some((p) =>
+				/review\.peer\.promptsFrom must be null or a folder inside the repository \(a relative path, no \.\.\)/.test(p),
+			),
 			JSON.stringify(bad),
 		);
 });
