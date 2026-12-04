@@ -1019,6 +1019,12 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"plugins.keepInPasses": {
+			"group": "Sandbox",
+			"title": "Other plugins kept in scheduled passes",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"sandbox.enabled": {
 			"group": "Sandbox",
 			"title": "Sandbox override",

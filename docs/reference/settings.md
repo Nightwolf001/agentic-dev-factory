@@ -479,6 +479,9 @@ Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, a
 | ---------------------- | ------- | ------------------------------------------------------------------------------------------- |
 | `sandbox.enabled`      | `null`  | `true` or `false` overrides the base sandbox switch of the scheduled pass; `null` keeps it. |
 | `sandbox.extraDomains` | `[]`    | Extra hosts the scheduled pass may reach.                                                   |
+| `plugins.keepInPasses` | `[]`    | Plugins of your own (`name@marketplace`) that the scheduled pass keeps on. See below.       |
+
+**What a pass loads.** A scheduled pass reads your own Claude settings as well as the factory's, so every plugin you turned on for yourself would load into the pass and into every agent it dispatches: its skills, hooks and MCP servers cost tokens on every turn, and a server that waits for a login can hold the pass up. The pass settings therefore turn off every plugin that your `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) or the repository's `.claude/settings.json` and `.claude/settings.local.json` turn on, except the factory itself, the plugins in `plugins.json` and the ones `plugins.keepInPasses` lists. Those files are only read; your own sessions keep every plugin. The MCP servers are narrowed the same way: see [MCP servers](mcp.md#everything-is-optional).
 
 QA surface rules (which paths need a browser or device walk) are in `qa/profiles.yaml`; a repository replaces them with its own `.devfactory/qa.yaml` of the same shape (the old `dev-factory.qa.yaml` at the root is still read when that file is absent).
 
