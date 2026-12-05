@@ -10,6 +10,7 @@ Report, read-only. Read `skills/task-source/SKILL.md` and the file for the activ
     - Consumption: a table of `byRepo`, one row per repository, with cost-equivalent USD, tokens and task count for `last5h`, `last24h` and `last7d`.
     - In flight: each of `inFlight` with the cost and turns so far per role.
     - Top tasks: the first 5 of `top`, with cost, turns, duration, `reviewRounds` and `qaAttempts` (`-` for null).
+    - Spend by phase: a table of `byPhase.phases` (`phase`, cost, tokens, `agents`), then, when `byPhase.builderSplit.records` is above 0, one line with its `implement` and `qa` cost and tokens.
     - End with the `note` line ("Scheduled passes only; interactive builds are not counted.").
 1. Frontier: LIST `ready`, with each task's blockers and whether they are done.
 2. In flight: LIST `inProgress`, `inReview` and `reviewed`. Flag any `inProgress` task older than `caps.stallMinutes` as a stray, and any task carrying `tasks.blockedLabel` with its last comment.

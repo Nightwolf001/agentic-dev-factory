@@ -3,7 +3,7 @@
 //   usage.mjs read                         the snapshot and its state: fresh, stale or unknown
 //   usage.mjs gate [--improve] [--repo D]  how many new tasks this pass may start now: {start, slots, state, reason, nextCheckAt}
 //   usage.mjs report [--json | --doctor]   the snapshot, the caps, mode, share and slots, the per-task estimate, what each repository consumed,
-//                                          the tasks in flight and the top tasks of the week: text, or one JSON object with --json;
+//                                          the tasks in flight, the top tasks and the spend by phase of the week: text, or one JSON object with --json;
 //                                          --doctor prints the lines doctor.sh shows (ok/warn <text>)
 //   usage.mjs throttle --status rejected --resets-at T   record that the account refused work until T (ISO, or epoch seconds)
 // Each prints one line of JSON (report prints text unless --json). Exit 0 on success (gate too when `start` is false: the caller reads the JSON), 2 on a usage error.
@@ -584,6 +584,46 @@ function topTasks(repos, now) {
 	return rows.sort((a, b) => b.costEquivUsd - a.costEquivUsd || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key)).slice(0, 10);
 }
 
+// The stage a usage record was spent in, as one label: `builder build`, `builder fix` or `builder ship`, `reviewer <axis>` (with
+// `/<stage>` on the peer axis), or the role alone (debugger, researcher, orchestrator; `builder` for a record from before stages were
+// recorded). The fields are the ones the usage ledger copies from the agent's stage record (scripts/run-context.mjs phaseOf).
+export function phaseLabel(r) {
+	const role = r?.role ?? 'unknown';
+	if (role === 'builder') return r.until === 'ship' ? 'builder ship' : r.dispatch ? `builder ${r.dispatch}` : 'builder';
+	if (role === 'reviewer' && r.axis) return `reviewer ${r.axis}${r.axis === 'peer' && r.stage ? `/${r.stage}` : ''}`;
+	return role;
+}
+
+// Spend per stage over the last 7 days, every repository together: cost, tokens and agents per phaseLabel, highest cost first, and the
+// builders' implement and QA halves (only the records that carry a `split`, and how many did). Unattributed records belong to no stage.
+function phaseSpend(repos, now) {
+	const by = new Map();
+	const qa = { records: 0, implement: { costEquivUsd: 0, tokens: 0 }, qa: { costEquivUsd: 0, tokens: 0 } };
+	for (const { usage: recs } of repos)
+		for (const r of recs) {
+			const age = now.getTime() - Date.parse(r.at);
+			if (r.role === 'unattributed' || age < 0 || age >= 7 * 24 * HOUR_MS) continue;
+			const label = phaseLabel(r);
+			const row = by.get(label) ?? { phase: label, costEquivUsd: 0, tokens: 0, agents: 0 };
+			row.costEquivUsd += num(r.costEquivUsd);
+			row.tokens += tokensOf(r);
+			row.agents += 1;
+			by.set(label, row);
+			if (r.split && typeof r.split === 'object') {
+				qa.records += 1;
+				for (const side of ['implement', 'qa']) {
+					qa[side].costEquivUsd += num(r.split[side]?.costEquivUsd);
+					qa[side].tokens += num(r.split[side]?.tokens?.total);
+				}
+			}
+		}
+	for (const side of ['implement', 'qa']) qa[side].costEquivUsd = round6(qa[side].costEquivUsd);
+	const phases = [...by.values()]
+		.map((row) => ({ ...row, costEquivUsd: round6(row.costEquivUsd) }))
+		.sort((a, b) => b.costEquivUsd - a.costEquivUsd || a.phase.localeCompare(b.phase));
+	return { phases, builderSplit: qa };
+}
+
 // The tasks with an agent running now, each with what it has used so far per role (all of its usage records, unattributed left out).
 function inFlightTasks(repos, machine, now, stallMinutes) {
 	const out = [];
@@ -624,6 +664,7 @@ export function report({ now = new Date(), env = process.env, config, repoState 
 		byRepo: consumptionOf(repos, now),
 		inFlight: inFlightTasks(repos, machine, now, settings.stallMinutes),
 		top: topTasks(repos, now),
+		byPhase: phaseSpend(repos, now),
 		note: NOTE,
 		settings,
 		gate: decision,
@@ -757,6 +798,19 @@ export function formatReport(rep, now = new Date()) {
 					]),
 			]),
 		);
+	}
+	lines.push('', 'Spend by phase, last 7 days');
+	const bp = rep.byPhase;
+	if (!bp?.phases.length) lines.push('none');
+	else {
+		lines.push(
+			...table([['phase', 'cost', 'tokens', 'agents'], ...bp.phases.map((p) => [p.phase, usd(p.costEquivUsd), tok(p.tokens), p.agents])]),
+		);
+		const s = bp.builderSplit;
+		if (s.records)
+			lines.push(
+				`builder build and fix: implement ${usd(s.implement.costEquivUsd)} / ${tok(s.implement.tokens)}, qa ${usd(s.qa.costEquivUsd)} / ${tok(s.qa.tokens)} (${s.records} record${s.records === 1 ? '' : 's'} with a QA start)`,
+			);
 	}
 	lines.push('', rep.note);
 	return lines.join('\n');
