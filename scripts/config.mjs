@@ -614,6 +614,12 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.placeholderKey must look like TASK-000');
 	if (!['auto', 'local', 'cloud'].includes(dig(config, 'runtime.mode') ?? 'auto')) problems.push('runtime.mode must be auto, local or cloud');
 	if (!SCHEDULERS.includes(dig(config, 'runtime.scheduler') ?? 'auto')) problems.push(`runtime.scheduler must be one of ${SCHEDULERS.join(', ')}`);
+	const keepInPasses = dig(config, 'plugins.keepInPasses');
+	if (
+		keepInPasses !== undefined &&
+		!(Array.isArray(keepInPasses) && keepInPasses.every((id) => typeof id === 'string' && /^[^@\s]+@[^@\s]+$/.test(id)))
+	)
+		problems.push('plugins.keepInPasses must be a list of plugin ids (name@marketplace)');
 	const sandbox = dig(config, 'sandbox.enabled');
 	if (sandbox != null && typeof sandbox !== 'boolean') problems.push('sandbox.enabled must be true, false or null');
 	const wt = dig(config, 'git.worktreeRoot');

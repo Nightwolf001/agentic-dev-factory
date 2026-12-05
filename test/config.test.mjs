@@ -719,10 +719,10 @@ test('a required server set to false in any one layer fails validation, even whe
 	assert.match(r.stderr, /mcp\.servers\.playwright is required and cannot be false/);
 });
 
-test('the defaults carry an empty mcp.servers and plugins.enabled', () => {
+test('the defaults carry an empty mcp.servers, plugins.enabled and plugins.keepInPasses', () => {
 	const c = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8'));
 	assert.deepEqual(c.mcp, { servers: {} });
-	assert.deepEqual(c.plugins, { enabled: {} });
+	assert.deepEqual(c.plugins, { enabled: {}, keepInPasses: [] });
 });
 
 test('config validate prints each notice as a note on stderr and keeps the exit code', () => {
@@ -1025,6 +1025,20 @@ test('pr.sharedBranches defaults to an empty list and must be a list of branch n
 		);
 	}
 	assert.deepEqual(validate({ ...c, pr: { ...c.pr, sharedBranches: ['staging', 'qa'] } }), []);
+});
+
+test('plugins.keepInPasses defaults to an empty list and must be a list of plugin ids', () => {
+	const c = load();
+	assert.deepEqual(c.plugins.keepInPasses, []);
+	for (const bad of ['a@m', ['no-marketplace'], ['a@m', 3], null, ['has space@m'], ['a@b@c']]) {
+		assert.ok(
+			validate({ ...c, plugins: { ...c.plugins, keepInPasses: bad } }).some((p) =>
+				/plugins\.keepInPasses must be a list of plugin ids/.test(p),
+			),
+			JSON.stringify(bad),
+		);
+	}
+	assert.deepEqual(validate({ ...c, plugins: { ...c.plugins, keepInPasses: ['a@m', 'lint-tools@my-marketplace'] } }), []);
 });
 
 // ---- model and effort values ----

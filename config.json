@@ -314,7 +314,8 @@
 		"servers": {}
 	},
 	"plugins": {
-		"enabled": {}
+		"enabled": {},
+		"keepInPasses": []
 	},
 	"sandbox": {
 		"enabled": null,

@@ -11,11 +11,51 @@ import { get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
+import { pluginCatalog } from './plugins.mjs';
 import { accountVars } from './qa-accounts.mjs';
 import { writableWorktreeFolders } from './worktree.mjs';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
 const BASE = path.join(SCRIPTS, '..', 'settings.factory.json');
+const MANIFEST = path.join(SCRIPTS, '..', '.claude-plugin', 'plugin.json');
+
+// The settings files whose enabledPlugins Claude reads for a session in `root`: the person's own (CLAUDE_CONFIG_DIR, else
+// ~/.claude) and the repository's shared and local ones. Read only, never written.
+export function claudeSettingsFiles({ env = process.env, root } = {}) {
+	const home = env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), '.claude');
+	const files = [path.join(home, 'settings.json')];
+	if (root) files.push(path.join(root, '.claude', 'settings.json'), path.join(root, '.claude', 'settings.local.json'));
+	return files;
+}
+
+// The plugins those files turn on that a pass has no use for: every one that is not the factory itself (by its manifest name, at
+// any marketplace), not in plugins.json and not in `keep` (plugins.keepInPasses). A person's other plugins would otherwise load
+// into every pass and every agent it dispatches: their skills, hooks and MCP servers cost tokens on every turn and can stall a
+// pass on a login no one is there to give. A file that is missing or not JSON names none.
+export function strayPlugins({ files = [], keep = [], cat = pluginCatalog(), name = factoryName() } = {}) {
+	const ours = new Set([...cat.plugins.map((p) => p.id), ...keep]);
+	const out = new Set();
+	for (const file of files) {
+		let doc;
+		try {
+			doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+		} catch {
+			continue;
+		}
+		const map = doc?.enabledPlugins;
+		const on = Array.isArray(map) ? map : map && typeof map === 'object' ? Object.keys(map).filter((id) => map[id] === true) : [];
+		for (const id of on) if (typeof id === 'string' && !ours.has(id) && id.split('@')[0] !== name) out.add(id);
+	}
+	return [...out].sort();
+}
+
+function factoryName() {
+	try {
+		return JSON.parse(fs.readFileSync(MANIFEST, 'utf8')).name;
+	} catch {
+		return null;
+	}
+}
 
 // The scripts that read the QA account values (from the state folder's .env.local, which the sandbox denies) run outside it, and
 // only as the plugin's own file: a pattern with a wildcard for the folder would let out any script of that name the agent wrote.
@@ -60,8 +100,13 @@ export function build({
 	external = [],
 	state = env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'),
 	worktreeFolders = null,
+	settingsFiles = claudeSettingsFiles({ env, root }),
 } = {}) {
 	const out = JSON.parse(JSON.stringify(base));
+	// the person's other plugins stay off in the pass (the pass settings outrank theirs); what the base file sets is kept as it is
+	const keep = get('plugins.keepInPasses', { config: cfg }) ?? [];
+	for (const id of strayPlugins({ files: settingsFiles, keep: Array.isArray(keep) ? keep : [] }))
+		if (!(id in (out.enabledPlugins ?? {}))) (out.enabledPlugins ??= {})[id] = false;
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
 	const wanted = want.map((w) => w.id);
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))
