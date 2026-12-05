@@ -11,6 +11,8 @@ Repository skills: `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get repoSkil
 
 Your code is committed before you start. `qa.mjs start` refuses a dirty tree and binds the run to HEAD; a later commit invalidates it. The cases are the exception: they are scratch work in the git-ignored `.devfactory/qa/cases/<KEY>/`, never committed, and the run is bound to their content instead (below).
 
+`.dev-factory/qa-brief.md`, written at the end of implement, says per acceptance criterion what changed, how to reach it and which edge cases were tested: consult it when you author and walk the cases.
+
 ## 1. Decide
 
 Run `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" mark-na --worktree <worktree> --key KEY --profile web|mobile|service --reason "..."` (at least 8 characters saying why). It is accepted only when every changed file is one the profile lists in `noBehaviourGlobs`: documentation, tests, formatting rules. A change to code that runs needs QA whether or not it is a screen: a backend or worker change is not "no UI", it is a `service` change. If the tool refuses, the ticket needs its cases walked.

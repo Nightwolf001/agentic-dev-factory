@@ -1074,3 +1074,58 @@ test('report prints a text form without --json, and the JSON form with it', asyn
 	assert.equal(json.byRepo[0].repo, 'app-aaaa');
 	assert.equal(json.byRepo[0].last5h.costEquivUsd, 2);
 });
+
+test('report sums the week by phase and the builders implement and QA halves', () => {
+	const dir = machine();
+	const split = (impl, qa) => ({
+		qaStartedAt: ago(1),
+		implement: { tokens: { total: impl * 1000 }, costEquivUsd: impl },
+		qa: { tokens: { total: qa * 1000 }, costEquivUsd: qa },
+	});
+	runsOf(dir, 'app-aaaa', [
+		urec('T-1', 'builder', 3, 1, { until: 'build', dispatch: 'build', split: split(1, 2) }),
+		urec('T-1', 'builder', 1, 2, { until: 'build', dispatch: 'fix', split: split(0.25, 0.75) }),
+		urec('T-1', 'builder', 0.5, 3, { until: 'ship' }),
+		urec('T-1', 'reviewer', 0.4, 1, { axis: 'spec' }),
+		urec('T-1', 'reviewer', 0.3, 1, { axis: 'peer', stage: 'find' }),
+		urec('T-2', 'builder', 2, 1),
+		urec(null, 'orchestrator', 5, 1),
+		urec(null, 'unattributed', 0.2, 1),
+		urec('T-OLD', 'builder', 9, 8 * 24, { until: 'build', dispatch: 'build' }),
+	]);
+	runsOf(dir, 'web-bbbb', [urec('W-1', 'builder', 1, 1, { until: 'build', dispatch: 'build' })]);
+	const r = reportAt(dir);
+	assert.deepEqual(
+		r.byPhase.phases.map((p) => [p.phase, p.costEquivUsd, p.agents]),
+		[
+			['orchestrator', 5, 1],
+			['builder build', 4, 2],
+			['builder', 2, 1],
+			['builder fix', 1, 1],
+			['builder ship', 0.5, 1],
+			['reviewer spec', 0.4, 1],
+			['reviewer peer/find', 0.3, 1],
+		],
+		'every repository together, last 7 days, no unattributed, highest cost first',
+	);
+	assert.equal(r.byPhase.phases[1].tokens, 1160 * 2);
+	assert.deepEqual(r.byPhase.builderSplit, {
+		records: 2,
+		implement: { costEquivUsd: 1.25, tokens: 1250 },
+		qa: { costEquivUsd: 2.75, tokens: 2750 },
+	});
+	const text = usage.formatReport(r, NOW);
+	assert.match(text, /^Spend by phase, last 7 days$/m);
+	assert.match(text, /^reviewer peer\/find +\$0\.30 /m);
+	assert.match(text, /^builder build and fix: implement \$1\.25 \/ 1k, qa \$2\.75 \/ 3k \(2 records with a QA start\)$/m);
+});
+
+test('phaseLabel names a record by its role and stage', () => {
+	assert.equal(usage.phaseLabel({ role: 'builder', until: 'build', dispatch: 'fix' }), 'builder fix');
+	assert.equal(usage.phaseLabel({ role: 'builder', until: 'ship', dispatch: 'fix' }), 'builder ship');
+	assert.equal(usage.phaseLabel({ role: 'builder' }), 'builder');
+	assert.equal(usage.phaseLabel({ role: 'reviewer', axis: 'spec', stage: 'find' }), 'reviewer spec');
+	assert.equal(usage.phaseLabel({ role: 'reviewer' }), 'reviewer');
+	assert.equal(usage.phaseLabel({ role: 'debugger', debugBefore: 1 }), 'debugger');
+	assert.equal(usage.phaseLabel({}), 'unknown');
+});

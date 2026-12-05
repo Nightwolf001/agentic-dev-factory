@@ -537,3 +537,83 @@ test('usage-ledger.mjs watch --owner exits once that process is gone', async () 
 		'a pid that is not a number is a usage error',
 	);
 });
+
+// The stage record a bind leaves (scripts/run-context.mjs recordPhase), which outlives the binding.
+const phase = (stateDir, id, fields) => {
+	fs.mkdirSync(path.join(stateDir, 'agent-phases'), { recursive: true });
+	fs.writeFileSync(path.join(stateDir, 'agent-phases', `${id}.json`), JSON.stringify({ agentId: id, ...fields }));
+};
+const T0 = Date.parse('2026-12-04T10:00:00.000Z');
+const iso = (s) => new Date(T0 + s * 1000).toISOString();
+// the builder's three streamed turns at 10 s, 20 s and 30 s after T0
+const timed = () =>
+	fixtureLines().map((l) => {
+		const at = { msg_b1: 10, msg_b2: 20, msg_b3: 30 }[l.message?.id];
+		return at === undefined ? l : { ...l, timestamp: iso(at) };
+	});
+const qaRun = (worktree, n, fields) => {
+	fs.mkdirSync(path.join(worktree, '.dev-factory', 'qa'), { recursive: true });
+	fs.writeFileSync(path.join(worktree, '.dev-factory', 'qa', `run-${n}.json`), JSON.stringify({ run: n, ...fields }));
+};
+
+test('a record takes key and stage from the stage record when the binding is gone, with no stale field', () => {
+	const ctx = setup();
+	fs.rmSync(path.join(ctx.stateDir, 'agents'), { recursive: true, force: true }); // the stop gate removed the bindings
+	phase(ctx.stateDir, BUILDER, { key: 'APP-9', role: 'builder', until: 'build', dispatch: 'fix', worktree: '/w/x', at: iso(0) });
+	phase(ctx.stateDir, REVIEWER, { key: 'APP-9', role: 'reviewer', axis: 'peer', stage: 'find', worktree: '/w/x', at: iso(0) });
+	const recs = ingest(ctx);
+	const b = recs.find((r) => r.agentId === BUILDER);
+	assert.equal(b.key, 'APP-9');
+	assert.equal(b.role, 'builder');
+	assert.equal(b.until, 'build');
+	assert.equal(b.dispatch, 'fix');
+	assert.equal(b.axis, undefined);
+	const r = recs.find((x) => x.agentId === REVIEWER);
+	assert.equal(r.key, 'APP-9');
+	assert.equal(r.axis, 'peer');
+	assert.equal(r.stage, 'find');
+	assert.equal(r.until, undefined);
+	near(sum(recs), TOTAL, 1e-9);
+});
+
+test("a builder's tokens split into implement and QA at its first qa.mjs start, and the halves add up to the record", () => {
+	const ctx = setup(timed());
+	const worktree = tmp('wt');
+	phase(ctx.stateDir, BUILDER, { key: 'APP-9', role: 'builder', until: 'build', dispatch: 'build', worktree, at: iso(0) });
+	qaRun(worktree, 1, { key: 'APP-9', startedAt: iso(25) }); // between the second and the third turn
+	qaRun(worktree, 2, { key: 'APP-9', startedAt: iso(29) }); // a later run of the same walk
+	qaRun(worktree, 3, { key: 'OTHER', startedAt: iso(15) }); // another key
+	qaRun(worktree, 4, { key: 'APP-9', startedAt: iso(-60) }); // before this agent bound
+	const b = ingest(ctx).find((r) => r.agentId === BUILDER);
+	assert.equal(b.split.qaStartedAt, iso(25));
+	// streamed before: turns 1 and 2; after: turn 3 and the final turn. The record's output (900, of 172 streamed) is shared 12 : 160.
+	assert.deepEqual(b.split.implement.tokens, { input: 4, output: 63, cacheRead: 30000, cacheWrite: 35000, total: 65067 });
+	assert.deepEqual(b.split.qa.tokens, { input: 4, output: 837, cacheRead: 71000, cacheWrite: 1200, total: 73041 });
+	near(b.split.implement.costEquivUsd + b.split.qa.costEquivUsd, b.costEquivUsd, 1e-9);
+	assert.ok(b.split.qa.costEquivUsd > 0 && b.split.implement.costEquivUsd > 0);
+});
+
+test('no split without a QA start in the agent lifetime, without message times, or for a ship dispatch', () => {
+	const worktree = tmp('wt');
+	const base = { key: 'APP-9', role: 'builder', until: 'build', worktree, at: iso(0) };
+	// no QA run at all (mark-na, a block before QA)
+	let ctx = setup(timed());
+	phase(ctx.stateDir, BUILDER, base);
+	assert.equal(ingest(ctx).find((r) => r.agentId === BUILDER).split, undefined);
+	// a QA run started after the agent's last message belongs to a later agent
+	qaRun(worktree, 1, { key: 'APP-9', startedAt: iso(120) });
+	ctx = setup(timed());
+	phase(ctx.stateDir, BUILDER, base);
+	assert.equal(ingest(ctx).find((r) => r.agentId === BUILDER).split, undefined);
+	// a message without a time: nothing to split by
+	qaRun(worktree, 2, { key: 'APP-9', startedAt: iso(25) });
+	ctx = setup(fixtureLines());
+	phase(ctx.stateDir, BUILDER, base);
+	assert.equal(ingest(ctx).find((r) => r.agentId === BUILDER).split, undefined);
+	// the ship dispatch walks no QA
+	ctx = setup(timed());
+	phase(ctx.stateDir, BUILDER, { ...base, until: 'ship' });
+	const ship = ingest(ctx).find((r) => r.agentId === BUILDER);
+	assert.equal(ship.split, undefined);
+	assert.equal(ship.until, 'ship');
+});

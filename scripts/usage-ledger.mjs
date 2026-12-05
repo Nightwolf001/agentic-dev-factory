@@ -7,9 +7,13 @@
 //                                                          spend to pass-spend.json; it ends when the process PID (the pass) is gone
 // A cost here is an API-price equivalent in USD (costEquivUsd), not what the subscription charges: it is the unit the pass budget and the
 // per-task estimate are in.
+// A subagent's record carries its task key and stage from the record its bind left (run-context.mjs readPhase, which outlives the
+// binding): role, and where they apply until, dispatch, axis, stage, debugBefore and purpose; a builder's build record also has `split`,
+// its tokens and cost before and after its first `qa.mjs start`.
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMain } from './is-main.mjs';
+import { readPhase } from './run-context.mjs';
 import { append, runsFile } from './run-record.mjs';
 import { updateSnapshot } from './usage.mjs';
 
@@ -71,7 +75,7 @@ function scan(lines) {
 		starts: new Map(),
 		results: new Map(),
 		notes: new Map(),
-		messages: new Map(), // message.id -> { owner: null (orchestrator) | agent id, model, cats }
+		messages: new Map(), // message.id -> { owner: null (orchestrator) | agent id, model, cats, at (ms, NaN when the line has none) }
 		result: null,
 		order: [],
 		initModel: null,
@@ -97,7 +101,13 @@ function scan(lines) {
 			const cats = Object.fromEntries(CATS.map((c) => [c, num(u[RESULT_FIELD[c]])]));
 			const was = s.messages.get(id);
 			if (was) for (const c of CATS) was.cats[c] = Math.max(was.cats[c], cats[c]);
-			else s.messages.set(id, { owner, model: typeof l.message.model === 'string' ? l.message.model : null, cats });
+			else
+				s.messages.set(id, {
+					owner,
+					model: typeof l.message.model === 'string' ? l.message.model : null,
+					cats,
+					at: typeof l.timestamp === 'string' ? Date.parse(l.timestamp) : NaN,
+				});
 		} else if (l.type === 'system' && l.subtype === 'task_started' && l.task_id) {
 			s.starts.set(l.task_id, l);
 			if (l.tool_use_id) toolOwner.set(l.tool_use_id, l.task_id);
@@ -127,6 +137,77 @@ const mostUsed = (models) => {
 	for (const m of models) if (m) n.set(m, (n.get(m) ?? 0) + 1);
 	return [...n].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
 };
+
+// The stage fields of a phase record (scripts/run-context.mjs recordPhase) that a usage record carries.
+const PHASE_KEYS = ['until', 'dispatch', 'axis', 'stage', 'debugBefore', 'purpose'];
+const phaseFields = (phase) =>
+	Object.fromEntries(PHASE_KEYS.filter((k) => typeof phase?.[k] === 'string' || typeof phase?.[k] === 'number').map((k) => [k, phase[k]]));
+
+// When a builder's QA began: the earliest `startedAt` of the QA runs (`qa.mjs start`, <worktree>/.dev-factory/qa/run-N.json) of its key
+// started after it bound. The run files are written by qa.mjs alone (the guard keeps agents' edits out of that folder). null when it
+// started none: a ship dispatch, a mark-na, a block before QA.
+function qaStartOf(phase) {
+	const bound = Date.parse(phase.at);
+	if (!Number.isFinite(bound) || typeof phase.worktree !== 'string' || !path.isAbsolute(phase.worktree)) return null;
+	const dir = path.join(phase.worktree, '.dev-factory', 'qa');
+	let names;
+	try {
+		names = fs.readdirSync(dir).filter((n) => /^run-\d+\.json$/.test(n));
+	} catch {
+		return null;
+	}
+	let first = null;
+	for (const n of names) {
+		const m = readJson(path.join(dir, n));
+		const t = Date.parse(m?.startedAt);
+		if (m?.key !== phase.key || !Number.isFinite(t) || t < bound) continue;
+		if (first === null || t < first) first = t;
+	}
+	return first;
+}
+
+// A builder's tokens before and after its QA began, from the time of each streamed message (the final turn, which has no time, comes
+// after the QA start when there was one). Case authoring comes before `qa.mjs start`, so it counts as implement. null when there is
+// nothing to split by: not a build dispatch, no QA start within the agent's messages, or a message with no time.
+function qaParts(phase, streamed, finalTurn) {
+	if (phase.role !== 'builder' || phase.until === 'ship' || !streamed.length) return null;
+	if (!streamed.every((m) => Number.isFinite(m.at))) return null;
+	const qaStart = qaStartOf(phase);
+	if (qaStart === null || qaStart > Math.max(...streamed.map((m) => m.at))) return null;
+	const implement = zero();
+	const qa = zero();
+	for (const m of streamed) addTo(m.at < qaStart ? implement : qa, m.cats);
+	if (finalTurn) addTo(qa, finalTurn);
+	return { qaStartedAt: new Date(qaStart).toISOString(), implement, qa };
+}
+
+// The record's own figures (its share of the session total) divided between implement and QA in the proportion, per token kind, of
+// the streamed parts: the two halves add up to the record.
+function splitOf(parts, final, costOfCats, rounded) {
+	const catsOf = (side) =>
+		Object.fromEntries(
+			CATS.map((c) => {
+				const seen = parts.implement[c] + parts.qa[c];
+				return [c, seen > 0 ? (final.cats[c] * parts[side][c]) / seen : side === 'implement' ? final.cats[c] : 0];
+			}),
+		);
+	const sides = { implement: catsOf('implement'), qa: catsOf('qa') };
+	// priced like the record, then held to the record's own cost so the halves add up to it
+	const priced = { implement: costOfCats(sides.implement), qa: costOfCats(sides.qa) };
+	const sum = priced.implement + priced.qa;
+	const toks = (side) => total(sides[side]);
+	const cost = (side) =>
+		sum > 0
+			? (final.cost * priced[side]) / sum
+			: toks('implement') + toks('qa') > 0
+				? (final.cost * toks(side)) / (toks('implement') + toks('qa'))
+				: 0;
+	const half = (side) => {
+		const r = rounded(sides[side]);
+		return { tokens: { ...r, total: total(r) }, costEquivUsd: cost(side) };
+	};
+	return { qaStartedAt: parts.qaStartedAt, implement: half('implement'), qa: half('qa') };
+}
 
 // The ledger of one pass, from the parsed lines of its stream: one record per subagent, one for the orchestrator and one `unattributed`
 // record when they do not add up to the session total (the signed difference). Pure: no write. What the stream carries is in
@@ -162,12 +243,14 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 		const tuid = r?.tool_use_id ?? note?.tool_use_id ?? s.starts.get(id)?.tool_use_id ?? (id.startsWith('tool:') ? id.slice(5) : null);
 		const call = s.calls.get(tuid) ?? {};
 		const binding = AGENT_ID.test(id) && stateDir ? readJson(path.join(stateDir, 'agents', `${id}.json`)) : null;
+		const phase = AGENT_ID.test(id) ? readPhase(stateDir, id) : null;
 		const start = s.starts.get(id);
 		// a background task that is not an agent (a shell command, say) has no call, no subagent type, no binding and no turns
-		if (!r && !streamed.length && !s.calls.has(tuid) && !start?.subagent_type && !binding) continue;
+		if (!r && !streamed.length && !s.calls.has(tuid) && !start?.subagent_type && !binding && !phase) continue;
 		const cats = zero();
 		for (const m of streamed) addTo(cats, m.cats);
-		if (r) addTo(cats, Object.fromEntries(CATS.map((c) => [c, num(r.tur.usage[RESULT_FIELD[c]])])));
+		const finalTurn = r ? Object.fromEntries(CATS.map((c) => [c, num(r.tur.usage[RESULT_FIELD[c]])])) : null;
+		if (finalTurn) addTo(cats, finalTurn);
 		const model =
 			(typeof r?.tur.resolvedModel === 'string' && r.tur.resolvedModel) ||
 			mostUsed(streamed.map((m) => m.model)) ||
@@ -179,17 +262,22 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 			muKey: muKeyFor(model) ?? (r || streamed.length ? null : dominant),
 			cats,
 			totalOnly: total(cats) > 0 ? 0 : num(note?.usage.total_tokens),
+			parts: phase ? qaParts(phase, streamed, finalTurn) : null,
 			rec: {
 				type: 'usage',
 				at,
 				pass: passId,
-				key: typeof binding?.worktree === 'string' && binding.worktree ? path.basename(binding.worktree) : null,
+				key:
+					(typeof phase?.key === 'string' && phase.key) ||
+					(typeof binding?.worktree === 'string' && binding.worktree ? path.basename(binding.worktree) : null),
 				role:
+					(typeof phase?.role === 'string' && phase.role) ||
 					(typeof binding?.role === 'string' && binding.role) ||
 					roleOf(call.subagent_type) ||
 					roleOf(start?.subagent_type) ||
 					roleOf(r?.tur.agentType) ||
 					'unknown',
+				...phaseFields(phase),
 				agentId: id,
 				turns: streamed.length + (r || note ? 1 : 0),
 				toolUses: num(r?.tur.totalToolUseCount ?? note?.usage.tool_uses),
@@ -249,13 +337,14 @@ export function buildRecords(lines, { stateDir, passId = null, at = new Date().t
 	for (const a of agents)
 		if (!a.final) a.final = { model: a.model, cats: a.cats, cost: a.model ? costOf(a.model, a.muKey, a.cats) : 0, approx: true };
 
-	const records = agents.map(({ rec, final, totalOnly }) => {
+	const records = agents.map(({ rec, final, totalOnly, parts, muKey }) => {
 		const cats = rounded(final.cats);
 		return {
 			...rec,
 			models: final.model ? { [final.model]: cats } : {},
 			tokens: { ...cats, total: total(cats) || (mu ? 0 : totalOnly) },
 			costEquivUsd: final.cost,
+			...(parts ? { split: splitOf(parts, final, (c) => costOf(final.model, muKey, c), rounded) } : {}),
 			...(final.approx ? { approx: true } : {}),
 		};
 	});

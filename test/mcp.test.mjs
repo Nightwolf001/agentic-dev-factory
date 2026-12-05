@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
-import { build } from '../scripts/factory-settings.mjs';
+import { build, claudeSettingsFiles, strayPlugins } from '../scripts/factory-settings.mjs';
 import { allowRules, catalog, connectReport, disable, enable, recommend, status } from '../scripts/mcp.mjs';
 import { evaluateMcp } from '../scripts/mcp-guard-lib.mjs';
 
@@ -378,6 +378,7 @@ test('jira and github are in the catalog and their configs hold variable referen
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
 	applySync,
+	canStandIn,
 	claudeBin,
 	desired,
 	launcherPath,
@@ -829,7 +830,8 @@ test('writePassConfig keeps the tracker server of tasks.source that Claude has o
 	const jira = pass('jira', 'atlassian: https://mcp.atlassian.com/v1/mcp (HTTP) - ✔ Connected');
 	assert.equal(jira.strict, false);
 	assert.match(jira.reason, /^atlassian is available only/);
-	assert.equal(pass('jira', 'jira: /x/bin/dev-factory jira-mcp - ✔ Connected').strict, false);
+	// the person's own command server of the catalog's name is written from the catalog, so the pass stays strict
+	assert.equal(pass('jira', 'jira: /x/bin/dev-factory jira-mcp - ✔ Connected').strict, true);
 	// not the source's tracker, or not there at all: strict as before
 	assert.equal(pass('github', 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected').strict, true);
 	assert.equal(pass('notion', '').strict, true);
@@ -848,6 +850,74 @@ test('writePassConfig keeps the tracker server of tasks.source that Claude has o
 	});
 	assert.equal(out.strict, true);
 	assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers).sort(), ['notion', 'playwright']);
+});
+
+test("writePassConfig writes the catalog entry in place of the person's own command servers, copying nothing of theirs, so the pass is strict", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-pass-'));
+	const file = path.join(dir, 'mcp.json');
+	const listing = [
+		'playwright: npx -y @playwright/mcp@latest - ✔ Connected',
+		'context7: npx -y @upstash/context7-mcp --api-key ctx7-literal-key - ✔ Connected',
+		'chrome-devtools: npx chrome-devtools-mcp@latest - ✔ Connected',
+	].join('\n');
+	const want = [
+		{ id: 'playwright', scope: 'user', required: true },
+		{ id: 'context7', scope: 'user', required: false },
+	];
+	const out = writePassConfig({ want, cat: catalog(), env: {}, file, listing, managed: noManaged() });
+	assert.equal(out.strict, true, out.reason);
+	assert.equal(out.reason, '');
+	const text = fs.readFileSync(file, 'utf8');
+	const doc = JSON.parse(text);
+	assert.deepEqual(Object.keys(doc.mcpServers), ['playwright', 'context7'], 'only the wanted servers, never another one the person has');
+	assert.deepEqual(doc.mcpServers.playwright, catalog().playwright.config);
+	assert.equal(doc.mcpServers.context7.env.CONTEXT7_API_KEY, '${CONTEXT7_API_KEY:-}', 'a reference, never a value');
+	assert.doesNotMatch(text, /ctx7-literal-key|@latest/);
+});
+
+test("writePassConfig writes a remote server of the person's own only when its type, address and headers are the catalog's, so its login carries over", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-pass-'));
+	const file = path.join(dir, 'mcp.json');
+	const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-repo-')));
+	const claudeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-claude-'));
+	const env = { CLAUDE_CONFIG_DIR: claudeDir };
+	const claudeJson = (doc) => fs.writeFileSync(path.join(claudeDir, '.claude.json'), JSON.stringify(doc));
+	const listing = 'notion: https://mcp.notion.com/mcp (HTTP) - ✔ Connected';
+	const want = [{ id: 'notion', scope: 'user', required: false }];
+	const pass = () => writePassConfig({ want, cat: catalog(), env, file, listing, managed: noManaged(), repo });
+	// the same entry at user scope (Claude fills in the type when it is left out)
+	claudeJson({ mcpServers: { notion: { url: 'https://mcp.notion.com/mcp' } } });
+	const same = pass();
+	assert.equal(same.strict, true, same.reason);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers.notion, catalog().notion.config);
+	// at the repository's local scope
+	claudeJson({ projects: { [repo]: { mcpServers: { notion: { type: 'http', url: 'https://mcp.notion.com/mcp' } } } } });
+	assert.equal(pass().strict, true);
+	// another address or a header of its own: kept as it is, and the pass is not strict
+	claudeJson({ mcpServers: { notion: { type: 'sse', url: 'https://mcp.notion.com/sse' } } });
+	const other = pass();
+	assert.equal(other.strict, false);
+	assert.match(other.reason, /^notion is available only from outside the generated file/);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers, {});
+	claudeJson({ mcpServers: { notion: { type: 'http', url: 'https://mcp.notion.com/mcp', headers: { Authorization: 'Bearer x' } } } });
+	assert.equal(pass().strict, false);
+	// no entry Claude holds (or a file that cannot be read): kept as it is
+	claudeJson({});
+	assert.equal(pass().strict, false);
+	fs.writeFileSync(path.join(claudeDir, '.claude.json'), '{ not json');
+	assert.equal(pass().strict, false);
+});
+
+test("canStandIn: only an entry of the catalog name, never a claude.ai connector or another plugin's server", () => {
+	const cmd = (name) => ({ name, rest: 'npx x - ✔ Connected' });
+	assert.equal(canStandIn('playwright', cmd('playwright')), true);
+	assert.equal(canStandIn('playwright', cmd('plugin:dev-factory:playwright')), false);
+	assert.equal(
+		canStandIn('notion', cmd('claude.ai Notion'), { env: { CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-c-')) } }),
+		false,
+	);
+	assert.equal(canStandIn('playwright', undefined), false);
+	assert.equal(canStandIn('not-in-catalog', cmd('not-in-catalog')), false);
 });
 
 test('the doctor warns when tasks.source needs a tracker server that is neither on nor available', () => {
@@ -1124,11 +1194,19 @@ test('CLI: sync --dry-run changes nothing, and write-config prints the Claude ar
 	assert.equal(strict.status, 0, strict.stderr);
 	assert.deepEqual(strict.stdout.trim().split('\n'), ['--strict-mcp-config', '--mcp-config', path.join(repo, '.devfactory', 'mcp.json')]);
 	assert.deepEqual(Object.keys(read(path.join(repo, '.devfactory', 'mcp.json')).mcpServers), ['playwright']);
-	// playwright is a user entry the person made: used as it is, so the pass is not strict and the reason is printed
+	// playwright is a user entry the person made: the catalog's entry stands in for it, so the pass stays strict
 	fs.writeFileSync(env.DF_MCP_LISTING, 'playwright: npx -y @playwright/mcp@latest - ✔ Connected\n');
+	const own = run('write-config');
+	assert.deepEqual(own.stdout.trim().split('\n'), ['--strict-mcp-config', '--mcp-config', path.join(repo, '.devfactory', 'mcp.json')]);
+	assert.deepEqual(read(path.join(repo, '.devfactory', 'mcp.json')).mcpServers.playwright, catalog().playwright.config);
+	// a claude.ai connector cannot be written: the pass is not strict and the reason is printed
+	const projectFile = path.join(repo, '.devfactory', 'config.json');
+	const project = fs.existsSync(projectFile) ? read(projectFile) : {};
+	fs.writeFileSync(projectFile, JSON.stringify({ ...project, mcp: { servers: { ...project.mcp?.servers, notion: true } } }));
+	fs.writeFileSync(env.DF_MCP_LISTING, 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected\n');
 	const loose = run('write-config');
 	assert.deepEqual(loose.stdout.trim().split('\n'), ['--mcp-config', path.join(repo, '.devfactory', 'mcp.json')]);
-	assert.match(loose.stderr, /^note: playwright is available only from outside the generated file/);
+	assert.match(loose.stderr, /^note: notion is available only from outside the generated file/);
 });
 
 test('CLI: list shows where each server is on: user, proj, repo, ext or off', () => {
@@ -1426,6 +1504,57 @@ test('build reads its settings and its servers from one root, not from the check
 	const s = build({ root, env, mcpFile: tmp() });
 	assert.ok(s.sandbox.network.allowedDomains.includes('from-root.example.test'), 'cfg from the root');
 	assert.ok(s.sandbox.network.allowedDomains.includes('mcp.sentry.dev'), 'want from the root');
+});
+
+test('the pass settings turn off the plugins the person turned on that the factory does not use, and read their files only', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-plugins-'));
+	const user = path.join(dir, 'user.json');
+	const shared = path.join(dir, 'shared.json');
+	const local = path.join(dir, 'local.json');
+	const userText = JSON.stringify({
+		enabledPlugins: {
+			'other@market': true,
+			'superpowers@claude-plugins-official': true,
+			'dev-factory@dev-factory': true,
+			'dev-factory@another-copy': true,
+			'kept@market': true,
+			'already-off@market': false,
+			'playwright@claude-plugins-official': true,
+		},
+	});
+	fs.writeFileSync(user, userText);
+	fs.writeFileSync(shared, JSON.stringify({ enabledPlugins: { 'repo-plugin@market': true } }));
+	fs.writeFileSync(local, '{ not json');
+	const cfg = merge(load(), { plugins: { keepInPasses: ['kept@market'] } });
+	const s = build({ cfg, mcpFile: tmp(), want: [], settingsFiles: [user, shared, local, path.join(dir, 'missing.json')] });
+	assert.deepEqual(s.enabledPlugins, {
+		'superpowers@claude-plugins-official': true,
+		'frontend-design@claude-plugins-official': true,
+		'playwright@claude-plugins-official': false,
+		'other@market': false,
+		'repo-plugin@market': false,
+	});
+	assert.equal(fs.readFileSync(user, 'utf8'), userText, "the person's file is not written");
+	// nothing turned on elsewhere: the base file's plugins only
+	const none = build({ mcpFile: tmp(), want: [], settingsFiles: [] });
+	assert.deepEqual(Object.keys(none.enabledPlugins).sort(), [
+		'frontend-design@claude-plugins-official',
+		'playwright@claude-plugins-official',
+		'superpowers@claude-plugins-official',
+	]);
+});
+
+test("the files the pass settings read for plugins: the person's own (CLAUDE_CONFIG_DIR first) and the repository's shared and local ones", () => {
+	assert.deepEqual(claudeSettingsFiles({ env: { CLAUDE_CONFIG_DIR: '/c' }, root: '/r' }), [
+		'/c/settings.json',
+		'/r/.claude/settings.json',
+		'/r/.claude/settings.local.json',
+	]);
+	assert.deepEqual(claudeSettingsFiles({ env: { HOME: '/h' } }), ['/h/.claude/settings.json']);
+	// a list in place of the map is read as the ids it names
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-plugins-'));
+	fs.writeFileSync(path.join(dir, 's.json'), JSON.stringify({ enabledPlugins: ['a@m', 'superpowers@claude-plugins-official'] }));
+	assert.deepEqual(strayPlugins({ files: [path.join(dir, 's.json')] }), ['a@m']);
 });
 
 test('in a pass, a server on in the settings that Claude does not list is started from the generated file, so it is not a warning', () => {

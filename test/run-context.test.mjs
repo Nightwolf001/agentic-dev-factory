@@ -667,3 +667,55 @@ test('run.json qaSince must be a time', () => {
 	writeRun(w, { key: 'APP-1', qaSince: '2026-12-03T10:00:00.000Z' });
 	assert.equal(JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8')).qaSince, '2026-12-03T10:00:00.000Z');
 });
+
+import { phaseOf, phasesDir, readPhase } from '../scripts/run-context.mjs';
+test('run.json dispatch is build, fix or absent; null removes it', () => {
+	const w = fs.mkdtempSync(path.join(os.tmpdir(), 'df-dispatch-'));
+	writeRun(w, { key: 'APP-1', role: 'builder', until: 'build', dispatch: 'fix' });
+	assert.equal(JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8')).dispatch, 'fix');
+	for (const bad of ['first', '', 1, true]) assert.throws(() => writeRun(w, { dispatch: bad }), /dispatch must be build, fix or null/);
+	writeRun(w, { dispatch: null });
+	assert.equal(JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8')).dispatch, undefined);
+});
+
+test('a bind leaves a stage record that outlives the binding, with only the fields of its role', () => {
+	const { worktree, env } = fixture({ role: 'reviewer', axis: 'peer', stage: 'verify', until: 'build', dispatch: 'fix' });
+	assert.equal(bindAgent({ agentId: 'agent-rv', agentType: REVIEWER, worktree, env }).ok, true);
+	unbindAgent('agent-rv', env);
+	assert.equal(fs.existsSync(path.join(bindingsDir(env), 'agent-rv.json')), false);
+	const p = readPhase(env.DF_STATE_DIR, 'agent-rv');
+	assert.equal(p.key, 'APP-1');
+	assert.equal(p.role, 'reviewer');
+	assert.equal(p.axis, 'peer');
+	assert.equal(p.stage, 'verify');
+	assert.equal(p.until, undefined, "a builder's field left in run.json is not a reviewer's");
+	assert.equal(p.worktree, worktree);
+	assert.ok(Number.isFinite(Date.parse(p.at)));
+	assert.equal(readPhase(env.DF_STATE_DIR, '../x'), null);
+	assert.equal(readPhase(env.DF_STATE_DIR, 'nobody'), null);
+});
+
+test('phaseOf keeps the stage fields of each role and drops stale ones', () => {
+	assert.deepEqual(phaseOf({ key: 'K', role: 'builder', until: 'build', dispatch: 'fix', axis: 'spec' }), {
+		key: 'K',
+		role: 'builder',
+		until: 'build',
+		dispatch: 'fix',
+	});
+	assert.deepEqual(phaseOf({ key: 'K', role: 'builder', until: 'ship', dispatch: 'fix' }), { key: 'K', role: 'builder', until: 'ship' });
+	assert.deepEqual(phaseOf({ key: 'K', role: 'reviewer', axis: 'spec', stage: 'recheck' }), { key: 'K', role: 'reviewer', axis: 'spec' });
+	assert.deepEqual(phaseOf({ key: 'K', role: 'debugger', debugBefore: 2 }), { key: 'K', role: 'debugger', debugBefore: 2 });
+	assert.deepEqual(phaseOf({ key: 'K' }), { key: 'K', role: 'builder' }, 'a run with no role is a builder run');
+});
+
+test('a stage record older than fourteen days is removed when the next bind writes one', () => {
+	const { worktree, env } = fixture({ role: 'builder', until: 'build' });
+	fs.mkdirSync(phasesDir(env), { recursive: true });
+	const old = path.join(phasesDir(env), 'agent-old.json');
+	fs.writeFileSync(old, JSON.stringify({ role: 'builder', key: 'X' }));
+	const past = (Date.now() - 15 * 24 * 3600 * 1000) / 1000;
+	fs.utimesSync(old, past, past);
+	assert.equal(bindAgent({ agentId: 'agent-b', agentType: BUILDER, worktree, env }).ok, true);
+	assert.equal(fs.existsSync(old), false);
+	assert.equal(readPhase(env.DF_STATE_DIR, 'agent-b').until, 'build');
+});

@@ -449,11 +449,32 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 // The catalog servers that serve a task source's tracker (the `tracker` field): none for local and github.
 export const trackerIds = (source, cat = catalog()) => (source ? Object.keys(cat).filter((id) => cat[id].tracker === source) : []);
 
+// Whether the catalog's entry for `id` can take the place of `found`, the listing entry of a server the person has from elsewhere,
+// in the generated pass config. Only an entry of the plain name (the person's own, at user or local scope) can be: a claude.ai
+// connector or another plugin's server lives outside Claude's server list and is kept as it is. A command server is started fresh,
+// reading its secrets from the environment the pass loads (.env.local), so the catalog's form always serves. A remote one may hold
+// a login, which Claude keeps by the server's name and its type, address and headers: the catalog's form stands in only when the
+// person's entry has the same three, so the login carries over; any other is kept as it is. Nothing of the person's entry is copied.
+export function canStandIn(id, found, { cat = catalog(), env = process.env, claudeEnv = env, repo } = {}) {
+	if (!cat[id]?.config || !found || found.name !== id) return false;
+	const ours = serverConfig(id, cat, env);
+	if (ours.url === undefined) return true;
+	const same = (theirs) => {
+		if (!isObject(theirs)) return false;
+		const a = canonicalEntry(ours);
+		const b = canonicalEntry(theirs);
+		return ['type', 'url', 'headers'].every((k) => isDeepStrictEqual(a[k], b[k]));
+	};
+	return same(claudeEntry(id, 'user', repo, claudeEnv)) || same(claudeEntry(id, 'project', repo, claudeEnv));
+}
+
 // Writes { mcpServers } for the wanted servers, variable references intact. The entries of a legacy .mcp.json are never copied:
 // without --strict-mcp-config Claude loads that file's servers itself, and a copy is a second place for a literal secret to land.
 // So a legacy entry the wanted set does not write makes the pass non-strict, and the reason names it. A wanted server Claude has
-// only from elsewhere (a claude.ai connector, a hand-made user entry: listed, not ours, not in the legacy file) is not written
-// either, so it is used as it is; the pass then cannot be strict, or it would lose it.
+// from elsewhere (listed, not ours, not in the legacy file) is written from the catalog when the catalog's entry can stand in for
+// it (canStandIn), so the pass stays strict and loads only what the factory turned on, not every other server the person has.
+// One it cannot (a claude.ai connector, a remote server whose login would not carry over) is not written, so it is used as it is;
+// the pass then cannot be strict, or it would lose it.
 // The tracker server of `source` (tasks.source: notion, or jira and atlassian for jira) is counted as wanted when the listing has it,
 // even when no layer names it: the pass moves and comments tasks through it, and an upgraded repository may have it only as the
 // person's own entry or a claude.ai connector.
@@ -481,8 +502,10 @@ export function writePassConfig({
 	const entries = parseListing(listing);
 	const mcpServers = {};
 	const external = [];
+	const claudeEnv = { ...process.env, ...env };
+	const standsIn = (id) => canStandIn(id, findServer(id, entries), { cat, env, claudeEnv, repo: root });
 	for (const { id } of want) {
-		if (!mine.has(id) && !legacy.includes(id) && findServer(id, entries)) {
+		if (!mine.has(id) && !legacy.includes(id) && findServer(id, entries) && !standsIn(id)) {
 			external.push(id);
 			continue;
 		}
@@ -490,7 +513,7 @@ export function writePassConfig({
 	}
 	for (const id of trackerIds(source, cat)) {
 		if (want.some((w) => w.id === id) || legacy.includes(id) || !findServer(id, entries)) continue;
-		if (mine.has(id)) mcpServers[id] = serverConfig(id, cat, env);
+		if (mine.has(id) || standsIn(id)) mcpServers[id] = serverConfig(id, cat, env);
 		else external.push(id);
 	}
 	const fromLegacy = legacy.filter((id) => !(id in mcpServers));
@@ -499,7 +522,7 @@ export function writePassConfig({
 	const reasons = [
 		...(external.length
 			? [
-					`${external.join(', ')} ${external.length > 1 ? 'are' : 'is'} available only from outside the generated file (a user-scope entry or a claude.ai connector), so the pass also loads Claude's other servers`,
+					`${external.join(', ')} ${external.length > 1 ? 'are' : 'is'} available only from outside the generated file (a claude.ai connector, or a remote entry of your own the catalog's cannot stand in for), so the pass also loads Claude's other servers`,
 				]
 			: []),
 		...(fromLegacy.length

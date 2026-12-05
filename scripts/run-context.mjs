@@ -276,13 +276,67 @@ export function bindAgent({ agentId, agentType, worktree, env = process.env }) {
 	// ordered the bindings by time). The binding is written before the claim, so a claim on record names an agent whose binding was
 	// written first, and one whose binding is gone left its claim behind.
 	const claimed = claim(agentId, role, dir, env);
-	if (claimed.ok) return { ok: true, binding };
+	if (claimed.ok) {
+		recordPhase(agentId, dir, run, env);
+		return { ok: true, binding };
+	}
 	try {
 		fs.rmSync(file, { force: true });
 	} catch {
 		// a binding left behind without its claim still meets the holder check of the next bind
 	}
 	return claimed;
+}
+
+// The stage an agent bound to, kept after its binding goes: <state>/agent-phases/<agentId>.json. The usage ledger reads it when it
+// writes a pass's records, after the pass, by which time the stop gate has removed the binding; the agent id is the one the pass stream
+// carries for the same agent. run.json keeps fields of earlier stages (a builder's run still holds the last reviewer's axis), so only
+// the fields that belong to the role are copied: a builder's `until` and `dispatch` (build or fix, `dispatch` only for until build), a
+// reviewer's `axis` and, on the peer axis, its `stage`, a debugger's `debugBefore` and a researcher's `purpose`. A record older than
+// MAX_PHASE_AGE_MS is removed when another is written. Never throws: a stage that cannot be recorded leaves the bind as it was.
+export const phasesDir = (env = process.env) => path.join(stateDir(env), 'agent-phases');
+export const MAX_PHASE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export function phaseOf(run, role = runRoleOf(run)) {
+	const out = { key: typeof run.key === 'string' ? run.key : null, role };
+	const copy = (k) => {
+		if (typeof run[k] === 'string' || typeof run[k] === 'number') out[k] = run[k];
+	};
+	if (role === 'builder') {
+		copy('until');
+		if (run.until !== 'ship') copy('dispatch');
+	} else if (role === 'reviewer') {
+		copy('axis');
+		if (run.axis === 'peer') copy('stage');
+	} else if (role === 'debugger') copy('debugBefore');
+	else if (role === 'researcher') copy('purpose');
+	return out;
+}
+function recordPhase(agentId, worktree, run, env) {
+	try {
+		const dir = phasesDir(env);
+		fs.mkdirSync(dir, { recursive: true });
+		const now = Date.now();
+		for (const name of fs.readdirSync(dir)) {
+			const f = path.join(dir, name);
+			try {
+				if (now - fs.statSync(f).mtimeMs > MAX_PHASE_AGE_MS) fs.rmSync(f, { force: true });
+			} catch {
+				// removed meanwhile
+			}
+		}
+		const file = path.join(dir, `${agentId}.json`);
+		const tmp = `${file}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify({ agentId, worktree, at: new Date(now).toISOString(), ...phaseOf(run) }) + '\n');
+		fs.renameSync(tmp, file);
+	} catch {
+		// the ledger then falls back to what the stream says
+	}
+}
+// The stage record of one agent in the state folder `state`, or null.
+export function readPhase(state, agentId) {
+	if (!state || !validId(agentId)) return null;
+	const p = readJson(path.join(state, 'agent-phases', `${agentId}.json`));
+	return isObject(p) && typeof p.role === 'string' ? p : null;
 }
 
 // Another agent's binding of `role` to the folder `dir`, as [agentId, binding], or undefined.
@@ -535,6 +589,10 @@ export function writeRun(worktree, patch, env = process.env) {
 			return seen.has(id) ? false : seen.add(id);
 		});
 	}
+	// dispatch: whether the builder dispatch this run is for is the task's build or a fix (a review fix round or a fix pass); the usage
+	// ledger reports spend by it
+	if (merged.dispatch !== undefined && merged.dispatch !== 'build' && merged.dispatch !== 'fix')
+		throw new Error(`dispatch must be build, fix or null (got ${JSON.stringify(merged.dispatch)})`);
 	// purpose 'criteria' marks a researcher dispatched to draft a task's acceptance criteria (tasks.missingCriteria propose or assume)
 	if (merged.purpose !== undefined && merged.purpose !== 'criteria')
 		throw new Error(`purpose must be criteria or null (got ${JSON.stringify(merged.purpose)})`);
