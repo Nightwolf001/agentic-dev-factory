@@ -475,6 +475,8 @@ Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, a
 
 An entry with `"installByDefault": false` (`mattpocock-skills`, and `apple-design`, which comes from a marketplace of its own) is never installed by default: only when a layer turns it on. **In a pass**, every plugin of `plugins.json` that a layer turns on (`plugins.enabled.<id>: true`, for all projects or for this one) is set on in the pass settings, even when your own `~/.claude/settings.json` has it off, because the flow invokes their skills at fixed steps (see [Method skills](overview.md#method-skills)); a plugin no layer names is left as Claude has it, and what `settings.factory.json` turns off stays off.
 
+`node scripts/plugins.mjs file <id> <path>` prints the absolute path of a file inside an installed plugin, read from Claude's own `plugins/installed_plugins.json` (the user-scope copy first), and exits 1 with nothing printed when the plugin or the file is not there. The builder finds the `code-simplifier` agent's instructions with it.
+
 #### Sandbox
 
 | Key                    | Default | What it does                                                                                |

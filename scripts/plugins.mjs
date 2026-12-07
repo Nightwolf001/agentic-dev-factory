@@ -7,6 +7,7 @@
 //
 //   plugins.mjs sync [--dry-run]   make Claude's user and local scopes match the settings
 //   plugins.mjs list               every plugin of plugins.json and where it is on: user, proj or off
+//   plugins.mjs file <id> <path>   the absolute path of a file inside an installed plugin (exit 1, nothing printed, when there is none)
 //
 //   desiredPlugins(layers, cat)    the plugins the settings turn on: { id, scope: 'user' | 'project', required, off? }
 //   planPlugins(...)               what to install, disable and uninstall
@@ -16,6 +17,7 @@
 // DF_INSTALL_OPTIONAL=0). DF_CLAUDE_BIN names the claude program to run (tests put a fake there).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { layers } from './config.mjs';
@@ -248,6 +250,25 @@ export function applyPlugins(plan, { repo, env = process.env } = {}) {
 	return { done, failed };
 }
 
+// The absolute path of `rel` inside the installed copy of plugin `id`, from Claude's own record of what is installed
+// (<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/installed_plugins.json): the user-scope copy, else the first listed. null when the
+// plugin is not installed, the file is not there, or the record cannot be read. The builder reads the code-simplifier agent's
+// instructions this way, wherever Claude installed it.
+export function pluginFile(id, rel, { env = process.env } = {}) {
+	const home = env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), '.claude');
+	let entries;
+	try {
+		entries = JSON.parse(fs.readFileSync(path.join(home, 'plugins', 'installed_plugins.json'), 'utf8'))?.plugins?.[id];
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(entries) || !entries.length) return null;
+	const entry = entries.find((e) => e?.scope === 'user') ?? entries[0];
+	if (typeof entry?.installPath !== 'string') return null;
+	const file = path.join(entry.installPath, rel);
+	return fs.existsSync(file) ? file : null;
+}
+
 // ---- the command line ----
 
 const WHERE = { user: 'all projects', project: 'this project', local: 'this project' };
@@ -303,11 +324,17 @@ if (isMain(import.meta.url)) {
 	const [cmd, ...rest] = process.argv.slice(2);
 	try {
 		// the main checkout, also from a linked worktree: Claude's local scope is keyed by it and its settings are the ones to read
+		if (cmd === 'file') {
+			const file = pluginFile(rest[0], rest[1] ?? '');
+			if (!file) process.exit(1);
+			console.log(file);
+			process.exit(0);
+		}
 		const root = mainCheckout();
 		if (cmd === 'sync') runSync({ dry: rest.includes('--dry-run'), root });
 		else if (cmd === 'list') runList(root);
 		else {
-			console.error('usage: plugins.mjs sync [--dry-run] | list');
+			console.error('usage: plugins.mjs sync [--dry-run] | list | file <id> <path>');
 			process.exit(3);
 		}
 	} catch (e) {
