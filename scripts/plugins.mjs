@@ -7,6 +7,7 @@
 //
 //   plugins.mjs sync [--dry-run]   make Claude's user and local scopes match the settings
 //   plugins.mjs list               every plugin of plugins.json and where it is on: user, proj or off
+//   plugins.mjs marketplaces       the marketplaces the installer adds (name and repo per line)
 //   plugins.mjs file <id> <path>   the absolute path of a file inside an installed plugin (exit 1, nothing printed, when there is none)
 //
 //   desiredPlugins(layers, cat)    the plugins the settings turn on: { id, scope: 'user' | 'project', required, off? }
@@ -40,6 +41,21 @@ export function pluginCatalog() {
 		})),
 		marketplaces: j.marketplaces ?? {},
 	};
+}
+
+// The marketplaces the installer adds: every one in plugins.json except one that only off-by-default plugins come from
+// (installByDefault false), which `sync` adds right before it installs one of them, so no machine gets it unasked.
+// -> [{ name, repo }]
+export function installMarketplaces(cat = pluginCatalog()) {
+	return Object.entries(cat.marketplaces)
+		.filter(([name]) => !lateMarketplace(name, cat))
+		.map(([name, m]) => ({ name, repo: m.repo }));
+}
+
+// Whether a marketplace of plugins.json is one only off-by-default plugins come from.
+export function lateMarketplace(name, cat = pluginCatalog()) {
+	const from = cat.plugins.filter((p) => p.id.split('@')[1] === name);
+	return from.length > 0 && from.every((p) => p.installByDefault === false);
 }
 
 // ---- what the settings say ----
@@ -185,7 +201,7 @@ const claudeScope = (scope) => (scope === 'user' ? 'user' : 'local');
 const failureText = (e) => String(e?.stderr || e?.stdout || e?.message || e).trim() || 'failed';
 
 // Runs the plan. managed.json is read once and written once, and gains and loses only what a command really did.
-export function applyPlugins(plan, { repo, env = process.env } = {}) {
+export function applyPlugins(plan, { repo, env = process.env, cat = pluginCatalog() } = {}) {
 	const bin = claudeBin(env);
 	const key = repoKey(repo);
 	const managed = readManaged(env);
@@ -200,12 +216,33 @@ export function applyPlugins(plan, { repo, env = process.env } = {}) {
 		...(plan.disable ?? []).map((s) => ({ ...s, action: 'disable' })),
 	];
 	let recorded = false;
+	const added = new Set();
 	for (const step of steps) {
 		const { id, action } = step;
 		const scope = claudeScope(step.scope);
 		if (scope === 'local' && !key) {
 			failed.push({ id, scope, action, error: 'the local scope needs a repository' });
 			continue;
+		}
+		// an off-by-default plugin's marketplace is added here, once, right before its first install (the installer leaves it out)
+		const market = id.split('@')[1];
+		if (action === 'install' && lateMarketplace(market, cat) && !added.has(market)) {
+			try {
+				execFileSync(bin, ['plugin', 'marketplace', 'add', cat.marketplaces[market].repo], {
+					cwd: repo || undefined,
+					env: childEnv,
+					encoding: 'utf8',
+					stdio: ['ignore', 'pipe', 'pipe'],
+					timeout: 120000,
+				});
+				added.add(market);
+			} catch (e) {
+				if (/already/i.test(failureText(e))) added.add(market);
+				else {
+					failed.push({ id, scope, action, error: `marketplace ${market}: ${failureText(e)}` });
+					continue;
+				}
+			}
 		}
 		try {
 			execFileSync(bin, ['plugin', action, id, '--scope', scope], {
@@ -324,6 +361,10 @@ if (isMain(import.meta.url)) {
 	const [cmd, ...rest] = process.argv.slice(2);
 	try {
 		// the main checkout, also from a linked worktree: Claude's local scope is keyed by it and its settings are the ones to read
+		if (cmd === 'marketplaces') {
+			for (const m of installMarketplaces()) console.log(`${m.name} ${m.repo}`);
+			process.exit(0);
+		}
 		if (cmd === 'file') {
 			const file = pluginFile(rest[0], rest[1] ?? '');
 			if (!file) process.exit(1);
@@ -334,7 +375,7 @@ if (isMain(import.meta.url)) {
 		if (cmd === 'sync') runSync({ dry: rest.includes('--dry-run'), root });
 		else if (cmd === 'list') runList(root);
 		else {
-			console.error('usage: plugins.mjs sync [--dry-run] | list | file <id> <path>');
+			console.error('usage: plugins.mjs sync [--dry-run] | list | marketplaces | file <id> <path>');
 			process.exit(3);
 		}
 	} catch (e) {

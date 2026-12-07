@@ -255,8 +255,108 @@ test('the settings page shows a plugin as on exactly when sync would install it 
 		[L({}, enabled({ [AD]: true })), {}],
 	]) {
 		const rows = buildRows({ layers: ls, pluginCat: cat, env }).filter((r) => r.kind === 'plugin');
-		const shownOn = rows.filter((r) => r.value === 'user' || r.value === 'project').map((r) => r.id).sort();
-		const wanted = desiredPlugins(ls, cat, env).map((w) => w.id).sort();
+		const shownOn = rows
+			.filter((r) => r.value === 'user' || r.value === 'project')
+			.map((r) => r.id)
+			.sort();
+		const wanted = desiredPlugins(ls, cat, env)
+			.map((w) => w.id)
+			.sort();
 		assert.deepEqual(shownOn, wanted, JSON.stringify(env));
 	}
+});
+
+function fakeClaudeBin(script = '') {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fake-claude-'));
+	const bin = path.join(dir, 'claude');
+	const log = path.join(dir, 'log.jsonl');
+	fs.writeFileSync(
+		bin,
+		`#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+${script}
+`,
+		{ mode: 0o755 },
+	);
+	const calls = () =>
+		fs.existsSync(log)
+			? fs
+					.readFileSync(log, 'utf8')
+					.trim()
+					.split('\n')
+					.filter(Boolean)
+					.map((l) => JSON.parse(l).join(' '))
+			: [];
+	return { calls, env: { DF_CLAUDE_BIN: bin, DF_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'df-state-')) } };
+}
+
+test('installMarketplaces leaves out a marketplace only off-by-default plugins come from', async () => {
+	const { installMarketplaces } = await import('../scripts/plugins.mjs');
+	const m = installMarketplaces(pluginCatalog());
+	assert.ok(m.some((x) => x.name === 'claude-plugins-official'));
+	assert.equal(
+		m.some((x) => x.name === 'apple-design-skill'),
+		false,
+	);
+});
+
+test('sync adds the marketplace of an off-by-default plugin right before installing it', async () => {
+	const { applyPlugins } = await import('../scripts/plugins.mjs');
+	const f = fakeClaudeBin();
+	const r = applyPlugins(
+		{
+			install: [
+				{ id: AD, scope: 'user' },
+				{ id: MP, scope: 'user' },
+			],
+			disable: [],
+			uninstall: [],
+		},
+		{ env: f.env },
+	);
+	assert.deepEqual(r.failed, []);
+	assert.deepEqual(f.calls(), [
+		'plugin marketplace add dickwu/apple-design-skill',
+		`plugin install ${AD} --scope user`,
+		`plugin install ${MP} --scope user`,
+	]);
+});
+
+test('a marketplace that is already there does not stop the install, any other failure does', async () => {
+	const { applyPlugins } = await import('../scripts/plugins.mjs');
+	const plan = { install: [{ id: AD, scope: 'user' }], disable: [], uninstall: [] };
+	const there = fakeClaudeBin(
+		`if (args[1] === 'marketplace') { console.error("Marketplace 'apple-design-skill' is already installed"); process.exit(1); }`,
+	);
+	assert.deepEqual(applyPlugins(plan, { env: there.env }).done, [{ id: AD, scope: 'user', action: 'install' }]);
+	const down = fakeClaudeBin(`if (args[1] === 'marketplace') { console.error('network down'); process.exit(1); }`);
+	const r = applyPlugins(plan, { env: down.env });
+	assert.equal(r.done.length, 0);
+	assert.equal(r.failed[0].id, AD);
+	assert.equal(
+		down.calls().some((c) => c.startsWith('plugin install')),
+		false,
+	);
+});
+
+test('the pass settings know the marketplace of every plugin they turn on', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ms-'));
+	const mcpFile = path.join(dir, '.mcp.json');
+	fs.writeFileSync(mcpFile, '{"mcpServers":{}}');
+	const s = build({ cfg: load(), mcpFile, want: [], settingsFiles: [], ls: L(enabled({ [AD]: true })) });
+	assert.deepEqual(s.extraKnownMarketplaces['apple-design-skill'], { source: { source: 'github', repo: 'dickwu/apple-design-skill' } });
+	assert.ok(s.extraKnownMarketplaces['claude-plugins-official']);
+	const off = build({ cfg: load(), mcpFile, want: [], settingsFiles: [], ls: L() });
+	assert.equal('apple-design-skill' in off.extraKnownMarketplaces, false);
+});
+
+test('plugins.mjs marketplaces prints the ones the installer adds, one name and repo per line', async () => {
+	const { spawnSync } = await import('node:child_process');
+	const script = new URL('../scripts/plugins.mjs', import.meta.url).pathname;
+	const r = spawnSync(process.execPath, [script, 'marketplaces'], { encoding: 'utf8' });
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(r.stdout.includes('claude-plugins-official anthropics/claude-plugins-official'));
+	assert.equal(r.stdout.includes('apple-design-skill'), false);
 });

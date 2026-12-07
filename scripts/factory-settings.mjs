@@ -119,7 +119,16 @@ export function build({
 		if (!(id in (out.enabledPlugins ?? {}))) (out.enabledPlugins ??= {})[id] = false;
 	// and the companion plugins the settings turn on are on in the pass, even when the person's own settings have them off; what the
 	// base file turns off stays off
-	for (const id of passPlugins(ls, pluginCatalog(), env)) if (out.enabledPlugins?.[id] !== false) (out.enabledPlugins ??= {})[id] = true;
+	const pluginCat = pluginCatalog();
+	for (const id of passPlugins(ls, pluginCat, env)) {
+		if (out.enabledPlugins?.[id] === false) continue;
+		(out.enabledPlugins ??= {})[id] = true;
+		// and the session knows where it comes from, a marketplace of its own included
+		const market = id.split('@')[1];
+		const m = pluginCat.marketplaces[market];
+		if (m && !(market in (out.extraKnownMarketplaces ?? {})))
+			(out.extraKnownMarketplaces ??= {})[market] = { source: { source: m.source, repo: m.repo } };
+	}
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
 	const wanted = want.map((w) => w.id);
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))
