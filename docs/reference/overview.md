@@ -106,3 +106,22 @@ No tracker at all and just a small change? Skip steps 3 and 4:
 When the factory cannot continue it labels the task `factory-blocked`, comments the reason and the decision it needs, and returns it to `ready` (the label keeps it out of the queue). Answer in a comment: the next pass sees a reply to a question and removes the labels itself, and for a block that is not a question you remove the label. If `caps.breakerThreshold` tasks were blocked within `caps.breakerWindowHours` the pass stops claiming until you look.
 
 ![The dev-factory flow: from task to merged PR, what the factory does and where people decide](../dev-factory-flow.svg)
+
+## Method skills
+
+Each phase loads the method it relies on with the Skill tool at a fixed step, so a method is used, not only mentioned. A step applies when its plugin or MCP server is on in the pass (see [Companion plugins](settings.md#companion-plugins)); when the Skill tool does not know the skill, the agent carries on and notes it in the QA brief.
+
+| Phase     | Step                                                                        | Method                                                                                                              |
+| --------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| implement | plan the change                                                             | `sequential-thinking` MCP server                                                                                    |
+| implement | find the seam, when the change adds or reshapes a module interface          | `mattpocock-skills:codebase-design`                                                                                 |
+| implement | the failing test                                                            | `superpowers:test-driven-development`                                                                               |
+| implement | the first failed attempt of the fix loop                                    | `superpowers:systematic-debugging`                                                                                  |
+| implement | simplify, after the suites are green and before QA                          | the `code-simplifier` agent's instructions, applied by the builder to the branch's own changes (`plugins.mjs file`) |
+| implement | before `build.done`                                                         | `superpowers:verification-before-completion`                                                                        |
+| implement | a ticket that asks for a frontend design, POC, prototype, mockup or example | `frontend-design:frontend-design`, `apple-design:apple-design`, `mattpocock-skills:prototype`                       |
+| diagnose  | root cause                                                                  | `superpowers:systematic-debugging`, `sequential-thinking`                                                           |
+| review    | standards axis                                                              | `mattpocock-skills:codebase-design`                                                                                 |
+| qa        | a change to the mobile app                                                  | `maestro` MCP server                                                                                                |
+
+Every pass records the skills it loaded and the MCP servers it called in its `runs.jsonl` record (`skills`, `mcp`, `skipped`); a build that ran without one of the expected skills recurs as a `skill-skipped` cluster for `/dev-factory:improve` (see [Self-improvement](improvement.md)).

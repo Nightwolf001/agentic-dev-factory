@@ -24,7 +24,8 @@ import { claudeBin, mainCheckout, readManaged, repoKey, writeManaged } from './m
 
 const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'plugins.json');
 
-// -> { plugins: [{ id, required, why, defaultScope }], marketplaces }
+// -> { plugins: [{ id, required, why, defaultScope, installByDefault }], marketplaces }. installByDefault false: an optional plugin
+// that adds many skills or comes from a marketplace of its own is installed only when a layer names it, never by default.
 export function pluginCatalog() {
 	const j = JSON.parse(fs.readFileSync(FILE, 'utf8'));
 	return {
@@ -33,6 +34,7 @@ export function pluginCatalog() {
 			required: p.required === true,
 			why: p.why ?? '',
 			defaultScope: p.defaultScope === 'project' ? 'project' : 'user',
+			installByDefault: p.installByDefault !== false,
 		})),
 		marketplaces: j.marketplaces ?? {},
 	};
@@ -62,7 +64,7 @@ export function desiredPlugins(ls = layers(), cat = pluginCatalog(), env = proce
 		if (required) scope = 'user';
 		else if (user[id] === true) scope = 'user';
 		else if (project[id] === true) scope = 'project';
-		else if (user[id] === undefined && byDefault && !(home === 'project' && project[id] === false)) scope = home;
+		else if (user[id] === undefined && byDefault && p.installByDefault !== false && !(home === 'project' && project[id] === false)) scope = home;
 		if (!scope) continue;
 		const row = { id, scope, required };
 		if (scope === 'user' && project[id] === false && !required) row.off = 'project';

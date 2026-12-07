@@ -49,6 +49,16 @@ export function strayPlugins({ files = [], keep = [], cat = pluginCatalog(), nam
 	return [...out].sort();
 }
 
+// The companion plugins a pass turns on: the required one, and every other plugin of plugins.json a settings layer explicitly turns
+// on (`plugins.enabled.<id>: true` in the user or project layer; a project-layer `false` wins for that project). One no layer names
+// is left as Claude has it, so a pass never names a plugin that may not be installed.
+export function passPlugins(ls = layers(), cat = pluginCatalog()) {
+	const map = (name) => ls.find((l) => l.name === name)?.data?.plugins?.enabled ?? {};
+	const user = map('user');
+	const project = map('project');
+	return cat.plugins.filter((p) => p.required || (project[p.id] !== false && (user[p.id] === true || project[p.id] === true))).map((p) => p.id);
+}
+
 function factoryName() {
 	try {
 		return JSON.parse(fs.readFileSync(MANIFEST, 'utf8')).name;
@@ -101,12 +111,16 @@ export function build({
 	state = env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'),
 	worktreeFolders = null,
 	settingsFiles = claudeSettingsFiles({ env, root }),
+	ls = layers({ from: root, env }),
 } = {}) {
 	const out = JSON.parse(JSON.stringify(base));
 	// the person's other plugins stay off in the pass (the pass settings outrank theirs); what the base file sets is kept as it is
 	const keep = get('plugins.keepInPasses', { config: cfg }) ?? [];
 	for (const id of strayPlugins({ files: settingsFiles, keep: Array.isArray(keep) ? keep : [] }))
 		if (!(id in (out.enabledPlugins ?? {}))) (out.enabledPlugins ??= {})[id] = false;
+	// and the companion plugins the settings turn on are on in the pass, even when the person's own settings have them off; what the
+	// base file turns off stays off
+	for (const id of passPlugins(ls)) if (out.enabledPlugins?.[id] !== false) (out.enabledPlugins ??= {})[id] = true;
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
 	const wanted = want.map((w) => w.id);
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))
