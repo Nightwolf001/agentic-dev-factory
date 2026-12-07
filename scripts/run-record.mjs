@@ -151,16 +151,37 @@ const CACHED_SKILL = /\/plugins\/cache\/[^/]+\/([^/]+)\/[^/]+\/skills\/(?:.*\/)?
 const SIMPLIFIER = /\/code-simplifier\/[^/]+\/agents\/code-simplifier\.md$/;
 const OWN_IMPLEMENT = /\/skills\/implement\/SKILL\.md$/;
 
-// What a pass used, from the lines of its stream-json (the scheduler's own calls and every dispatched agent's): the skills it loaded,
-// by the Skill tool or by reading a plugin's SKILL.md (a cached plugin's file is `<plugin>:<skill>`; the code-simplifier agent's
-// instructions count as `code-simplifier:code-simplifier`; the factory's own implement skill read from a checkout outside the cache
-// is `dev-factory:implement`), the MCP calls by server (the factory's `plugin_dev-factory_` prefix dropped), how many builders it
-// dispatched, and whether a build was implemented. A line that is not JSON is skipped.
-// -> { skills, mcp, builders, implemented }
+// The skill a tool call loads: by the Skill tool, or by reading a plugin's SKILL.md (a cached plugin's file is `<plugin>:<skill>`;
+// the code-simplifier agent's instructions count as `code-simplifier:code-simplifier`; the factory's own implement skill read from
+// a checkout outside the cache is `dev-factory:implement`). null for any other call.
+function skillOf(c) {
+	const input = c.input ?? {};
+	if (c.name === 'Skill' && typeof input.skill === 'string') return input.skill;
+	if (c.name !== 'Read' || typeof input.file_path !== 'string') return null;
+	const f = input.file_path;
+	const m = CACHED_SKILL.exec(f);
+	if (m) return `${m[1]}:${m[2]}`;
+	if (SIMPLIFIER.test(f)) return 'code-simplifier:code-simplifier';
+	if (OWN_IMPLEMENT.test(f)) return 'dev-factory:implement';
+	return null;
+}
+
+// Whether a tool call writes a worktree's build.done: with the edit tools, or from the shell.
+const BUILD_DONE = /\.dev-factory\/build\.done\b/;
+const writesBuildDone = (c) =>
+	(['Write', 'Edit'].includes(c.name) && BUILD_DONE.test(String(c.input?.file_path ?? ''))) ||
+	(c.name === 'Bash' && BUILD_DONE.test(String(c.input?.command ?? '')) && />/.test(String(c.input?.command ?? '')));
+
+// What a pass used, from the lines of its stream-json (the scheduler's own calls and every dispatched agent's, which carry the
+// dispatch's tool id as parent_tool_use_id): the skills loaded (skillOf), the MCP calls by server (the factory's
+// `plugin_dev-factory_` prefix dropped), how many builders it dispatched, and, per builder dispatch, whether it was a build: it wrote
+// build.done and its prompt did not say the base moved (a conflict-only fix writes no test). `missing` is the expected skills some
+// build ran without, so one build that used them does not hide another. A line that is not JSON is skipped.
+// -> { skills, mcp, builders, builds, implemented, missing }
 export function methodUse(lines = []) {
 	const skills = {};
 	const mcp = {};
-	let builders = 0;
+	const dispatches = new Map();
 	const bump = (map, k) => (map[k] = (map[k] ?? 0) + 1);
 	for (const line of lines) {
 		let d;
@@ -171,30 +192,41 @@ export function methodUse(lines = []) {
 		}
 		const content = d?.message?.content;
 		if (!Array.isArray(content)) continue;
+		const mine = dispatches.get(d.parent_tool_use_id);
 		for (const c of content) {
 			if (c?.type !== 'tool_use' || typeof c.name !== 'string') continue;
-			const input = c.input ?? {};
-			if (c.name === 'Skill' && typeof input.skill === 'string') bump(skills, input.skill);
-			else if (c.name === 'Read' && typeof input.file_path === 'string') {
-				const f = input.file_path;
-				const m = CACHED_SKILL.exec(f);
-				if (m) bump(skills, `${m[1]}:${m[2]}`);
-				else if (SIMPLIFIER.test(f)) bump(skills, 'code-simplifier:code-simplifier');
-				else if (OWN_IMPLEMENT.test(f)) bump(skills, 'dev-factory:implement');
-			} else if (c.name === 'Agent' && /factory-builder$/.test(String(input.subagent_type ?? ''))) builders++;
-			else if (c.name.startsWith('mcp__')) {
+			const skill = skillOf(c);
+			if (skill) {
+				bump(skills, skill);
+				mine?.skills.add(skill);
+			} else if (c.name === 'Agent' && /factory-builder$/.test(String(c.input?.subagent_type ?? ''))) {
+				dispatches.set(c.id ?? `dispatch-${dispatches.size}`, {
+					skills: new Set(),
+					done: false,
+					moved: /base moved/i.test(String(c.input?.prompt ?? '')),
+				});
+			} else if (c.name.startsWith('mcp__')) {
 				const server = /^mcp__(.+?)__/.exec(c.name)?.[1];
 				if (server) bump(mcp, server.replace(/^plugin_dev-factory_/, ''));
 			}
+			if (mine && writesBuildDone(c)) mine.done = true;
 		}
 	}
-	return { skills, mcp, builders, implemented: (skills['dev-factory:implement'] ?? 0) > 0 };
+	const builds = [...dispatches.values()].filter((x) => x.done && !x.moved);
+	const missing = EXPECTED_METHODS.filter((id) => builds.some((b) => !b.skills.has(id)));
+	return {
+		skills,
+		mcp,
+		builders: dispatches.size,
+		builds: builds.length,
+		implemented: (skills['dev-factory:implement'] ?? 0) > 0,
+		missing,
+	};
 }
 
-// The expected skills a pass that implemented a build ran without; none when it implemented nothing (a ship or review only pass).
+// The expected skills some build of the pass ran without; none when the pass built nothing.
 export function skippedMethods(use) {
-	if (!use?.implemented) return [];
-	return EXPECTED_METHODS.filter((id) => !(use.skills?.[id] > 0));
+	return Array.isArray(use?.missing) ? use.missing : [];
 }
 
 // `usageStart` / `usageEnd` are the snapshots at the start and the end of the pass; `outcome` is 'deferred' for a pass the usage gate held back;
@@ -223,7 +255,7 @@ export function passRecord(
 		...windowFields(usageEnd, 'End'),
 		...(outcome ? { outcome } : {}),
 		...(Number.isInteger(inFlight) && inFlight >= 0 ? { inFlight } : {}),
-		...(use ? { skills: use.skills, mcp: use.mcp, skipped: skippedMethods(use) } : {}),
+		...(use ? { skills: use.skills, mcp: use.mcp, builds: use.builds, skipped: skippedMethods(use) } : {}),
 	};
 }
 

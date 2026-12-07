@@ -111,16 +111,23 @@ test('plugins.mjs file prints the path and exits 0, or prints nothing and exits 
 
 // ---- Task 3: what a pass used ----
 
-const use = (name, input, parent = 'toolu_1') =>
-	JSON.stringify({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', name, input }] } });
+const use = (name, input, parent = 'toolu_1', id = undefined) =>
+	JSON.stringify({
+		type: 'assistant',
+		parent_tool_use_id: parent,
+		message: { content: [{ type: 'tool_use', name, input, ...(id ? { id } : {}) }] },
+	});
 const CACHE = '/home/u/.claude/plugins/cache';
+const builder = (id, prompt = 'build') => use('Agent', { subagent_type: 'dev-factory:factory-builder', prompt }, null, id);
+const done = (parent = 'toolu_1') => use('Write', { file_path: '/wt/.dev-factory/build.done', content: 'abc123' }, parent);
 const STREAM = [
-	use('Agent', { subagent_type: 'dev-factory:factory-builder', prompt: 'build' }, null),
+	builder('toolu_1'),
 	use('Skill', { skill: 'dev-factory:implement' }),
 	use('Skill', { skill: 'superpowers:test-driven-development' }),
 	use('Read', { file_path: `${CACHE}/claude-plugins-official/superpowers/7.0.2/skills/verification-before-completion/SKILL.md` }),
 	use('Read', { file_path: `${CACHE}/claude-plugins-official/code-simplifier/1.0.0/agents/code-simplifier.md` }),
 	use('mcp__plugin_dev-factory_playwright__browser_click', {}),
+	done(),
 	use('mcp__notion__notion-fetch', {}, null),
 	'{not json',
 	'',
@@ -137,8 +144,9 @@ test('methodUse counts skills loaded by the Skill tool or read from a plugin, MC
 	});
 	assert.deepEqual(u.mcp, { playwright: 1, notion: 1 });
 	assert.equal(u.builders, 1);
+	assert.equal(u.builds, 1);
 	assert.equal(u.implemented, true);
-	assert.deepEqual(methodUse([]), { skills: {}, mcp: {}, builders: 0, implemented: false });
+	assert.deepEqual(methodUse([]), { skills: {}, mcp: {}, builders: 0, builds: 0, implemented: false, missing: [] });
 });
 
 test('the factory implement skill read from its file counts as implemented', async () => {
@@ -148,15 +156,29 @@ test('the factory implement skill read from its file counts as implemented', asy
 	assert.equal(u.implemented, true);
 });
 
-test('skippedMethods names the expected skills a build ran without, and none when nothing was implemented', async () => {
+test('skippedMethods checks each build: a dispatch that wrote build.done, unless its prompt says the base moved', async () => {
 	const { methodUse, skippedMethods, EXPECTED_METHODS } = await import('../scripts/run-record.mjs');
-	assert.deepEqual(EXPECTED_METHODS, ['superpowers:test-driven-development', 'superpowers:verification-before-completion']);
+	const TDD = 'superpowers:test-driven-development';
+	const VBC = 'superpowers:verification-before-completion';
+	assert.deepEqual(EXPECTED_METHODS, [TDD, VBC]);
 	assert.deepEqual(skippedMethods(methodUse(STREAM)), []);
-	assert.deepEqual(skippedMethods(methodUse(STREAM.filter((l) => !l.includes('verification-before-completion')))), [
-		'superpowers:verification-before-completion',
-	]);
-	const shipOnly = STREAM.filter((l) => !l.includes('implement') && !l.includes('superpowers'));
-	assert.deepEqual(skippedMethods(methodUse(shipOnly)), []);
+	assert.deepEqual(skippedMethods(methodUse(STREAM.filter((l) => !l.includes('verification-before-completion')))), [VBC]);
+	// a build that blocked (no build.done) never claimed completion
+	assert.deepEqual(skippedMethods(methodUse(STREAM.filter((l) => !l.includes('superpowers') && !l.includes('build.done')))), []);
+	// a conflict-only fix pass writes no test
+	const moved = [
+		builder('toolu_9', 'The base moved: merge origin/develop into the branch'),
+		use('Skill', { skill: 'dev-factory:implement' }, 'toolu_9'),
+		done('toolu_9'),
+	];
+	assert.deepEqual(skippedMethods(methodUse(moved)), []);
+	// one build that used the skills does not hide another that did not, even one that never loaded implement
+	const second = [builder('toolu_2'), use('Skill', { skill: 'dev-factory:qa' }, 'toolu_2'), done('toolu_2')];
+	assert.deepEqual(skippedMethods(methodUse([...STREAM, ...second])), [TDD, VBC]);
+	assert.equal(methodUse([...STREAM, ...second]).builds, 2);
+	// a build.done written through the shell counts too
+	const shell = [builder('toolu_3'), use('Bash', { command: 'cd /wt && printf abc > .dev-factory/build.done' }, 'toolu_3')];
+	assert.deepEqual(skippedMethods(methodUse(shell)), [TDD, VBC]);
 });
 
 test('passRecord carries skills, mcp and skipped when given what the pass used', async () => {
