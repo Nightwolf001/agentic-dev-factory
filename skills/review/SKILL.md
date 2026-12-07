@@ -51,6 +51,10 @@ Any new commit (a fix, a QA case change) invalidates both records: review starts
 
 Medium and Low findings do not block; they are listed in the PR body for the human reviewer.
 
+## Module design (standards step)
+
+The standards reviewer invokes `mattpocock-skills:codebase-design` with the Skill tool before reading the diff, when that plugin is on in the pass (an unknown skill is skipped and said so in the summary). With its vocabulary it flags as Medium a change that makes a module shallower than it was: an interface that grew without hiding more, logic split across files that change together, a seam a test cannot reach. It is never High on its own: design is a judgment, and a working change is not held back for it.
+
 ## Test quality (standards step)
 
 A test is how the next person knows the change works, so the standards step reads every test the diff adds or changes against the code it claims to cover:

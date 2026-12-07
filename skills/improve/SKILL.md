@@ -7,7 +7,7 @@ description: Turn the factory's own run records, learnings and blocked tasks int
 
 Inputs, all read-only:
 
--   `node "${CLAUDE_PLUGIN_ROOT}/scripts/run-record.mjs" clusters --since <last scan> --min <improvement.minEvidence>` for recurring causes across different tickets (same debug fingerprint, same blocked reason, repeated review Critical or High, repeated QA retries).
+-   `node "${CLAUDE_PLUGIN_ROOT}/scripts/run-record.mjs" clusters --since <last scan> --min <improvement.minEvidence>` for recurring causes across different tickets (same debug fingerprint, same blocked reason, repeated review Critical or High, repeated QA retries, and `skill-skipped`: an expected method skill that builds in different passes ran without, whose fix is a change to the step that names it).
 -   The `## Learnings` sections of PR bodies merged since the last scan: `node "${CLAUDE_PLUGIN_ROOT}/scripts/learnings-scan.mjs" candidates --since <watermark>` (nothing is committed to the repository for learnings).
 -   Comments of tasks labelled `tasks.blockedLabel` or `factory-regression` since the last scan.
 

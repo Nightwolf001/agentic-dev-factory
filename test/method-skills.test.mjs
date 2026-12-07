@@ -195,3 +195,45 @@ test('run-record.mjs pass --stream records what the stream shows', async () => {
 	assert.equal(missing.status, 0, missing.stderr);
 	assert.equal('skipped' in JSON.parse(missing.stdout), false);
 });
+
+// ---- Task 4: the method steps are written as Skill tool calls ----
+
+const read = (rel) => fs.readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
+
+test('implement names every method as a Skill tool call at its step, and never the duplicate methods', () => {
+	const t = read('skills/implement/SKILL.md');
+	for (const s of [
+		'superpowers:test-driven-development',
+		'superpowers:systematic-debugging',
+		'superpowers:verification-before-completion',
+		'mattpocock-skills:codebase-design',
+		'plugins.mjs" file code-simplifier@claude-plugins-official agents/code-simplifier.md',
+		'frontend-design:frontend-design',
+		'apple-design:apple-design',
+		'mattpocock-skills:prototype',
+		'sequential-thinking',
+		'with the Skill tool',
+	])
+		assert.ok(t.includes(s), s);
+	for (const s of ['mattpocock-skills:tdd', 'mattpocock-skills:diagnosing-bugs', 'mattpocock-skills:code-review'])
+		assert.equal(t.includes(s), false, s);
+});
+
+test('diagnose invokes systematic-debugging, review invokes codebase-design, and the debugger has sequential-thinking', () => {
+	assert.ok(read('skills/diagnose/SKILL.md').includes('Invoke `superpowers:systematic-debugging`'));
+	assert.ok(read('skills/review/SKILL.md').includes('mattpocock-skills:codebase-design'));
+	const tools = /^tools: (.*)$/m.exec(read('agents/factory-debugger.md'))[1];
+	assert.ok(tools.includes('mcp__sequential-thinking'));
+	assert.ok(tools.includes('mcp__plugin_dev-factory_sequential-thinking'));
+	assert.ok(read('agents/factory-builder.md').includes('design lane'));
+	assert.ok(read('skills/improve/SKILL.md').includes('skill-skipped'));
+});
+
+test('a builder may run plugins.mjs file, a read, and still not change plugins', async () => {
+	const { evaluate } = await import('../scripts/guard-lib.mjs');
+	const { PLUGIN_ROOT } = await import('../scripts/plugin-root.mjs');
+	const ctx = { role: 'builder', branch: 'task/A-1-x', key: 'A-1', cwd: '/w' };
+	const cmd = `node "${PLUGIN_ROOT}/scripts/plugins.mjs" file code-simplifier@claude-plugins-official agents/code-simplifier.md`;
+	assert.equal(evaluate(cmd, ctx).deny, false, evaluate(cmd, ctx).reason ?? '');
+	assert.equal(evaluate(`node "${PLUGIN_ROOT}/scripts/plugins.mjs" sync`, ctx).deny, true);
+});

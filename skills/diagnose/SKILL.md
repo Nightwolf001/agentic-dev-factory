@@ -9,7 +9,7 @@ description: Root cause before any fix, with a red-capable feedback loop and the
 
 Repository skills: `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get repoSkills.diagnose` prints the skills this repository adds to this phase (an error or `[]` means none). Invoke each one with the Skill tool before you start; they are the repository's own rules for diagnose, and they add to the steps below, never replace them.
 
-Builds on `superpowers:systematic-debugging`; read it, do not restate it. What this adds:
+Invoke `superpowers:systematic-debugging` with the Skill tool before anything else and follow it; do not restate it. When the `sequential-thinking` MCP server is enabled, use it to lay out the chain from symptom to mechanism before you write the root cause. When the Skill tool reports the skill unknown, carry on and say so in the record's notes. What this adds:
 
 1. No fix and no fix plan before a feedback loop that can go red: a failing test in the ticket's environment, a curl against its stack, a replay of a captured Sentry event or Axiom log sample, a bisect over `git log`.
 2. Run the loop through `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" debug run --worktree <worktree> --id N -- <command>` (`--worktree` goes before the `--`). The record stores the command and the exit code observed there; a loop you did not run through it does not count.

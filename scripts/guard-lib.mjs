@@ -1487,8 +1487,8 @@ const FACTORY_WRITERS = {
 	},
 	'plugins.mjs': {
 		cli: 'plugins',
-		reads: (a) => a[0] === 'list',
-		what: "the person's plugins are changed by the person: a factory run only lists them (plugins list)",
+		reads: (a) => ['list', 'file'].includes(a[0]),
+		what: "the person's plugins are changed by the person: a factory run only reads them (plugins list, file)",
 	},
 	'usage.mjs': {
 		cli: 'usage',
