@@ -79,7 +79,8 @@ fi
 
 # 4. plugins the factory relies on. The marketplaces are added here; the plugins are installed by plugins.mjs from the settings
 # (plugins.enabled in the user settings for every project, or in this repository's for one; the required one is always on).
-# Optional ones are installed too unless DF_INSTALL_OPTIONAL=0. A marketplace or plugin that fails to install fails the run
+# Optional ones are installed too unless DF_INSTALL_OPTIONAL=0, except an installByDefault-false one, whose own marketplace is
+# left out here and added by plugins.mjs when a layer turns it on. A marketplace or plugin that fails to install fails the run
 # (after the rest were tried), so a half-installed machine is never reported as set up.
 FAILED=0
 while read -r id source; do
@@ -88,9 +89,7 @@ while read -r id source; do
     say "claude plugin marketplace add $source"
     if [ $APPLY = 1 ] && ! claude plugin marketplace add "$source" >/dev/null; then echo "FAILED: claude plugin marketplace add $source" >&2; FAILED=1; fi
   fi
-done < <(node -e '
-  const p=require(process.argv[1]);
-  for(const [n,m] of Object.entries(p.marketplaces)) console.log(n+" "+m.repo);' "$DIR/plugins.json")
+done < <(node "$DIR/scripts/plugins.mjs" marketplaces)
 PLUGIN_FLAGS="--dry-run"; [ $APPLY = 1 ] && PLUGIN_FLAGS=""
 # inside a repository its own settings count too; the sync reads them from the main checkout
 (cd "${REPO:-.}" && node "$DIR/scripts/plugins.mjs" sync $PLUGIN_FLAGS) || FAILED=1

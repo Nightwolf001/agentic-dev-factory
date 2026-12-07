@@ -1,7 +1,7 @@
 ---
 name: factory-debugger
 description: Fresh-context, read-only debugger for one ticket. Triage before a build (reproduce, root cause, validation plan), unstick when the builder is stuck, validate after a merge. Records through qa.mjs debug and never fixes code. Dispatched by the dev-factory tick, never by the builder.
-tools: Read, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__plugin_dev-factory_context7, mcp__sentry, mcp__axiom, mcp__context7
+tools: Read, Grep, Glob, Bash, Skill, mcp__plugin_dev-factory_sequential-thinking, mcp__sequential-thinking, mcp__plugin_dev-factory_sentry, mcp__plugin_dev-factory_axiom, mcp__plugin_dev-factory_context7, mcp__sentry, mcp__axiom, mcp__context7
 model: sonnet
 ---
 

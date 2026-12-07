@@ -1530,14 +1530,16 @@ test('the pass settings turn off the plugins the person turned on that the facto
 	assert.deepEqual(s.enabledPlugins, {
 		'superpowers@claude-plugins-official': true,
 		'frontend-design@claude-plugins-official': true,
+		'code-simplifier@claude-plugins-official': true,
 		'playwright@claude-plugins-official': false,
 		'other@market': false,
 		'repo-plugin@market': false,
 	});
 	assert.equal(fs.readFileSync(user, 'utf8'), userText, "the person's file is not written");
-	// nothing turned on elsewhere: the base file's plugins only
+	// nothing turned on elsewhere: the base file's plugins and the companion plugins the settings want (code-simplifier by default)
 	const none = build({ mcpFile: tmp(), want: [], settingsFiles: [] });
 	assert.deepEqual(Object.keys(none.enabledPlugins).sort(), [
+		'code-simplifier@claude-plugins-official',
 		'frontend-design@claude-plugins-official',
 		'playwright@claude-plugins-official',
 		'superpowers@claude-plugins-official',

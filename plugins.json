@@ -3,6 +3,10 @@
 		"claude-plugins-official": {
 			"source": "github",
 			"repo": "anthropics/claude-plugins-official"
+		},
+		"apple-design-skill": {
+			"source": "github",
+			"repo": "dickwu/apple-design-skill"
 		}
 	},
 	"plugins": [
@@ -10,19 +14,33 @@
 			"id": "superpowers@claude-plugins-official",
 			"required": true,
 			"defaultScope": "user",
-			"why": "test-driven-development, systematic-debugging and verification-before-completion skills the builder follows"
+			"why": "test-driven-development, systematic-debugging and verification-before-completion: the builder and debugger invoke them at fixed steps"
 		},
 		{
 			"id": "frontend-design@claude-plugins-official",
 			"required": false,
 			"defaultScope": "user",
-			"why": "design guidance for UI tickets, used together with the 21st MCP and the repo brand rules"
+			"why": "layout and typography guidance for a ticket that asks for a frontend design, prototype or example"
 		},
 		{
 			"id": "code-simplifier@claude-plugins-official",
 			"required": false,
 			"defaultScope": "user",
-			"why": "optional clean-up pass before QA"
+			"why": "the simplify step: the builder applies its agent's instructions to the branch's own changes before QA"
+		},
+		{
+			"id": "mattpocock-skills@claude-plugins-official",
+			"required": false,
+			"defaultScope": "user",
+			"why": "codebase-design where a change adds or reshapes a module interface and in the standards review; prototype for a design ticket",
+			"installByDefault": false
+		},
+		{
+			"id": "apple-design@apple-design-skill",
+			"required": false,
+			"defaultScope": "user",
+			"installByDefault": false,
+			"why": "a design ticket's screens checked against Apple's Human Interface Guidelines before QA"
 		}
 	],
 	"disabled": [

@@ -11,7 +11,7 @@ import { get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
-import { pluginCatalog } from './plugins.mjs';
+import { desiredPlugins, pluginCatalog } from './plugins.mjs';
 import { accountVars } from './qa-accounts.mjs';
 import { writableWorktreeFolders } from './worktree.mjs';
 
@@ -47,6 +47,15 @@ export function strayPlugins({ files = [], keep = [], cat = pluginCatalog(), nam
 		for (const id of on) if (typeof id === 'string' && !ours.has(id) && id.split('@')[0] !== name) out.add(id);
 	}
 	return [...out].sort();
+}
+
+// The companion plugins a pass turns on: the ones the settings want, by the same rule `plugins.mjs sync` installs them by (the
+// required one; one a layer turns on; an optional one no layer names unless it is install-by-default off or DF_INSTALL_OPTIONAL=0),
+// less any this project's layer turns off. What the settings page shows as on is then on in the pass too.
+export function passPlugins(ls = layers(), cat = pluginCatalog(), env = process.env) {
+	return desiredPlugins(ls, cat, env)
+		.filter((p) => p.off !== 'project')
+		.map((p) => p.id);
 }
 
 function factoryName() {
@@ -101,12 +110,25 @@ export function build({
 	state = env.DF_STATE_DIR || path.join(os.homedir(), '.dev-factory'),
 	worktreeFolders = null,
 	settingsFiles = claudeSettingsFiles({ env, root }),
+	ls = layers({ from: root, env }),
 } = {}) {
 	const out = JSON.parse(JSON.stringify(base));
 	// the person's other plugins stay off in the pass (the pass settings outrank theirs); what the base file sets is kept as it is
 	const keep = get('plugins.keepInPasses', { config: cfg }) ?? [];
 	for (const id of strayPlugins({ files: settingsFiles, keep: Array.isArray(keep) ? keep : [] }))
 		if (!(id in (out.enabledPlugins ?? {}))) (out.enabledPlugins ??= {})[id] = false;
+	// and the companion plugins the settings turn on are on in the pass, even when the person's own settings have them off; what the
+	// base file turns off stays off
+	const pluginCat = pluginCatalog();
+	for (const id of passPlugins(ls, pluginCat, env)) {
+		if (out.enabledPlugins?.[id] === false) continue;
+		(out.enabledPlugins ??= {})[id] = true;
+		// and the session knows where it comes from, a marketplace of its own included
+		const market = id.split('@')[1];
+		const m = pluginCat.marketplaces[market];
+		if (m && !(market in (out.extraKnownMarketplaces ?? {})))
+			(out.extraKnownMarketplaces ??= {})[market] = { source: { source: m.source, repo: m.repo } };
+	}
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
 	const wanted = want.map((w) => w.id);
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))

@@ -7,6 +7,8 @@
 //
 //   plugins.mjs sync [--dry-run]   make Claude's user and local scopes match the settings
 //   plugins.mjs list               every plugin of plugins.json and where it is on: user, proj or off
+//   plugins.mjs marketplaces       the marketplaces the installer adds (name and repo per line)
+//   plugins.mjs file <id> <path>   the absolute path of a file inside an installed plugin (exit 1, nothing printed, when there is none)
 //
 //   desiredPlugins(layers, cat)    the plugins the settings turn on: { id, scope: 'user' | 'project', required, off? }
 //   planPlugins(...)               what to install, disable and uninstall
@@ -16,6 +18,7 @@
 // DF_INSTALL_OPTIONAL=0). DF_CLAUDE_BIN names the claude program to run (tests put a fake there).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { layers } from './config.mjs';
@@ -24,7 +27,8 @@ import { claudeBin, mainCheckout, readManaged, repoKey, writeManaged } from './m
 
 const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'plugins.json');
 
-// -> { plugins: [{ id, required, why, defaultScope }], marketplaces }
+// -> { plugins: [{ id, required, why, defaultScope, installByDefault }], marketplaces }. installByDefault false: an optional plugin
+// that adds many skills or comes from a marketplace of its own is installed only when a layer names it, never by default.
 export function pluginCatalog() {
 	const j = JSON.parse(fs.readFileSync(FILE, 'utf8'));
 	return {
@@ -33,9 +37,25 @@ export function pluginCatalog() {
 			required: p.required === true,
 			why: p.why ?? '',
 			defaultScope: p.defaultScope === 'project' ? 'project' : 'user',
+			installByDefault: p.installByDefault !== false,
 		})),
 		marketplaces: j.marketplaces ?? {},
 	};
+}
+
+// The marketplaces the installer adds: every one in plugins.json except one that only off-by-default plugins come from
+// (installByDefault false), which `sync` adds right before it installs one of them, so no machine gets it unasked.
+// -> [{ name, repo }]
+export function installMarketplaces(cat = pluginCatalog()) {
+	return Object.entries(cat.marketplaces)
+		.filter(([name]) => !lateMarketplace(name, cat))
+		.map(([name, m]) => ({ name, repo: m.repo }));
+}
+
+// Whether a marketplace of plugins.json is one only off-by-default plugins come from.
+export function lateMarketplace(name, cat = pluginCatalog()) {
+	const from = cat.plugins.filter((p) => p.id.split('@')[1] === name);
+	return from.length > 0 && from.every((p) => p.installByDefault === false);
 }
 
 // ---- what the settings say ----
@@ -62,7 +82,7 @@ export function desiredPlugins(ls = layers(), cat = pluginCatalog(), env = proce
 		if (required) scope = 'user';
 		else if (user[id] === true) scope = 'user';
 		else if (project[id] === true) scope = 'project';
-		else if (user[id] === undefined && byDefault && !(home === 'project' && project[id] === false)) scope = home;
+		else if (user[id] === undefined && byDefault && p.installByDefault !== false && !(home === 'project' && project[id] === false)) scope = home;
 		if (!scope) continue;
 		const row = { id, scope, required };
 		if (scope === 'user' && project[id] === false && !required) row.off = 'project';
@@ -181,7 +201,7 @@ const claudeScope = (scope) => (scope === 'user' ? 'user' : 'local');
 const failureText = (e) => String(e?.stderr || e?.stdout || e?.message || e).trim() || 'failed';
 
 // Runs the plan. managed.json is read once and written once, and gains and loses only what a command really did.
-export function applyPlugins(plan, { repo, env = process.env } = {}) {
+export function applyPlugins(plan, { repo, env = process.env, cat = pluginCatalog() } = {}) {
 	const bin = claudeBin(env);
 	const key = repoKey(repo);
 	const managed = readManaged(env);
@@ -196,12 +216,33 @@ export function applyPlugins(plan, { repo, env = process.env } = {}) {
 		...(plan.disable ?? []).map((s) => ({ ...s, action: 'disable' })),
 	];
 	let recorded = false;
+	const added = new Set();
 	for (const step of steps) {
 		const { id, action } = step;
 		const scope = claudeScope(step.scope);
 		if (scope === 'local' && !key) {
 			failed.push({ id, scope, action, error: 'the local scope needs a repository' });
 			continue;
+		}
+		// an off-by-default plugin's marketplace is added here, once, right before its first install (the installer leaves it out)
+		const market = id.split('@')[1];
+		if (action === 'install' && lateMarketplace(market, cat) && !added.has(market)) {
+			try {
+				execFileSync(bin, ['plugin', 'marketplace', 'add', cat.marketplaces[market].repo], {
+					cwd: repo || undefined,
+					env: childEnv,
+					encoding: 'utf8',
+					stdio: ['ignore', 'pipe', 'pipe'],
+					timeout: 120000,
+				});
+				added.add(market);
+			} catch (e) {
+				if (/already/i.test(failureText(e))) added.add(market);
+				else {
+					failed.push({ id, scope, action, error: `marketplace ${market}: ${failureText(e)}` });
+					continue;
+				}
+			}
 		}
 		try {
 			execFileSync(bin, ['plugin', action, id, '--scope', scope], {
@@ -244,6 +285,25 @@ export function applyPlugins(plan, { repo, env = process.env } = {}) {
 	}
 	if (recorded) writeManaged(env, managed);
 	return { done, failed };
+}
+
+// The absolute path of `rel` inside the installed copy of plugin `id`, from Claude's own record of what is installed
+// (<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/installed_plugins.json): the user-scope copy, else the first listed. null when the
+// plugin is not installed, the file is not there, or the record cannot be read. The builder reads the code-simplifier agent's
+// instructions this way, wherever Claude installed it.
+export function pluginFile(id, rel, { env = process.env } = {}) {
+	const home = env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), '.claude');
+	let entries;
+	try {
+		entries = JSON.parse(fs.readFileSync(path.join(home, 'plugins', 'installed_plugins.json'), 'utf8'))?.plugins?.[id];
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(entries) || !entries.length) return null;
+	const entry = entries.find((e) => e?.scope === 'user') ?? entries[0];
+	if (typeof entry?.installPath !== 'string') return null;
+	const file = path.join(entry.installPath, rel);
+	return fs.existsSync(file) ? file : null;
 }
 
 // ---- the command line ----
@@ -301,11 +361,21 @@ if (isMain(import.meta.url)) {
 	const [cmd, ...rest] = process.argv.slice(2);
 	try {
 		// the main checkout, also from a linked worktree: Claude's local scope is keyed by it and its settings are the ones to read
+		if (cmd === 'marketplaces') {
+			for (const m of installMarketplaces()) console.log(`${m.name} ${m.repo}`);
+			process.exit(0);
+		}
+		if (cmd === 'file') {
+			const file = pluginFile(rest[0], rest[1] ?? '');
+			if (!file) process.exit(1);
+			console.log(file);
+			process.exit(0);
+		}
 		const root = mainCheckout();
 		if (cmd === 'sync') runSync({ dry: rest.includes('--dry-run'), root });
 		else if (cmd === 'list') runList(root);
 		else {
-			console.error('usage: plugins.mjs sync [--dry-run] | list');
+			console.error('usage: plugins.mjs sync [--dry-run] | list | marketplaces | file <id> <path>');
 			process.exit(3);
 		}
 	} catch (e) {
