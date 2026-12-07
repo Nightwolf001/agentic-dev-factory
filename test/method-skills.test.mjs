@@ -242,3 +242,21 @@ test('a builder may run plugins.mjs file, a read, and still not change plugins',
 	assert.equal(evaluate(cmd, ctx).deny, false, evaluate(cmd, ctx).reason ?? '');
 	assert.equal(evaluate(`node "${PLUGIN_ROOT}/scripts/plugins.mjs" sync`, ctx).deny, true);
 });
+
+// ---- final review fixes ----
+
+test('the settings page shows a plugin as on exactly when sync would install it (installByDefault included)', async () => {
+	const { buildRows } = await import('../scripts/settings-lib.mjs');
+	const cat = pluginCatalog();
+	for (const [ls, env] of [
+		[L(), {}],
+		[L(), { DF_INSTALL_OPTIONAL: '0' }],
+		[L(enabled({ [MP]: true })), {}],
+		[L({}, enabled({ [AD]: true })), {}],
+	]) {
+		const rows = buildRows({ layers: ls, pluginCat: cat, env }).filter((r) => r.kind === 'plugin');
+		const shownOn = rows.filter((r) => r.value === 'user' || r.value === 'project').map((r) => r.id).sort();
+		const wanted = desiredPlugins(ls, cat, env).map((w) => w.id).sort();
+		assert.deepEqual(shownOn, wanted, JSON.stringify(env));
+	}
+});

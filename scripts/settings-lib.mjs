@@ -119,7 +119,7 @@ export function buildRows({ layers: ls, mcpCat = {}, pluginCat = { plugins: [] }
 				id: p.id,
 				title: p.why ?? p.id,
 				locked: p.required === true,
-				defaultOn: p.required === true || env.DF_INSTALL_OPTIONAL !== '0',
+				defaultOn: p.required === true || (env.DF_INSTALL_OPTIONAL !== '0' && p.installByDefault !== false),
 				home: p.defaultScope === 'project' ? 'project' : 'user',
 				lv,
 			}),
