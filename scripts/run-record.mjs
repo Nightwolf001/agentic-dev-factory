@@ -1,6 +1,8 @@
 // One JSON line per ticket pass in ~/.dev-factory/runs/runs.jsonl, the input of /dev-factory:improve.
 //   run-record.mjs ticket --worktree W [--env E] [--cost USD] [--duration S] [--outcome O]
-//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O] [--in-flight N]
+//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O] [--in-flight N] [--stream F]
+//       (--stream: the pass's stream-json; the record then says which skills it loaded, which MCP servers it called and which
+//       expected skills a build ran without)
 //       (session cost from the claude result JSON; the usage snapshots are what `usage.mjs read` prints, taken at the start and the end of the pass)
 //   run-record.mjs learnings --worktree W --key K       index the ticket's short learnings for later builds
 //   run-record.mjs preload --text-file F                the few learnings that match the paths a ticket mentions
@@ -142,11 +144,64 @@ function windowFields(snap, side) {
 	return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
 }
 
+// The skills every build is expected to load (skills/implement names them as required steps).
+export const EXPECTED_METHODS = ['superpowers:test-driven-development', 'superpowers:verification-before-completion'];
+
+const CACHED_SKILL = /\/plugins\/cache\/[^/]+\/([^/]+)\/[^/]+\/skills\/(?:.*\/)?([^/]+)\/SKILL\.md$/;
+const SIMPLIFIER = /\/code-simplifier\/[^/]+\/agents\/code-simplifier\.md$/;
+const OWN_IMPLEMENT = /\/skills\/implement\/SKILL\.md$/;
+
+// What a pass used, from the lines of its stream-json (the scheduler's own calls and every dispatched agent's): the skills it loaded,
+// by the Skill tool or by reading a plugin's SKILL.md (a cached plugin's file is `<plugin>:<skill>`; the code-simplifier agent's
+// instructions count as `code-simplifier:code-simplifier`; the factory's own implement skill read from a checkout outside the cache
+// is `dev-factory:implement`), the MCP calls by server (the factory's `plugin_dev-factory_` prefix dropped), how many builders it
+// dispatched, and whether a build was implemented. A line that is not JSON is skipped.
+// -> { skills, mcp, builders, implemented }
+export function methodUse(lines = []) {
+	const skills = {};
+	const mcp = {};
+	let builders = 0;
+	const bump = (map, k) => (map[k] = (map[k] ?? 0) + 1);
+	for (const line of lines) {
+		let d;
+		try {
+			d = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const content = d?.message?.content;
+		if (!Array.isArray(content)) continue;
+		for (const c of content) {
+			if (c?.type !== 'tool_use' || typeof c.name !== 'string') continue;
+			const input = c.input ?? {};
+			if (c.name === 'Skill' && typeof input.skill === 'string') bump(skills, input.skill);
+			else if (c.name === 'Read' && typeof input.file_path === 'string') {
+				const f = input.file_path;
+				const m = CACHED_SKILL.exec(f);
+				if (m) bump(skills, `${m[1]}:${m[2]}`);
+				else if (SIMPLIFIER.test(f)) bump(skills, 'code-simplifier:code-simplifier');
+				else if (OWN_IMPLEMENT.test(f)) bump(skills, 'dev-factory:implement');
+			} else if (c.name === 'Agent' && /factory-builder$/.test(String(input.subagent_type ?? ''))) builders++;
+			else if (c.name.startsWith('mcp__')) {
+				const server = /^mcp__(.+?)__/.exec(c.name)?.[1];
+				if (server) bump(mcp, server.replace(/^plugin_dev-factory_/, ''));
+			}
+		}
+	}
+	return { skills, mcp, builders, implemented: (skills['dev-factory:implement'] ?? 0) > 0 };
+}
+
+// The expected skills a pass that implemented a build ran without; none when it implemented nothing (a ship or review only pass).
+export function skippedMethods(use) {
+	if (!use?.implemented) return [];
+	return EXPECTED_METHODS.filter((id) => !(use.skills?.[id] > 0));
+}
+
 // `usageStart` / `usageEnd` are the snapshots at the start and the end of the pass; `outcome` is 'deferred' for a pass the usage gate held back;
 // `inFlight` is how many tasks had an agent running when the pass ended (liveTaskCount), left out when that is not known.
 export function passRecord(
 	res,
-	{ started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null, inFlight = null } = {},
+	{ started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null, inFlight = null, use = null } = {},
 ) {
 	const t0 = Date.parse(started ?? '');
 	return {
@@ -168,6 +223,7 @@ export function passRecord(
 		...windowFields(usageEnd, 'End'),
 		...(outcome ? { outcome } : {}),
 		...(Number.isInteger(inFlight) && inFlight >= 0 ? { inFlight } : {}),
+		...(use ? { skills: use.skills, mcp: use.mcp, skipped: skippedMethods(use) } : {}),
 	};
 }
 
@@ -263,10 +319,23 @@ export function clusters(records, min = 2) {
 			add('review-high', (r.reviewAxes ?? []).sort().join('+') || 'review', r, 'review rounds with Critical or High findings');
 		if ((r.qaAttempts ?? 0) > 2) add('qa-retries', r.kind ?? 'any', r, 'more than two QA attempts');
 	}
+	// a build that ran without an expected skill, counted by pass (a pass record has no ticket key)
+	for (const r of records.filter((x) => x.type === 'pass' && Array.isArray(x.skipped)))
+		for (const id of new Set(r.skipped)) add('skill-skipped', id, { key: r.startedAt ?? r.at ?? 'unknown' }, `a build ran without ${id}`);
 	return [...groups.values()]
 		.filter((g) => g.tickets.size >= min)
 		.map((g) => ({ kind: g.kind, key: g.key, count: g.tickets.size, tickets: [...g.tickets], sample: g.sample }))
 		.sort((a, b) => b.count - a.count);
+}
+
+// What the pass's stream shows it used, or null when there is no stream to read (the record then leaves the fields out).
+function streamUse(file) {
+	if (!file) return null;
+	try {
+		return methodUse(fs.readFileSync(file, 'utf8').split('\n'));
+	} catch {
+		return null;
+	}
 }
 
 function parseArgs(argv) {
@@ -310,6 +379,7 @@ if (isMain(import.meta.url)) {
 						usageEnd: snap(a['usage-end']),
 						outcome: a.outcome,
 						inFlight: a['in-flight'] !== undefined ? Number(a['in-flight']) : liveTaskCount(),
+						use: streamUse(a.stream),
 					}),
 				),
 			),

@@ -103,3 +103,95 @@ test('plugins.mjs file prints the path and exits 0, or prints nothing and exits 
 	assert.equal(r.status, 1);
 	assert.equal(r.stdout, '');
 });
+
+// ---- Task 3: what a pass used ----
+
+const use = (name, input, parent = 'toolu_1') =>
+	JSON.stringify({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', name, input }] } });
+const CACHE = '/home/u/.claude/plugins/cache';
+const STREAM = [
+	use('Agent', { subagent_type: 'dev-factory:factory-builder', prompt: 'build' }, null),
+	use('Skill', { skill: 'dev-factory:implement' }),
+	use('Skill', { skill: 'superpowers:test-driven-development' }),
+	use('Read', { file_path: `${CACHE}/claude-plugins-official/superpowers/7.0.2/skills/verification-before-completion/SKILL.md` }),
+	use('Read', { file_path: `${CACHE}/claude-plugins-official/code-simplifier/1.0.0/agents/code-simplifier.md` }),
+	use('mcp__plugin_dev-factory_playwright__browser_click', {}),
+	use('mcp__notion__notion-fetch', {}, null),
+	'{not json',
+	'',
+];
+
+test('methodUse counts skills loaded by the Skill tool or read from a plugin, MCP calls by server, and builder dispatches', async () => {
+	const { methodUse } = await import('../scripts/run-record.mjs');
+	const u = methodUse(STREAM);
+	assert.deepEqual(u.skills, {
+		'dev-factory:implement': 1,
+		'superpowers:test-driven-development': 1,
+		'superpowers:verification-before-completion': 1,
+		'code-simplifier:code-simplifier': 1,
+	});
+	assert.deepEqual(u.mcp, { playwright: 1, notion: 1 });
+	assert.equal(u.builders, 1);
+	assert.equal(u.implemented, true);
+	assert.deepEqual(methodUse([]), { skills: {}, mcp: {}, builders: 0, implemented: false });
+});
+
+test('the factory implement skill read from its file counts as implemented', async () => {
+	const { methodUse } = await import('../scripts/run-record.mjs');
+	const u = methodUse([use('Read', { file_path: `${CACHE}/dev-factory/dev-factory/0.47.0/skills/implement/SKILL.md` })]);
+	assert.equal(u.skills['dev-factory:implement'], 1);
+	assert.equal(u.implemented, true);
+});
+
+test('skippedMethods names the expected skills a build ran without, and none when nothing was implemented', async () => {
+	const { methodUse, skippedMethods, EXPECTED_METHODS } = await import('../scripts/run-record.mjs');
+	assert.deepEqual(EXPECTED_METHODS, ['superpowers:test-driven-development', 'superpowers:verification-before-completion']);
+	assert.deepEqual(skippedMethods(methodUse(STREAM)), []);
+	assert.deepEqual(skippedMethods(methodUse(STREAM.filter((l) => !l.includes('verification-before-completion')))), [
+		'superpowers:verification-before-completion',
+	]);
+	const shipOnly = STREAM.filter((l) => !l.includes('implement') && !l.includes('superpowers'));
+	assert.deepEqual(skippedMethods(methodUse(shipOnly)), []);
+});
+
+test('passRecord carries skills, mcp and skipped when given what the pass used', async () => {
+	const { methodUse, passRecord } = await import('../scripts/run-record.mjs');
+	const r = passRecord({}, { use: methodUse(STREAM.filter((l) => !l.includes('test-driven'))) });
+	assert.deepEqual(r.skipped, ['superpowers:test-driven-development']);
+	assert.equal(r.mcp.playwright, 1);
+	assert.equal(r.skills['code-simplifier:code-simplifier'], 1);
+	assert.equal('skipped' in passRecord({}, {}), false);
+});
+
+test('clusters reports a skill skipped by different passes, counted by pass', async () => {
+	const { clusters } = await import('../scripts/run-record.mjs');
+	const pass = (startedAt) => ({ type: 'pass', startedAt, skipped: ['superpowers:test-driven-development'] });
+	const three = clusters([pass('2026-12-01T00:00:00Z'), pass('2026-12-02T00:00:00Z'), pass('2026-12-03T00:00:00Z')], 2);
+	const c = three.find((x) => x.kind === 'skill-skipped');
+	assert.equal(c.key, 'superpowers:test-driven-development');
+	assert.equal(c.count, 3);
+	const same = clusters([pass('2026-12-01T00:00:00Z'), pass('2026-12-01T00:00:00Z')], 2);
+	assert.equal(
+		same.some((x) => x.kind === 'skill-skipped'),
+		false,
+	);
+});
+
+test('run-record.mjs pass --stream records what the stream shows', async () => {
+	const { spawnSync } = await import('node:child_process');
+	const script = new URL('../scripts/run-record.mjs', import.meta.url).pathname;
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-rr-'));
+	const stream = path.join(dir, 'pass.jsonl');
+	fs.writeFileSync(stream, STREAM.filter((l) => !l.includes('test-driven')).join('\n'));
+	const run = (args) =>
+		spawnSync(process.execPath, [script, 'pass', '--started', '2026-12-07T00:00:00Z', '--in-flight', '0', ...args], {
+			env: { ...process.env, DF_STATE_DIR: dir },
+			encoding: 'utf8',
+		});
+	const r = run(['--stream', stream]);
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout).skipped, ['superpowers:test-driven-development']);
+	const missing = run(['--stream', path.join(dir, 'none.jsonl')]);
+	assert.equal(missing.status, 0, missing.stderr);
+	assert.equal('skipped' in JSON.parse(missing.stdout), false);
+});

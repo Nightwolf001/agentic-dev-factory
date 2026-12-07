@@ -169,7 +169,7 @@ else
   node "$DIR/scripts/frontier.mjs" discard >> "$LOG" 2>&1 || true
 fi
 USAGE_END=""; [ "$DF_USAGE_ON" = 1 ] && USAGE_END="$(df_usage_read)"
-node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" \
+node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" --stream "$STREAM" \
   --usage-start "$USAGE_START" --usage-end "$USAGE_END" >> "$LOG" 2>&1 || true
 echo "$(date -u +%FT%TZ) pass end rc=$rc" >> "$LOG"
 exit $rc
