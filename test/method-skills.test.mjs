@@ -39,13 +39,18 @@ test('mattpocock-skills and apple-design are installed only when a layer names t
 	}
 });
 
-test('passPlugins: the required plugin always, and the others only when a layer turns them on', () => {
+test('passPlugins: what the settings page shows as on, the defaults included, and a project-layer off wins', () => {
 	const cat = pluginCatalog();
-	assert.deepEqual(passPlugins(L(), cat), [SP]);
-	assert.deepEqual(passPlugins(L(enabled({ [MP]: true })), cat).sort(), [MP, SP].sort());
-	assert.deepEqual(passPlugins(L({}, enabled({ [MP]: true })), cat).sort(), [MP, SP].sort());
-	assert.deepEqual(passPlugins(L(enabled({ [MP]: true }), enabled({ [MP]: false })), cat), [SP]);
-	assert.deepEqual(passPlugins(L(enabled({ 'not-listed@nowhere': true })), cat), [SP]);
+	const FD = 'frontend-design@claude-plugins-official';
+	const CS = 'code-simplifier@claude-plugins-official';
+	const sorted = (xs) => [...xs].sort();
+	assert.deepEqual(sorted(passPlugins(L(), cat, {})), sorted([SP, FD, CS]));
+	assert.deepEqual(sorted(passPlugins(L(), cat, { DF_INSTALL_OPTIONAL: '0' })), [SP]);
+	assert.deepEqual(sorted(passPlugins(L(enabled({ [MP]: true })), cat, {})), sorted([SP, FD, CS, MP]));
+	assert.deepEqual(sorted(passPlugins(L({}, enabled({ [MP]: true })), cat, {})), sorted([SP, FD, CS, MP]));
+	assert.deepEqual(sorted(passPlugins(L(enabled({ [MP]: true }), enabled({ [MP]: false })), cat, {})), sorted([SP, FD, CS]));
+	assert.deepEqual(sorted(passPlugins(L(enabled({ [CS]: false })), cat, {})), sorted([SP, FD]));
+	assert.equal(passPlugins(L(enabled({ 'not-listed@nowhere': true })), cat, {}).includes('not-listed@nowhere'), false);
 });
 
 test('the pass settings turn on what a layer wants, even when the person has it off, and keep what the base file turns off', () => {
