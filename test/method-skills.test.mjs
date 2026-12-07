@@ -382,3 +382,17 @@ test('plugins.mjs marketplaces prints the ones the installer adds, one name and 
 	assert.ok(r.stdout.includes('claude-plugins-official anthropics/claude-plugins-official'));
 	assert.equal(r.stdout.includes('apple-design-skill'), false);
 });
+
+test('simplify is a step of its own for every ticket, the design lane loads at step 2, and verification comes before build.done', () => {
+	const t = read('skills/implement/SKILL.md');
+	const step = (n) => t.split('\n').find((l) => l.startsWith(`${n}. `)) ?? '';
+	assert.ok(step(2).includes('apple-design:apple-design') && step(2).includes('mattpocock-skills:prototype'), 'design lane at step 2');
+	assert.ok(step(10).startsWith('10. Simplify'), 'simplify is step 10');
+	assert.ok(step(10).includes('origin/<base>...HEAD'), 'simplify diffs against the remote base');
+	assert.ok(step(11).includes('qa-brief.md'), 'the QA brief is step 11');
+	const b = read('agents/factory-builder.md');
+	assert.ok(b.includes('`skills/implement` step 11'));
+	assert.equal(/9a|9b|qa-brief\.md` \(`skills\/implement` step 10\)/.test(b), false, 'no stale step references in the builder');
+	const handOff = b.split('\n').find((l) => l.startsWith('4. Hand-off')) ?? '';
+	assert.ok(handOff.includes('superpowers:verification-before-completion'), 'verification right before build.done');
+});
