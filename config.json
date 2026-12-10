@@ -321,6 +321,7 @@
 	},
 	"sandbox": {
 		"enabled": null,
-		"extraDomains": []
+		"extraDomains": [],
+		"presets": []
 	}
 }

@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { get, layers, load } from './config.mjs';
+import { SANDBOX_PRESETS, get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
@@ -138,6 +138,7 @@ export function build({
 		const site = get('sources.jira.site', { config: cfg });
 		if (site) domains.add(site);
 	}
+	for (const name of get('sandbox.presets', { config: cfg }) ?? []) for (const d of SANDBOX_PRESETS[name] ?? []) domains.add(d);
 	for (const d of get('sandbox.extraDomains', { config: cfg }) ?? []) domains.add(d);
 	// a direct stack is reached at its own address ({service}.{project}.orb.local by default): QA probes and tests call it from the sandbox
 	const directHost = String(get('environment.directHost', { config: cfg }) ?? '');

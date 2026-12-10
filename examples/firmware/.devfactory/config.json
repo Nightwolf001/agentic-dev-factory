@@ -1,0 +1,23 @@
+{
+	"tasks": {
+		"source": "github",
+		"bugTypes": ["bug"]
+	},
+	"sources": {
+		"github": { "repo": "your-org/your-device" }
+	},
+	"git": { "baseBranch": "main" },
+	"caps": {
+		"maxConcurrent": 1
+	},
+	"autoMerge": { "enabled": false },
+	"blocked": { "agentDecides": false },
+	"environment": { "type": "none" },
+	"review": {
+		"readFirst": ["AGENTS.md"]
+	},
+	"sandbox": {
+		"enabled": true,
+		"presets": ["esp"]
+	}
+}

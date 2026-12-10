@@ -13,7 +13,7 @@ import { optionCatalog } from '../scripts/settings-lib.mjs';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const EXAMPLES = path.join(ROOT, 'examples');
 const defaults = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
-const STACKS = ['web', 'mobile', 'service', 'compose', 'monorepo'];
+const STACKS = ['web', 'mobile', 'service', 'compose', 'monorepo', 'firmware'];
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const project = (name) => readJson(path.join(EXAMPLES, name, '.devfactory/config.json'));
 const machine = () => readJson(path.join(EXAMPLES, 'machine/config.json'));
@@ -66,7 +66,14 @@ test('every example sets only real settings', () => {
 });
 
 test('every example passes the QA profile reader and holds cases of the kinds its profiles walk', () => {
-	const kindsFor = { web: ['ui'], mobile: ['ui'], service: ['api', 'worker'], compose: ['ui', 'api'], monorepo: ['ui', 'api'] };
+	const kindsFor = {
+		web: ['ui'],
+		mobile: ['ui'],
+		service: ['api', 'worker'],
+		compose: ['ui', 'api'],
+		monorepo: ['ui', 'api'],
+		firmware: ['worker'],
+	};
 	for (const s of STACKS) {
 		const root = path.join(EXAMPLES, s);
 		const text = fs.readFileSync(path.join(root, '.devfactory/qa.yaml'), 'utf8');

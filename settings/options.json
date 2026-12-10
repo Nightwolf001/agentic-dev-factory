@@ -1049,6 +1049,12 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"sandbox.presets": {
+			"group": "Sandbox",
+			"title": "Sandbox domain presets (esp)",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"runtime.mode": {
 			"group": "Runtime",
 			"title": "Runtime mode",
