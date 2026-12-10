@@ -2445,7 +2445,20 @@ function mixedHostFirmware(body, ctx, cwd) {
 const PROTECTED_BASH =
 	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.(override|fw)\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
 const COMPOSE_FILE_READ = /(^|\s)(?:-f|--file)(?:\s+|=)["']?[^\s"']*\.dev-factory\/compose\.(?:override|fw)\.yml["']?(?=\s|$)/g;
-const WRITE_LIKE = /(^|[^2&0-9])>{1,2}\s*[^&\s]|\btee\b|\b(cp|mv|rm|ln|truncate|dd|install)\b|\bsed\s+-i|\bperl\s+-i/;
+// Besides redirects and the commands that write the files they name, an option that names where a command writes counts too:
+// `-o FILE` and `--output FILE` (git archive, curl, sort, cc, zip; grep's and rg's -o only prints), wget's -O and -P, tar's -C and
+// --directory, unzip's -d, rsync and --target-directory. Without them `git archive -o .dev-factory/qa/run-1.json HEAD` rewrote a
+// QA record that a plain `cp` could not.
+const WRITE_LIKE = new RegExp(
+	[
+		/(^|[^2&0-9])>{1,2}\s*[^&\s]|\btee\b|\b(cp|mv|rm|ln|truncate|dd|install|rsync)\b|\bsed\s+-i|\bperl\s+-i/.source,
+		/(?<!\b(grep|egrep|fgrep|rg|zgrep)\b[^|;&]*)(^|\s)(-o|--output(-document|-dir|-file)?|--out-file)(\s|=|(?<=-o)[^\s-])/.source,
+		/\bwget\b[^|;&]*\s-[A-Za-z]*[OP]/.source,
+		/\btar\b[^|;&]*\s(-[A-Za-z]*C|--directory)\b/.source,
+		/\bunzip\b[^|;&]*\s-d\b/.source,
+		/(^|\s)(-t|--target-directory)(\s|=)/.source,
+	].join('|'),
+);
 // the ways a tool writes a file it is given besides a redirect: an output option (esp-idf-sbom -o, --output-file, --vex-output) and
 // esp-idf-sbom's own `vex update`, which writes VEX statements; git's restore and checkout of a file put an older one back
 const VEX_WRITE = /\s(-o|--output|--output-file|--vex-output)(\s|=)|\bvex\s+update\b|\bgit\s+(restore|checkout|rm)\b/;
