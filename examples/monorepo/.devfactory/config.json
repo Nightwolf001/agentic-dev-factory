@@ -50,6 +50,8 @@
 		"maxPrsPerScan": 1,
 		"minEvidence": 2,
 		"maxPromotionsPerScan": 3,
-		"agentsRuleCap": 15
+		"agentsRuleCap": 15,
+		"ruleKeys": false,
+		"docsCheck": "node scripts/docs-check.mjs"
 	}
 }

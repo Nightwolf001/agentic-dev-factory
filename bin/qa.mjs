@@ -38,9 +38,12 @@
 //                                                cut to fit), with the run.json decisions the assume path records
 //   qa.mjs ticket base --file F                   {"base": "<branch>"} from a "Base branch:" line, or null
 //   qa.mjs ticket blocked-by --file F             {"blockedBy": ["KEY", ...]} from a "Blocked by" line or section
+//   qa.mjs ticket areas --file F                  {"areas": [...]} from an "Areas:" line: component folders, docs/agents/ feature docs, new:<area>
 //   qa.mjs ticket remote --file F                 {"remote": {"env", "account"}} from a "Remote-QA:" line, or null
 //   qa.mjs learnings check --key KEY [--body-file F]   require and validate .dev-factory/learnings.md (short, scoped; it goes into the PR body)
-//   qa.mjs promote check               only the Learned rules section of AGENTS.md files may differ from the base
+//   qa.mjs promote check               only the Learned rules section of existing AGENTS.md files or indexed docs/agents/ feature
+//                                       docs may differ from the base, and the repository's own docs check passes
+//   qa.mjs promote audit [--ref R]     {"stale": [...]} learned rules at R (default HEAD) whose named paths are all gone
 //   qa.mjs scrub --file F     fail when F holds emails, phone numbers, tokens or long identifiers
 //
 //   every command also accepts --worktree DIR; an agent run by a pass always passes it (several agents can be bound at once). Without it the cwd's run.json, then the one worktree a factory agent is bound to, then the git root decides which tree is read; with agents bound to two or more worktrees it stops and asks for --worktree
@@ -60,8 +63,8 @@ import { LEGACY_FILES, PROJECT_FILES, ensureProjectDir } from '../scripts/projec
 import { ProbeError, probe as sendProbe } from '../scripts/probe-lib.mjs';
 import { redactText } from '../scripts/scrub-lib.mjs';
 import { learningRequired, lintLearnings, parseLearnings } from '../scripts/learnings-lib.mjs';
-import { checkPromotion } from '../scripts/promote-lib.mjs';
-import { criteriaFrom, lintTicket, parseCriteria, parseRemoteQa } from '../scripts/ticket-lib.mjs';
+import { checkPromotion, isAgentsFile, isFeatureDoc, staleRules } from '../scripts/promote-lib.mjs';
+import { criteriaFrom, lintTicket, parseAreas, parseCriteria, parseRemoteQa } from '../scripts/ticket-lib.mjs';
 import { normaliseRef, parseBlockedBy } from '../scripts/sources/common.mjs';
 import { parseBase, validName } from '../scripts/worktree.mjs';
 import { scrubFindings } from '../scripts/scrub-lib.mjs';
@@ -1646,18 +1649,40 @@ export function learningsCheck({ root, key, bodyFile }) {
 	return { ok: true, required: !!required };
 }
 
-export function promoteCheck({ root, base = baseFor(root), cap = 15, patterns = [] }) {
+// The repository's own check of its agent docs: the docsCheck setting when it names a command, else the package.json "docs:check"
+// script when there is one; "off" runs nothing. It runs with PATH and HOME only, like report.command, and is read from the base
+// branch's package.json so the branch under check cannot choose the command.
+export function docsCheckCommand(root, setting, base) {
+	if (setting === 'off') return null;
+	if (typeof setting === 'string' && setting) return setting;
+	let pkg;
+	try {
+		pkg = JSON.parse(git(root, 'show', `${base}:package.json`));
+	} catch {
+		return null;
+	}
+	return typeof pkg?.scripts?.['docs:check'] === 'string' ? 'npm run --silent docs:check' : null;
+}
+
+export function promoteCheck({ root, base = baseFor(root), cap = 15, keys = true, docsCheck = null, patterns = [] }) {
 	const names = git(root, 'diff', '--name-only', '--no-renames', `${base}...HEAD`).split('\n').filter(Boolean);
 	const files = names.map((p) => {
 		let before = '';
+		let isNew = false;
 		try {
 			before = git(root, 'show', `${base}:${p}`);
 		} catch {
-			/* a new file */
+			isNew = true;
 		}
-		return { path: p, before, after: fs.existsSync(path.join(root, p)) ? fs.readFileSync(path.join(root, p), 'utf8') : '' };
+		return { path: p, before, isNew, after: fs.existsSync(path.join(root, p)) ? fs.readFileSync(path.join(root, p), 'utf8') : '' };
 	});
-	const problems = checkPromotion(files, { cap });
+	// the index a feature doc must be named in: every AGENTS.md as the branch has it
+	const indexText = git(root, 'ls-files')
+		.split('\n')
+		.filter((p) => isAgentsFile(p))
+		.map((p) => fs.readFileSync(path.join(root, p), 'utf8'))
+		.join('\n');
+	const problems = checkPromotion(files, { cap, keys, indexText });
 	// a promoted rule is read by every later run and by whoever reads the repository: the lines it adds are scrubbed like a PR body
 	for (const f of files) {
 		const had = new Set(f.before.split('\n'));
@@ -1667,8 +1692,33 @@ export function promoteCheck({ root, base = baseFor(root), cap = 15, patterns = 
 			.join('\n');
 		for (const x of scrubFindings(added, patterns).slice(0, 10)) problems.push(`${f.path}: an added line holds a ${x.rule} (${x.sample})`);
 	}
+	// a repository that checks its own docs (budgets, banned task keys) fails its CI on a promotion that breaks them: run it here first
+	const command = problems.length ? null : docsCheckCommand(root, docsCheck, base);
+	if (command) {
+		const r = spawnSync('sh', ['-c', command], {
+			cwd: root,
+			encoding: 'utf8',
+			timeout: 300_000,
+			env: { PATH: process.env.PATH, HOME: process.env.HOME },
+		});
+		if (r.status !== 0) {
+			const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split('\n').slice(-15).join('\n');
+			problems.push(`the repository's docs check (${command}) failed${r.error ? `: ${r.error.message}` : ''}:\n${out}`);
+		}
+	}
 	if (problems.length) throw new QaError(`promote check failed: ${problems.join('; ')}`);
-	return { ok: true, files: names.length };
+	return { ok: true, files: names.length, docsCheck: command };
+}
+
+// Learned rules whose named paths the repository at ref no longer has; read from git so it works on any ref without a checkout.
+export function promoteAudit({ root, ref = 'HEAD' }) {
+	const tracked = git(root, 'ls-tree', '-r', '--name-only', ref).split('\n').filter(Boolean);
+	const files = new Set(tracked);
+	const dirs = new Set();
+	for (const f of tracked) for (let i = f.indexOf('/'); i !== -1; i = f.indexOf('/', i + 1)) dirs.add(f.slice(0, i));
+	const docs = tracked.filter((p) => isAgentsFile(p) || isFeatureDoc(p)).map((p) => ({ path: p, text: git(root, 'show', `${ref}:${p}`) }));
+	const stale = staleRules(docs, (p) => files.has(p) || dirs.has(p));
+	return { ref, docs: docs.length, stale };
 }
 
 export function scrubFile({ file, patterns = [] }) {
@@ -1906,8 +1956,21 @@ async function main() {
 				result = learningsCheck({ root, key: a.key, bodyFile: a['body-file'] });
 				break;
 			case 'promote':
-				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs promote check');
-				result = promoteCheck({ root, cap: cfg().improvement?.agentsRuleCap ?? 15, patterns: scrubPatterns() });
+				if (a._[0] === 'audit') {
+					result = promoteAudit({ root, ref: a.ref ?? 'HEAD' });
+					break;
+				}
+				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs promote check|audit [--ref R]');
+				{
+					const imp = cfg().improvement ?? {};
+					result = promoteCheck({
+						root,
+						cap: imp.agentsRuleCap ?? 15,
+						keys: imp.ruleKeys !== false,
+						docsCheck: imp.docsCheck ?? null,
+						patterns: scrubPatterns(),
+					});
+				}
 				break;
 			case 'review': {
 				const specialistAxes = cfg().review?.specialistAxes;
@@ -1973,6 +2036,10 @@ async function main() {
 							followup: `a person confirms or corrects it and removes the ${label} label`,
 						})),
 					};
+					break;
+				}
+				if (a._[0] === 'areas' && a.file) {
+					result = { areas: parseAreas(fs.readFileSync(a.file, 'utf8')) };
 					break;
 				}
 				if (a._[0] === 'remote' && a.file) {

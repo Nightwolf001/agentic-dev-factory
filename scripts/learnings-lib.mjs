@@ -57,6 +57,13 @@ export function learningRequired({ debugRounds = 0, reviewCounts = [] }) {
 const KEY_RE = /\[([A-Za-z]+-\d+)\]\s*$/;
 
 // prs: [{ title, body, mergedAt, comments: [{body}] }] from `gh pr list --state merged --json ...`
+// The machine's learnings index is rebuilt from merged PR bodies when it is missing or older than `hours`: a cloud run starts with
+// an empty ~/.dev-factory, and the PR bodies are the one copy of the learnings that every machine can read.
+export const indexIsStale = ({ exists, mtimeMs = 0, now = Date.now(), hours = 24 }) => !exists || now - mtimeMs > hours * 3_600_000;
+
+// Rows for the index from PR entries, in the shape run-record.mjs learnings writes.
+export const indexRows = (entries) => entries.map((e) => ({ at: e.at, key: e.key, scope: e.scope, text: e.text }));
+
 export function entriesFromPrs(prs) {
 	const out = [];
 	for (const pr of prs) {

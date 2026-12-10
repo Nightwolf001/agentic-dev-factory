@@ -285,7 +285,9 @@
 		"maxPrsPerScan": 2,
 		"minEvidence": 2,
 		"maxPromotionsPerScan": 3,
-		"agentsRuleCap": 15
+		"agentsRuleCap": 15,
+		"ruleKeys": true,
+		"docsCheck": null
 	},
 	"repoSkills": {
 		"implement": [],
