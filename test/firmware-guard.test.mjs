@@ -214,3 +214,18 @@ test('classify and enablesSecurity read the forms they are given', () => {
 	assert.equal(enablesSecurity(null), false);
 	assert.ok(EFUSE_WHY.includes('G8') && FLASH_WHY.includes('lock') && SECURE_WHY.includes('G8'));
 });
+
+test('the fw capture a builder is told to run passes the guard; a real write to run state does not', () => {
+	const fw = { role: 'builder', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const exec = 'docker compose -f /work/fw/.dev-factory/compose.fw.yml -p df-fw-3 exec -T fw /opt/esp/entrypoint.sh';
+	allowed(
+		`${exec} bash -c 'mkdir -p .dev-factory/fw && timeout 600 pytest test/pytest_boot.py --target qemu -s --junitxml=.dev-factory/fw/boot.xml 2>&1 | tee .dev-factory/fw/boot.log; exit \${PIPESTATUS[0]}'`,
+		fw,
+	);
+	allowed(`${exec} idf.py build 2>&1 | tee .dev-factory/fw/build.log`, fw);
+	// the compose file itself, and the protected QA records, stay out of reach
+	denied(`${exec} cat /etc/hosts > /work/fw/.dev-factory/compose.fw.yml`, fw);
+	denied(`${exec} bash -c 'pytest x --target qemu | tee .dev-factory/qa/boot.log'`, fw);
+	denied(`cp x.yml .dev-factory/compose.fw.yml`, fw);
+	denied(`${exec} idf.py flash`, fw, 'flasher');
+});

@@ -72,7 +72,7 @@ test('every example passes the QA profile reader and holds cases of the kinds it
 		service: ['api', 'worker'],
 		compose: ['ui', 'api'],
 		monorepo: ['ui', 'api'],
-		firmware: ['worker'],
+		firmware: ['fw'],
 	};
 	for (const s of STACKS) {
 		const root = path.join(EXAMPLES, s);
@@ -80,9 +80,9 @@ test('every example passes the QA profile reader and holds cases of the kinds it
 		const profiles = [...text.matchAll(/^([a-z]+):\s*$/gm)].map((m) => m[1]);
 		assert.ok(profiles.length > 0, `${s}: qa.yaml names a profile`);
 		for (const p of profiles) {
-			assert.ok(['web', 'mobile', 'service'].includes(p), `${s}: ${p} is a profile qa.mjs knows`);
+			assert.ok(['web', 'mobile', 'service', 'firmware'].includes(p), `${s}: ${p} is a profile qa.mjs knows`);
 			assert.ok(noBehaviourGlobsFor(root, p).length > 0, `${s}: ${p} has noBehaviourGlobs`);
-			if (p !== 'service') assert.ok(uiGlobsFor(root, p).length > 0, `${s}: ${p} has uiGlobs`);
+			if (!['service', 'firmware'].includes(p)) assert.ok(uiGlobsFor(root, p).length > 0, `${s}: ${p} has uiGlobs`);
 		}
 		const keys = fs.readdirSync(path.join(root, '.devfactory/qa/cases'));
 		assert.equal(keys.length, 1, `${s}: one task's cases`);

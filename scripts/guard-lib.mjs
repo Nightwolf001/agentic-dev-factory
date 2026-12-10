@@ -1429,10 +1429,15 @@ function denyMachinePaths(seg, inv, ctx, st) {
 	// the message of a commit or of PR text is prose, not a path
 	const words = writesText(cmd, args) ? stripMessages(cmd, tokens, raw) : raw;
 	let prev = '';
+	const composeCmd = cmd === 'docker' || cmd === 'docker-compose';
 	for (const tok of words) {
 		// a bare word is a file name for a command that changes the files it is given, and after a redirection
 		const bareOk = writer || tok.includes('>') || /^\d*>>?&?$/.test(prev);
+		// docker compose -f <run state>/compose.(override|fw).yml reads the file the environment wrote (see COMPOSE_FILE_READ)
+		const composeRead =
+			composeCmd && /(^|\/)\.dev-factory\/compose\.(override|fw)\.yml['"]?$/.test(tok) && (/^(-f|--file)$/.test(prev) || /^--file=/.test(tok));
 		prev = tok;
+		if (composeRead) continue;
 		for (const c of candidates(tok, st.vars)) {
 			if (!(c.includes('/') || c.startsWith('.') || c.startsWith('~') || bareOk || /[*?[]/.test(c) || /dev-factory/i.test(c))) continue;
 			const abs = resolveWord(c, st.cwd);
@@ -2100,8 +2105,11 @@ function judge(command, ctx) {
 		}
 		// the message of a commit or of PR text is prose: a path named in it is not a path the command touches
 		const pathText = writesText(cmd, args) ? stripMessages(cmd, tokens).join(' ') : seg;
-		const touchesProtected = PROTECTED_BASH.test(pathText);
-		if (touchesProtected && WRITE_LIKE.test(pathText) && !qaBin('').test(seg)) {
+		// docker compose -f <run state>/compose.(override|fw).yml only reads the file the environment wrote: the recorded exec of every
+		// container command names it, so a capture piped to tee in that container is not a write to it. Any other mention still counts.
+		const scanText = cmd === 'docker' || cmd === 'docker-compose' ? pathText.replace(COMPOSE_FILE_READ, '$1') : pathText;
+		const touchesProtected = PROTECTED_BASH.test(scanText);
+		if (touchesProtected && WRITE_LIKE.test(scanText) && !qaBin('').test(seg)) {
 			return deny('factory files and run state are changed only through qa.mjs and the scheduler');
 		}
 		if (ctx.role === 'promoter' && WRITE_LIKE.test(seg) && !/^(git|gh|node)\s/.test(seg) && !SENTINEL_SHELL.test(seg)) {
@@ -2162,6 +2170,7 @@ const HOST_FIRMWARE = /^(idf\.py\b|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(py
 // Shell writes to the factory directory (its own QA cases aside), run state, evidence and review records, hook wiring and husky are refused.
 const PROTECTED_BASH =
 	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.(override|fw)\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
+const COMPOSE_FILE_READ = /(^|\s)(?:-f|--file)(?:\s+|=)["']?[^\s"']*\.dev-factory\/compose\.(?:override|fw)\.yml["']?(?=\s|$)/g;
 const WRITE_LIKE = /(^|[^2&0-9])>{1,2}\s*[^&\s]|\btee\b|\b(cp|mv|rm|ln|truncate|dd|install)\b|\bsed\s+-i|\bperl\s+-i/;
 
 const FORBIDDEN = new RegExp(['co[-_ ]?' + 'work', 'co[-_ ]?' + 'lab', 'night[-_ ]?' + 'shift', 'day[-_ ]?' + 'shift'].join('|'), 'i');

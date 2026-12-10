@@ -1,7 +1,14 @@
-# QA profile of ESP32 firmware with no screen of its own. A case is a job the firmware does and what its serial log shows
-# (`<slug>.worker.md`).
-service:
-  runner: probe
+# QA profile of ESP32 firmware. A case is `<slug>.fw.md`: what to run with pytest-embedded in the fw container and the serial lines
+# it must (Expect) and must not (Fail) print; the evidence is that serial log and the JUnit XML of the run.
+firmware:
+  runner: pytest-embedded
+  firmwareGlobs:
+    - "firmware/**"
+    - "components/**"
+    - "main/**"
+    - "**/sdkconfig*"
+    - "**/platformio.ini"
+    - "**/partitions.csv"
   noBehaviourGlobs:
     - "**/*.md"
     - "docs/**"

@@ -160,7 +160,7 @@ export function diffDigest({ root, base, head = 'HEAD', hunkFiles = 3, hunkLines
 }
 
 // The text of the summary a person reads on the ticket: the verdict, what each case showed, the diff, and short excerpts of the text
-// evidence (probe answers, worker output, log tails; they were redacted when they were kept, and are again here).
+// evidence (probe answers, worker output, log tails, serial logs and JUnit reports; they were redacted when they were kept, and are again here).
 export function summaryText({ root, run, listing, digest, secrets = [], patterns = [], excerptChars = 400 }) {
 	const m = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'qa', `run-${run}.json`), 'utf8'));
 	const out = [`QA run ${run} for ${m.key}: ${m.verdict}`, `head ${m.head}`];
@@ -176,7 +176,7 @@ export function summaryText({ root, run, listing, digest, secrets = [], patterns
 	if (digest?.stat) out.push('', 'Change', digest.stat);
 	if (digest?.hunks) out.push('', 'Key hunks', digest.hunks);
 	if (digest?.note) out.push('', digest.note);
-	const texts = listing.attach.filter((a) => ['probe', 'worker', 'log'].includes(a.type));
+	const texts = listing.attach.filter((a) => ['probe', 'worker', 'log', 'serial', 'junit'].includes(a.type));
 	if (texts.length) {
 		out.push('', 'Excerpts');
 		for (const t of texts)

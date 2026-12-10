@@ -3,16 +3,18 @@
 // thing that turns that walk into a verdict, and it refuses anything that is not fresh evidence
 // for this run at this commit.
 //
-//   qa.mjs start   --key KEY --profile web|mobile|service   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts,
+//   qa.mjs start   --key KEY --profile web|mobile|service|firmware   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts,
 //                                                        or once one failure (same case, same normalised assertion) is in 3 runs
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
+//                  [--serial FILE [--exit-code N]] [--junit FILE]   a fw case: the serial log judged against its Expect and Fail lines
+//                  and the crash signatures (exit 124 or 42 is a timeout), and the JUnit XML pytest-embedded wrote
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
 //   qa.mjs bench   --run N   with qa.bench on: time each probe and case of the run against the same steps at the merge base
 //                            (a run there, in this worktree); a step over qa.benchThreshold and 200 ms slower is a regression,
 //                            shown in the QA report, never a failure. `done` does it itself when qa.bench is on
 //   qa.mjs retries --key KEY [--since ISO]   {pass, total}: failed runs since the pass start (run.json passStartedAt, else startedAt) and in all
-//   qa.mjs mark-na --key KEY --profile web|mobile|service --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
+//   qa.mjs mark-na --key KEY --profile web|mobile|service|firmware --reason TEXT   only when every changed file is documentation, a test or a formatting rule (noBehaviourGlobs)
 //   qa.mjs verify  --head SHA (--key KEY | --run N) [--require-review true]   --key finds the run made at that head, or the not-applicable record
 //          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
@@ -74,6 +76,7 @@ import { scrubFindings } from '../scripts/scrub-lib.mjs';
 import { workRoot } from '../scripts/run-context.mjs';
 import { stateDir as machineStateDir } from '../scripts/state-env.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
+import { junitResults } from '../scripts/coverage-lib.mjs';
 
 export const MIN_ASSERTION_CHARS = 8;
 export const MIN_IMAGE_BYTES = 1024;
@@ -190,12 +193,14 @@ function loadRun(root, run) {
 export const CASES_DIR = path.normalize(PROJECT_FILES.cases);
 export const LEGACY_CASES_DIR = path.normalize(LEGACY_FILES.cases);
 
-// What kind of case a file is: a screen walked in a browser or on a device (ui), a request and its answer (api), or a job and
-// what it did (worker). A pass needs evidence of its own kind: an image, a probe or the worker's output.
-export const CASE_KINDS = ['ui', 'api', 'worker'];
+// What kind of case a file is: a screen walked in a browser or on a device (ui), a request and its answer (api), a job and
+// what it did (worker), or firmware run in the toolchain container and what its serial log and tests showed (fw). A pass needs
+// evidence of its own kind: an image, a probe, the worker's output, or a serial log or JUnit report.
+export const CASE_KINDS = ['ui', 'api', 'worker', 'fw'];
 const CASE_FILE = [
 	['api', /\.api\.md$/],
 	['worker', /\.worker\.md$/],
+	['fw', /\.fw\.md$/],
 	['ui', /\.(ya?ml|spec\.ts)$/],
 ];
 
@@ -385,6 +390,9 @@ export function fixBudget(value, warn = (m) => process.stderr.write(m)) {
 // block for a person, so a ticket QA keeps failing cannot spend the whole pass.
 export function start({ root, key, profile, maxFixAttempts = null }) {
 	if (!key || !profile) throw new QaError('start needs --key and --profile');
+	const profiles = knownProfiles(root);
+	if (!profiles.includes(profile))
+		throw new QaError(`profile ${profile} is not in the QA profiles (${profiles.join(', ')}); a repository adds one in its .devfactory/qa.yaml`);
 	if (maxFixAttempts != null) {
 		const failed = failedRunCount(root, key);
 		if (failed > maxFixAttempts)
@@ -439,13 +447,97 @@ const isVideo = (buf) =>
 export const MAX_LOG_BYTES = 8 * 1024;
 export const MIN_WORKER_EVIDENCE_CHARS = 32;
 // evidence a pass can rest on, by type; a video or a log only supports one
-export const PASSING_EVIDENCE = ['image', 'probe', 'worker'];
-// ...and which of them a case of each kind can rest on: a screen is shown by a picture, a request by its answer, a job by its output
-const PROOF_FOR = { ui: ['image'], api: ['image', 'probe'], worker: ['image', 'worker'] };
+export const PASSING_EVIDENCE = ['image', 'probe', 'worker', 'serial', 'junit'];
+// ...and which of them a case of each kind can rest on: a screen is shown by a picture, a request by its answer, a job by its
+// output, firmware by what it printed on its serial port or by the tests that ran on it (a picture of a terminal shows neither)
+const PROOF_FOR = { ui: ['image'], api: ['image', 'probe'], worker: ['image', 'worker'], fw: ['serial', 'junit'] };
+
+// ---- Firmware: serial logs and JUnit reports ----
+// A change to these files changes what runs on the device, so a worker case (any text file, a build log included) cannot stand in
+// for running it: worker evidence and worker passes are refused while the diff touches one. The firmware profile's firmwareGlobs
+// (or the active profile's own) replace the list; a profiles file that names none keeps this one, so leaving the setting out of a
+// repository's qa.yaml never opens the gap.
+export const FIRMWARE_GLOBS = ['firmware/**', '**/sdkconfig*', '**/platformio.ini', '**/partitions.csv'];
+// What a crashed or crash-looping ESP32 prints. Each fails a serial log whatever the case expects: a panic (Guru Meditation, with
+// its Backtrace), a failed assert or abort, a halted CPU, and more than one boot banner, which is the chip resetting again (one
+// `rst:0x1 (POWERON_RESET)` line is the normal first boot).
+export const CRASH_SIGNATURES = [
+	['Guru Meditation', /Guru Meditation/],
+	['abort()', /\babort\(\)/],
+	['Backtrace', /\bBacktrace\b/],
+	['CPU halted', /CPU halted/],
+];
+const RESET_LINE = /\brst:0x[0-9a-f]+/i;
+// The exit status of the capture that means it ran out of time rather than failed: 124 from timeout(1), 42 from wokwi-cli. A
+// transcript holding pytest-embedded's expect timeout means the same.
+export const TIMEOUT_EXIT_CODES = { 124: 'timeout', 42: 'wokwi-cli' };
+const TIMEOUT_TEXT = /pexpect\.exceptions\.TIMEOUT/;
+export const MAX_SERIAL_READ_BYTES = 16 * 1024 * 1024;
+export const MAX_SERIAL_KEEP_BYTES = 32 * 1024;
+export const MAX_JUNIT_BYTES = 1024 * 1024;
+
+// The lines a fw case names under `## Expect` (each must appear in the serial log) and `## Fail` (none may), one per list item,
+// matched as a literal piece of a line; backticks around an item are taken off.
+export function fwCaseLines(text) {
+	const out = { expect: [], fail: [] };
+	let into = null;
+	for (const line of String(text).split('\n')) {
+		const h = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+		if (h) {
+			const t = h[1].toLowerCase();
+			into = t === 'expect' ? 'expect' : t === 'fail' ? 'fail' : null;
+			continue;
+		}
+		const item = into && /^\s*[-*]\s+(.+?)\s*$/.exec(line);
+		if (!item) continue;
+		const v = item[1].replace(/^`(.+)`$/, '$1');
+		if (v.trim()) out[into].push(v);
+	}
+	return out;
+}
+
+// The verdict of one serial log: pass, fail or timeout, with the reasons. A crash or a forbidden line fails it even when the capture
+// also ran out of time (it is the more precise answer); a timeout is never a pass; an expected line that is missing fails it.
+export function serialVerdict(text, { expect = [], fail = [], exitCode = null } = {}) {
+	const lines = String(text).split(/\r?\n/);
+	const reasons = [];
+	const crashes = [];
+	for (const [name, re] of CRASH_SIGNATURES) {
+		const hit = lines.find((l) => re.test(l));
+		if (hit) crashes.push({ signature: name, line: hit.trim().slice(0, 200) });
+	}
+	const resets = lines.filter((l) => RESET_LINE.test(l));
+	if (resets.length > 1)
+		crashes.push({ signature: 'repeated rst:', line: `${resets.length} boot lines, the last: ${resets.at(-1).trim().slice(0, 160)}` });
+	for (const c of crashes) reasons.push(`crash signature ${c.signature}: ${c.line}`);
+	const forbidden = fail.filter((f) => lines.some((l) => l.includes(f)));
+	for (const f of forbidden) reasons.push(`forbidden line seen: ${f}`);
+	const missing = expect.filter((e) => !lines.some((l) => l.includes(e)));
+	const timedOut = (exitCode != null && Object.hasOwn(TIMEOUT_EXIT_CODES, String(exitCode))) || lines.some((l) => TIMEOUT_TEXT.test(l));
+	let verdict = 'pass';
+	if (reasons.length) verdict = 'fail';
+	else if (timedOut) {
+		verdict = 'timeout';
+		reasons.push(
+			exitCode != null && Object.hasOwn(TIMEOUT_EXIT_CODES, String(exitCode))
+				? `the capture ran out of time (exit ${exitCode}, ${TIMEOUT_EXIT_CODES[exitCode]})`
+				: 'the capture ran out of time (pytest-embedded expect timeout)',
+		);
+	}
+	if (missing.length) {
+		if (verdict === 'pass') verdict = 'fail';
+		for (const e of missing) reasons.push(`expected line missing: ${e}`);
+	}
+	if (verdict === 'pass' && exitCode != null && Number(exitCode) !== 0) {
+		verdict = 'fail';
+		reasons.push(`the capture exited ${exitCode}`);
+	}
+	return { verdict, reasons, crashes, missing, forbidden, resets: resets.length };
+}
 
 // The newest part of a log, whole lines only, with personal data and secrets replaced. Redacted first (over the newest 64 KB,
 // which is bounded work) and cut after, so the file kept is never longer than the cap whatever the replacements did to the length.
-function logTail(text, patterns, secrets) {
+function logTail(text, patterns, secrets, cap = MAX_LOG_BYTES) {
 	const bytes = (t) => Buffer.byteLength(t);
 	let t =
 		bytes(text) > 64 * 1024
@@ -456,8 +548,8 @@ function logTail(text, patterns, secrets) {
 	t = t.slice(t === text ? 0 : t.indexOf('\n') + 1);
 	const red = redactText(t, { extraPatterns: patterns, secrets });
 	let out = red.text;
-	if (bytes(out) > MAX_LOG_BYTES) {
-		out = Buffer.from(out).subarray(-MAX_LOG_BYTES).toString('utf8');
+	if (bytes(out) > cap) {
+		out = Buffer.from(out).subarray(-cap).toString('utf8');
 		out = out.slice(out.indexOf('\n') + 1); // the first line is cut in the middle
 	}
 	return { text: out, redactions: red.redactions };
@@ -510,6 +602,75 @@ function registerText({ root, m, caseSlug, step, type, name, text, extra = {} })
 	return { case: caseSlug, step, type, file: rel, sha256: createHash('sha256').update(text).digest('hex'), bytes, ...extra };
 }
 
+// A file the walk captured must have been written during this run.
+function freshFile(m, file, what) {
+	if (!fs.existsSync(file)) throw new QaError(`${what} not found: ${file}`);
+	const st = fs.statSync(file);
+	if (st.mtimeMs < Date.parse(m.startedAt) - MTIME_TOLERANCE_MS) throw new QaError(`${what} predates this run; capture a fresh one`);
+	return st;
+}
+const notRegistered = (m, text, what) => {
+	const hash = createHash('sha256').update(text).digest('hex');
+	const dup = m.evidence.find((e) => e.sha256 === hash);
+	if (dup) throw new QaError(`${what} already registered for case ${dup.case}; capture what this case ran`);
+};
+
+// The serial log of a fw case, judged on the whole capture against the case's Expect and Fail lines and the crash signatures; the
+// newest MAX_SERIAL_KEEP_BYTES are kept, redacted, with the verdict and its reasons beside them in the manifest.
+function serialEvidence({ root, m, c, caseSlug, step, file, exitCode, patterns, secrets }) {
+	const st = freshFile(m, file, 'serial log');
+	if (st.size > MAX_SERIAL_READ_BYTES)
+		throw new QaError(`serial log is ${st.size} bytes; capture this case's run alone (at most ${MAX_SERIAL_READ_BYTES} bytes)`);
+	const text = fs.readFileSync(file, 'utf8');
+	if (!text.trim()) throw new QaError('serial log is empty; the capture recorded nothing');
+	const caseFile = path.join(root, m.casesDir ?? casesDirFor(root, m.key), m.key, `${caseSlug}.md`);
+	const lines = fwCaseLines(fs.existsSync(caseFile) ? fs.readFileSync(caseFile, 'utf8') : '');
+	if (!lines.expect.length)
+		throw new QaError(`case ${caseSlug} names no line under "## Expect"; a fw case lists at least one line its serial log must show`);
+	const v = serialVerdict(text, { ...lines, exitCode: exitCode == null ? null : Number(exitCode) });
+	const kept = logTail(text, patterns, secrets, MAX_SERIAL_KEEP_BYTES);
+	notRegistered(m, kept.text, 'serial log');
+	const red = (t) => redactText(t, { extraPatterns: patterns, secrets }).text;
+	return registerText({
+		root,
+		m,
+		caseSlug,
+		step,
+		type: 'serial',
+		name: `${caseSlug}-${step}.serial.txt`,
+		text: kept.text,
+		extra: {
+			ok: v.verdict === 'pass',
+			verdict: v.verdict,
+			reasons: v.reasons.map(red),
+			exitCode: exitCode == null ? null : Number(exitCode),
+			redactions: kept.redactions,
+		},
+	});
+}
+
+// The JUnit XML of a fw case's test run, judged by the same reader as coverage.results junit: a failure or an error fails it, and a
+// file that is empty, cut short or not a report is not evidence at all.
+function junitEvidence({ root, m, caseSlug, step, file, patterns, secrets }) {
+	const st = freshFile(m, file, 'JUnit report');
+	if (st.size > MAX_JUNIT_BYTES) throw new QaError(`JUnit report is ${st.size} bytes; at most ${MAX_JUNIT_BYTES} (this case's tests alone)`);
+	const text = fs.readFileSync(file, 'utf8');
+	const r = junitResults([{ file: path.basename(file), text }]);
+	if (!r.files[0]?.evidence) throw new QaError(`JUnit report is not evidence: ${r.note}`);
+	const kept = redactText(text, { extraPatterns: patterns, secrets });
+	notRegistered(m, kept.text, 'JUnit report');
+	return registerText({
+		root,
+		m,
+		caseSlug,
+		step,
+		type: 'junit',
+		name: `${caseSlug}-${step}.junit.xml`,
+		text: kept.text,
+		extra: { ok: r.passing, totals: r.totals, failing: r.failing, note: r.note, redactions: kept.redactions },
+	});
+}
+
 export function record({
 	root,
 	run,
@@ -521,9 +682,13 @@ export function record({
 	log,
 	kind,
 	evidenceFile,
+	serial,
+	exitCode = null,
+	junit,
 	step = 1,
 	secrets = [],
 	patterns = [],
+	base = baseFor(root),
 }) {
 	const m = openRun(root, run);
 	const c = m.cases.find((x) => x.slug === caseSlug);
@@ -538,6 +703,14 @@ export function record({
 	if ((kind === 'worker') !== !!evidenceFile) throw new QaError('worker evidence is --kind worker together with --evidence-file FILE');
 	if (evidenceFile && (c.kind ?? 'ui') !== 'worker')
 		throw new QaError(`case ${caseSlug} is a ${c.kind ?? 'ui'} case; worker evidence belongs to a .worker.md case`);
+	if ((serial || junit) && c.kind !== 'fw')
+		throw new QaError(`case ${caseSlug} is a ${c.kind ?? 'ui'} case; serial and JUnit evidence belong to a .fw.md case`);
+	if (exitCode != null && !serial) throw new QaError('--exit-code is the exit status of the command that captured --serial');
+	if (exitCode != null && !/^\d+$/.test(String(exitCode))) throw new QaError('--exit-code is a whole number');
+	if (evidenceFile || (status === 'pass' && c.kind === 'worker')) {
+		const fw = firmwareChanges(root, m.profile, base);
+		if (fw.length) throw new QaError(firmwareWhy(fw));
+	}
 
 	const added = [];
 	if (screenshot)
@@ -610,6 +783,8 @@ export function record({
 			}),
 		);
 	}
+	if (serial) added.push(serialEvidence({ root, m, c, caseSlug, step, file: serial, exitCode, patterns, secrets }));
+	if (junit) added.push(junitEvidence({ root, m, caseSlug, step, file: junit, patterns, secrets }));
 	m.evidence.push(...added);
 	if (status === 'pass') {
 		// an image, a probe or the worker's output; a video or a log alone shows that something ran, not what it did
@@ -619,6 +794,7 @@ export function record({
 				ui: 'screenshot',
 				api: 'screenshot or probe (qa.mjs probe)',
 				worker: 'screenshot or piece of worker evidence (--kind worker --evidence-file)',
+				fw: 'serial log (--serial) or JUnit report (--junit)',
 			}[c.kind ?? 'ui'];
 			throw new QaError(
 				`a pass needs at least one ${need} registered for this case in this run${added.some((e) => ['video', 'log'].includes(e.type)) ? '; a video or a log alone does not pass a case' : ''}`,
@@ -626,6 +802,20 @@ export function record({
 		}
 		if (!proof.some((e) => e.type !== 'probe' || e.ok))
 			throw new QaError('the probes for this case did not get the expected answer; a pass needs one that did');
+		// firmware that crashed or timed out once in this run did not pass, whatever another capture showed
+		const bad = proof.filter((e) => ['serial', 'junit'].includes(e.type) && !e.ok);
+		if (bad.length) {
+			// kept before refusing, so a crash stays on record for the run and a second, luckier capture cannot pass the case
+			writeJson(manifestPath(root, run), m);
+			throw new QaError(
+				`a fw case passes only when all its serial and JUnit evidence passed; ${bad
+					.map(
+						(e) =>
+							`${path.basename(e.file)}: ${e.type === 'serial' ? `${e.verdict}, ${(e.reasons ?? []).slice(0, 3).join('; ')}` : e.note ?? `${e.totals?.failures ?? 0} failed, ${e.totals?.errors ?? 0} errors`}`,
+					)
+					.join(' | ')}`,
+			);
+		}
 	}
 	c.status = status;
 	// one assertion per capture: a case walked in steps keeps what each step showed; `assertion` stays the newest for its readers
@@ -830,6 +1020,45 @@ export const noBehaviourGlobsFor = (root, profile) => {
 	const own = globListFor(profile, 'noBehaviourGlobs', root);
 	return own.length ? own : nonUiGlobsFor(root, profile);
 };
+// The files that make a change a firmware change: the active profile's firmwareGlobs, else the firmware profile's in the same
+// file, else FIRMWARE_GLOBS.
+export const firmwareGlobsFor = (root, profile) => {
+	for (const p of [profile, 'firmware']) {
+		const own = p ? globListFor(p, 'firmwareGlobs', root) : [];
+		if (own.length) return own;
+	}
+	return FIRMWARE_GLOBS;
+};
+// The changed files of the ticket that are firmware. When the base cannot be read, every tracked file is taken as changed, so a
+// firmware repository is still treated as one.
+export function firmwareChanges(root, profile, base = baseFor(root)) {
+	let files;
+	try {
+		files = git(root, 'diff', '--name-only', '--no-renames', `${base}...HEAD`);
+	} catch {
+		files = git(root, 'ls-files');
+	}
+	const globs = firmwareGlobsFor(root, profile).map(globToRegExp);
+	return files
+		.split('\n')
+		.filter(Boolean)
+		.filter((f) => globs.some((g) => g.test(f)));
+}
+const firmwareWhy = (files) =>
+	`the diff changes firmware (${files.slice(0, 3).join(', ')}${files.length > 3 ? `, and ${files.length - 3} more` : ''}), so worker evidence does not count for any case: a build log shows it compiled, not that it ran. Write a .fw.md case and record the serial log (--serial) or the JUnit report (--junit) of pytest-embedded run in the fw container`;
+
+// The profile names a run may use: those in the repository's own profiles file and the plugin's, so a repository's qa.yaml can
+// add one and the shipped ones stay usable beside it.
+export function knownProfiles(root) {
+	const names = (file) => {
+		try {
+			return [...fs.readFileSync(file, 'utf8').matchAll(/^([A-Za-z][\w-]*):\s*$/gm)].map((m) => m[1]);
+		} catch {
+			return [];
+		}
+	};
+	return [...new Set([...names(profilesFile(root)), ...names(profilesFile(null))])];
+}
 export const MIN_NA_REASON_CHARS = 8;
 
 export { globToRegExp };
@@ -1926,6 +2155,9 @@ async function main() {
 					log: a.log,
 					kind: a.kind,
 					evidenceFile: a['evidence-file'],
+					serial: a.serial,
+					exitCode: a['exit-code'] ?? null,
+					junit: a.junit,
 					step: num(a.step) ?? 1,
 					patterns: scrubPatterns(),
 					secrets: qaSecrets(root),
