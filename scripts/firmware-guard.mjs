@@ -1,0 +1,220 @@
+// Firmware rules for the shell guard. Some ESP32 operations cannot be undone: an eFuse burn, a signing key made or used by an agent,
+// a board flashed with Secure Boot or Flash Encryption switched on. They are refused here, in the guard every command of a run
+// passes through, so that no role, budget or `blocked.agentDecides` can wait them out. A person runs them, outside a run.
+//
+// Flashing and erasing a board is allowed only to the flasher role while it holds that board's lock (ctx.boardLock): a board is one
+// physical thing that two runs cannot share, and an upload port written in a project file would flash whatever sits on it.
+// A serial monitor never ends on its own, so one without a `timeout` wrapper is refused.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const base = (t) => String(t ?? '').replace(/^\\/, '').replace(/^.*\//, '');
+const tool = (t) => base(t).toLowerCase().replace(/\.py$/, '');
+
+// The human gates the refusals name, so the message says who runs the command instead.
+export const EFUSE_WHY =
+	'eFuse burns and read/write protection cannot be undone; provisioning a board (eFuses, Secure Boot, Flash Encryption) is a person\'s step (human gate G8), never a run\'s';
+export const SIGNING_WHY =
+	'signing keys are made and used only by a person, outside any run (human gate G8: production signing); a run never generates or signs with a key';
+export const FLASH_WHY =
+	'flashing or erasing a board is the flasher\'s alone, while it holds that board\'s lock; a board is one physical device that no two runs share, and an upload port in a project file would flash whatever is plugged in';
+export const SECURE_WHY =
+	'this build enables Secure Boot or Flash Encryption: flashing it to a board burns eFuses that cannot be undone, so it is a person\'s step (human gate G8)';
+export const MONITOR_WHY =
+	'a serial monitor never ends on its own; wrap it in a timeout (timeout 30 idf.py monitor) so the run is not stuck';
+
+const IDF_FLASH = new Set([
+	'flash',
+	'app-flash',
+	'bootloader-flash',
+	'partition-table-flash',
+	'encrypted-flash',
+	'encrypted-app-flash',
+	'erase-flash',
+	'erase-otadata',
+	'dfu-flash',
+].flatMap((a) => [a, a.replace(/-/g, '_')]));
+const IDF_EFUSE = /^efuse[-_](burn|burn[-_]key|read[-_]protect|write[-_]protect)$/;
+const IDF_SIGN = /^secure[-_](generate|sign)/;
+const ESPEFUSE_DENY = /^(burn|write[-_]protect|read[-_]protect|execute[-_]scripts|set[-_]flash[-_]voltage)/;
+const ESPSECURE_DENY = /^(sign|generate)/;
+const ESPTOOL_FLASH = /^(write[-_]flash|erase[-_]flash|erase[-_]region)$/;
+const PIO_FLASH_TARGET = /^(upload\w*|erase\w*|program\w*)$/;
+const PIO_HOST_ENV = /native|host|linux|desktop/i;
+const PYTHON = /^python[\d.]*$|^pypy[\d.]*$/;
+
+// The program a segment really runs past `python -m x`, `python path/x.py`, `uv run x` and `pio pkg exec -- x`, and its words.
+function program(cmd, args) {
+	let c = tool(cmd);
+	let a = args;
+	for (let i = 0; i < 4; i++) {
+		if (PYTHON.test(c)) {
+			const j = a.findIndex((w) => !w.startsWith('-'));
+			if (a[0] === '-m' && a[1]) [c, a] = [tool(a[1]), a.slice(2)];
+			else if (j >= 0 && /\.py$/i.test(a[j])) [c, a] = [tool(a[j]), a.slice(j + 1)];
+			else break;
+		} else if ((c === 'uv' || c === 'pipx' || c === 'uvx') && (a[0] === 'run' || c === 'uvx')) {
+			const rest = c === 'uvx' ? a : a.slice(1);
+			const j = rest.findIndex((w) => !w.startsWith('-'));
+			if (j < 0) break;
+			[c, a] = [tool(rest[j]), rest.slice(j + 1)];
+		} else if ((c === 'pio' || c === 'platformio') && a[0] === 'pkg' && a[1] === 'exec' && a.includes('--')) {
+			const rest = a.slice(a.indexOf('--') + 1);
+			[c, a] = [tool(rest[0]), rest.slice(1)];
+		} else break;
+	}
+	return { prog: c, words: a };
+}
+
+// The value of an option written as `-x v`, `--long v` or `--long=v`.
+function optionValue(words, names) {
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		for (const n of names) {
+			if (w === n && i + 1 < words.length) return words[i + 1];
+			if (n.startsWith('--') && w.startsWith(n + '=')) return w.slice(n.length + 1);
+			if (!n.startsWith('--') && w.startsWith(n) && w.length > n.length) return w.slice(n.length);
+		}
+	}
+	return null;
+}
+
+const readText = (p) => {
+	try {
+		return fs.readFileSync(p, 'utf8');
+	} catch {
+		return null;
+	}
+};
+const SECURE_KEYS = ['SECURE_BOOT', 'SECURE_FLASH_ENC_ENABLED'];
+// Whether an sdkconfig (text) or sdkconfig.json enables Secure Boot or Flash Encryption.
+export function enablesSecurity(text) {
+	if (typeof text !== 'string') return false;
+	if (SECURE_KEYS.some((k) => new RegExp(`^\\s*CONFIG_${k}\\s*=\\s*y\\s*$`, 'm').test(text))) return true;
+	try {
+		const json = JSON.parse(text);
+		return SECURE_KEYS.some((k) => json?.[k] === true);
+	} catch {
+		return false;
+	}
+}
+// The build configurations a flash from this project would use: the project's sdkconfig (and a pio env's sdkconfig.<env>) and the
+// build folder's config/sdkconfig.json.
+function projectConfigs(dir, buildDir) {
+	const out = [path.join(dir, 'sdkconfig'), path.join(dir, buildDir || 'build', 'config', 'sdkconfig.json')];
+	try {
+		for (const f of fs.readdirSync(dir)) if (/^sdkconfig\.(?!defaults|old|ci)/.test(f)) out.push(path.join(dir, f));
+	} catch {
+		/* no folder: nothing more to read */
+	}
+	try {
+		const pioBuild = path.join(dir, '.pio', 'build');
+		for (const env of fs.readdirSync(pioBuild)) out.push(path.join(pioBuild, env, 'config', 'sdkconfig.json'));
+	} catch {
+		/* not a PlatformIO project */
+	}
+	return out;
+}
+// For an image flashed by esptool: the configurations in its folder and up to three folders above it.
+function imageConfigs(image) {
+	const out = [];
+	let dir = path.dirname(image);
+	for (let i = 0; i < 4; i++) {
+		out.push(path.join(dir, 'config', 'sdkconfig.json'), path.join(dir, 'sdkconfig'));
+		const up = path.dirname(dir);
+		if (up === dir) break;
+		dir = up;
+	}
+	return out;
+}
+
+// -> { kind: 'efuse'|'sign'|'flash'|'monitor', configs: [paths] } for a firmware command that is gated, else null.
+export function classify(cmd, args, cwd = process.cwd()) {
+	const { prog, words } = program(cmd, args);
+	const at = (p) => path.resolve(cwd, p);
+	if (prog === 'espefuse') {
+		const sub = words.find((w) => !w.startsWith('-') && ESPEFUSE_DENY.test(w));
+		return sub ? { kind: 'efuse' } : null;
+	}
+	if (prog === 'espsecure') {
+		const sub = words.find((w) => !w.startsWith('-'));
+		return sub && ESPSECURE_DENY.test(sub) ? { kind: 'sign' } : null;
+	}
+	if (prog === 'esptool') {
+		const i = words.findIndex((w) => ESPTOOL_FLASH.test(w));
+		if (i < 0) return null;
+		// write_flash <addr> <file> ...: every word after the sub-command that is not an option or an address is an image
+		const images = words.slice(i + 1).filter((w) => !w.startsWith('-') && !/^(0x[0-9a-f]+|\d+)$/i.test(w));
+		return { kind: 'flash', configs: images.flatMap((f) => imageConfigs(at(f))) };
+	}
+	if (prog === 'idf') {
+		const actions = words.filter((w) => !w.startsWith('-'));
+		if (actions.some((a) => IDF_EFUSE.test(a))) return { kind: 'efuse' };
+		if (actions.some((a) => IDF_SIGN.test(a))) return { kind: 'sign' };
+		// qemu runs an emulator: its flash image is a file, and its monitor blocks like a board's
+		const emulated = actions.includes('qemu');
+		if (!emulated && actions.some((a) => IDF_FLASH.has(a))) {
+			const dir = at(optionValue(words, ['-C', '--project-dir']) ?? '.');
+			const build = optionValue(words, ['-B', '--build-dir']);
+			return { kind: 'flash', configs: projectConfigs(dir, build) };
+		}
+		if (actions.includes('monitor')) return { kind: 'monitor' };
+		return null;
+	}
+	if (prog === 'pio' || prog === 'platformio') {
+		const dir = at(optionValue(words, ['-d', '--project-dir']) ?? '.');
+		if (words[0] === 'device' && words[1] === 'monitor') return { kind: 'monitor' };
+		if (words[0] === 'run') {
+			const targets = [];
+			for (let i = 1; i < words.length; i++) {
+				if ((words[i] === '-t' || words[i] === '--target') && words[i + 1]) targets.push(words[++i]);
+				else if (words[i].startsWith('--target=')) targets.push(words[i].slice(9));
+				else if (/^-t\S/.test(words[i])) targets.push(words[i].slice(2));
+			}
+			if (targets.some((t) => PIO_FLASH_TARGET.test(t)) || words.some((w) => w === '--upload-port' || w.startsWith('--upload-port=')))
+				return { kind: 'flash', configs: projectConfigs(dir) };
+			if (targets.includes('monitor')) return { kind: 'monitor' };
+			return null;
+		}
+		// pio test uploads the test firmware to a board, unless it runs on the host or is told not to upload
+		if (words[0] === 'test') {
+			if (words.includes('--without-uploading')) return null;
+			const envs = [];
+			for (let i = 1; i < words.length; i++) {
+				if ((words[i] === '-e' || words[i] === '--environment') && words[i + 1]) envs.push(words[++i]);
+				else if (words[i].startsWith('--environment=')) envs.push(words[i].slice(14));
+			}
+			if (envs.length && envs.every((e) => PIO_HOST_ENV.test(e))) return null;
+			return { kind: 'flash', configs: projectConfigs(dir) };
+		}
+		if (words[0] === 'debug') return { kind: 'flash', configs: projectConfigs(dir) };
+		return null;
+	}
+	if (prog === 'openocd') {
+		const text = words.join(' ');
+		if (/\bprogram(_esp)?\b|\bflash\s+(write|erase)/.test(text)) return { kind: 'flash', configs: [] };
+		return null;
+	}
+	return null;
+}
+
+// Whether the words before the program wrap it in a timeout (timeout or GNU coreutils' gtimeout on macOS).
+const timed = (tokens) => tokens.some((t) => ['timeout', 'gtimeout'].includes(base(t)));
+
+// The refusal for one segment, or null. inv: the guard's invocation of the segment ({ cmd, args, tokens }); ctx: role, boardLock;
+// cwd: the folder the segment runs in. readFile is injectable for tests.
+export function denyFirmware(inv, ctx = {}, cwd = process.cwd(), readFile = readText) {
+	const { cmd, args, tokens = [] } = inv;
+	const found = classify(cmd, args, cwd);
+	if (!found) return null;
+	if (found.kind === 'efuse') return EFUSE_WHY;
+	if (found.kind === 'sign') return SIGNING_WHY;
+	if (found.kind === 'monitor') {
+		const at = tokens.findIndex((t) => base(t) === cmd || tool(t) === tool(cmd));
+		return timed(tokens.slice(0, Math.max(at, 0))) ? null : MONITOR_WHY;
+	}
+	// flash: the flasher holding a board's lock, and never a build with Secure Boot or Flash Encryption on
+	if (ctx.role !== 'flasher' || !ctx.boardLock) return FLASH_WHY;
+	if ((found.configs ?? []).some((p) => enablesSecurity(readFile(p)))) return SECURE_WHY;
+	return null;
+}

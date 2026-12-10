@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { evaluate } from '../scripts/guard-lib.mjs';
+import { EFUSE_WHY, FLASH_WHY, MONITOR_WHY, SECURE_WHY, SIGNING_WHY, classify, enablesSecurity } from '../scripts/firmware-guard.mjs';
+
+const HOME = '/Users/dev';
+const base = { role: 'builder', branch: 'task/APP-1-x', home: HOME, stateDir: `${HOME}/.dev-factory`, cwd: '/work/app', env: {} };
+const run = (c, extra = {}) => evaluate(c, { ...base, ...extra });
+const denied = (c, extra, why) => {
+	const r = run(c, extra);
+	assert.equal(r.deny, true, `should be refused: ${c}`);
+	if (why) assert.ok(r.reason.includes(why), `${c}: ${r.reason}`);
+};
+const allowed = (c, extra) => assert.equal(run(c, extra).deny, false, `should be allowed: ${c} (${run(c, extra).reason ?? ''})`);
+const ROLES = [undefined, 'builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher'];
+
+test('eFuse burns and protection are refused to every role, also the flasher holding a lock, naming the human gate', () => {
+	for (const role of ROLES)
+		for (const c of [
+			'espefuse.py --port /dev/ttyUSB0 burn_efuse JTAG_DISABLE 1',
+			'espefuse burn-key BLOCK_KEY0 key.bin XTS_AES_128_KEY',
+			'espefuse.py burn_key_digest digest.pem',
+			'espefuse.py --do-not-confirm burn_bit BLOCK3 0',
+			'espefuse write-protect-efuse DIS_USB_JTAG',
+			'espefuse.py read_protect_efuse BLOCK_KEY0',
+			'python -m espefuse burn_efuse FLASH_CRYPT_CNT 1',
+			'python3 $IDF_PATH/components/esptool_py/esptool/espefuse.py burn_custom_mac AA:BB:CC:DD:EE:FF',
+			'espefuse.py execute_scripts burn.py',
+			'idf.py efuse-burn --do-not-confirm',
+			'idf.py efuse-burn-key BLOCK_KEY0 key.bin',
+			'idf.py efuse-write-protect DIS_USB_JTAG',
+			'cd fw && espefuse.py burn_efuse X 1',
+			'timeout 60 espefuse.py burn_efuse X 1',
+		])
+			denied(c, { role, boardLock: 'b1' }, 'human gate G8');
+	// nested in a shell string: a read-only role's own allowlist may refuse it first, with its own reason
+	for (const role of ROLES) denied('bash -c "espefuse.py burn_efuse X 1"', { role, boardLock: 'b1' });
+	denied('bash -c "espefuse.py burn_efuse X 1"', { role: 'builder' }, 'human gate G8');
+});
+
+test('signing and key generation are refused to every role', () => {
+	for (const role of ROLES)
+		for (const c of [
+			'espsecure.py sign_data --version 2 --keyfile key.pem build/app.bin',
+			'espsecure sign-data --keyfile k.pem app.bin',
+			'espsecure.py generate_signing_key --version 2 key.pem',
+			'espsecure generate-flash-encryption-key key.bin',
+			'python -m espsecure generate_signing_key k.pem',
+			'idf.py secure-generate-signing-key k.pem',
+			'idf.py secure-sign-data --keyfile k.pem app.bin',
+		])
+			denied(c, { role, boardLock: 'b1' }, SIGNING_WHY.slice(0, 30));
+});
+
+test('read-only eFuse and secure tools that only print stay allowed', () => {
+	for (const c of [
+		'espefuse.py --port /dev/ttyUSB0 summary',
+		'espefuse summary --format json',
+		'espefuse.py dump',
+		'espsecure.py verify_signature --version 2 --keyfile pub.pem app.bin',
+		'idf.py efuse-summary',
+		'grep -r burn_efuse docs',
+		'cat notes/espefuse-burn.md',
+	])
+		allowed(c);
+});
+
+test('flashing and erasing are refused to every role but the flasher holding a board lock', () => {
+	const flashes = [
+		'idf.py flash',
+		'idf.py -p /dev/cu.usbserial-2140 -b 921600 flash monitor',
+		'idf.py -C firmware/main build flash',
+		'idf.py app-flash',
+		'idf.py erase-flash',
+		'idf.py erase_flash',
+		'idf.py encrypted-flash',
+		'esptool.py --chip esp32s3 write_flash 0x0 build/merged.bin',
+		'esptool write-flash 0x10000 app.bin',
+		'esptool.py erase_flash',
+		'esptool erase-region 0x9000 0x6000',
+		'python -m esptool --port /dev/ttyACM0 write_flash 0x0 a.bin',
+		'pio run -t upload',
+		'pio run -e cyd --target upload',
+		'pio run --target=uploadfs',
+		'platformio run -t erase',
+		'pio run -e cyd --upload-port /dev/cu.usbserial-2140',
+		'pio test -e cyd',
+		'pio test',
+		'pio debug',
+		'pio pkg exec -p tool-esptoolpy -- esptool.py write_flash 0x0 a.bin',
+		'openocd -f board/esp32s3-builtin.cfg -c "program_esp build/app.bin 0x10000 verify exit"',
+		'xargs idf.py flash',
+		'gtimeout 120 idf.py flash',
+	];
+	for (const role of ['builder', 'reviewer', 'debugger', 'improver', undefined])
+		for (const c of flashes) denied(c, { role, boardLock: 'b1' }, 'flasher');
+	for (const role of ['builder', 'improver', undefined]) denied('sh -c "idf.py flash"', { role }, 'flasher');
+	// the flasher without a lock is refused too
+	for (const c of flashes) denied(c, { role: 'flasher' }, 'flasher');
+	assert.equal(run('idf.py flash', { role: 'flasher', boardLock: 'b1', cwd: os.tmpdir() }).deny, false);
+});
+
+test('builds, host tests and emulators are not flashing', () => {
+	for (const c of [
+		'idf.py build',
+		'idf.py -C firmware/main set-target esp32s3 build',
+		'idf.py size --diff ../base/build',
+		'idf.py merge-bin',
+		'idf.py qemu',
+		'pio run',
+		'pio run -e cyd',
+		'pio test -e native',
+		'pio test -e cyd --without-uploading',
+		'esptool.py merge_bin -o out.bin 0x0 a.bin',
+		'esptool.py image_info build/app.bin',
+		'grep -n "idf.py flash" README.md',
+	])
+		allowed(c);
+});
+
+test('a serial monitor needs a timeout', () => {
+	for (const c of [
+		'idf.py monitor',
+		'idf.py -p /dev/ttyUSB0 monitor',
+		'pio device monitor',
+		'platformio device monitor -b 115200',
+		'pio run -t monitor',
+		'idf.py qemu monitor',
+		'nohup idf.py monitor',
+	])
+		denied(c, {}, MONITOR_WHY.slice(0, 30));
+	for (const c of ['timeout 30 idf.py monitor', 'timeout -k 5 30 pio device monitor', 'gtimeout 30 idf.py -p /dev/ttyUSB0 monitor', 'timeout 20 idf.py qemu monitor'])
+		allowed(c);
+});
+
+test('the flasher holding a lock is refused a build that enables Secure Boot or Flash Encryption', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-guard-'));
+	const flasher = { role: 'flasher', boardLock: 'b1', cwd: dir };
+	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_IDF_TARGET="esp32s3"\n# CONFIG_SECURE_BOOT is not set\n');
+	allowed('idf.py flash', flasher);
+	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_IDF_TARGET="esp32s3"\nCONFIG_SECURE_BOOT=y\nCONFIG_SECURE_BOOT_V2_ENABLED=y\n');
+	denied('idf.py flash', flasher, 'Secure Boot');
+	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_SECURE_FLASH_ENC_ENABLED=y\n');
+	denied('idf.py flash', flasher, 'Secure Boot');
+	// the build folder's sdkconfig.json counts as well, and so does esptool flashing an image of that build
+	fs.rmSync(path.join(dir, 'sdkconfig'));
+	fs.mkdirSync(path.join(dir, 'build', 'config'), { recursive: true });
+	fs.writeFileSync(path.join(dir, 'build', 'config', 'sdkconfig.json'), JSON.stringify({ SECURE_BOOT: true }));
+	denied('idf.py flash', flasher, 'Secure Boot');
+	denied('esptool.py write_flash 0x10000 build/app.bin', flasher, 'Secure Boot');
+	fs.writeFileSync(path.join(dir, 'build', 'config', 'sdkconfig.json'), JSON.stringify({ SECURE_BOOT: false }));
+	allowed('esptool.py write_flash 0x10000 build/app.bin', flasher);
+	// a PlatformIO env's own sdkconfig
+	fs.writeFileSync(path.join(dir, 'sdkconfig.cyd'), 'CONFIG_SECURE_FLASH_ENC_ENABLED=y\n');
+	denied('pio run -e cyd -t upload', flasher, 'Secure Boot');
+	fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('classify and enablesSecurity read the forms they are given', () => {
+	assert.equal(classify('idf.py', ['build']), null);
+	assert.equal(classify('idf.py', ['flash']).kind, 'flash');
+	assert.equal(classify('espefuse.py', ['summary']), null);
+	assert.equal(classify('python3', ['-m', 'espefuse', 'burn_efuse', 'X']).kind, 'efuse');
+	assert.equal(enablesSecurity('CONFIG_SECURE_BOOT=y'), true);
+	assert.equal(enablesSecurity('CONFIG_SECURE_BOOT_V2_ENABLED=y'), false);
+	assert.equal(enablesSecurity('# CONFIG_SECURE_FLASH_ENC_ENABLED is not set'), false);
+	assert.equal(enablesSecurity(null), false);
+	assert.ok(EFUSE_WHY.includes('G8') && FLASH_WHY.includes('lock') && SECURE_WHY.includes('G8'));
+});
