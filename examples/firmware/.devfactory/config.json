@@ -11,6 +11,7 @@
 		"maxConcurrent": 1,
 		"maxInfraErrors": 2
 	},
+	"debug": { "maxCaptureRequests": 1 },
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },
 	"environment": {

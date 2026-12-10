@@ -8,6 +8,8 @@
 //        time. The results, in the order they win:
 //          blocked       .dev-factory/blocked.json exists (always first: a block is never hidden by a hand-off)
 //          needs_debug   (build) .dev-factory/needs_debug.json exists
+//          capture       (debug:<n>) the debugger asked for a capture from the board (qa.mjs debug request-capture) that is not
+//                        walked yet: dispatch the flasher in capture mode, then the debugger again with the logs
 //          done          build: build.done exists and `qa.mjs build-ready` accepts it; ship: ship.done; review:<axis>: the record
 //                        .dev-factory/review/<HEAD>-<axis>.json; peer:<stage>: .dev-factory/review/peer/<HEAD>-<stage>.json; debug:<n>: more than n rounds recorded in .dev-factory/debug/;
 //                        hil:<n>: more than n walks closed on the board (.dev-factory/hil/verdicts.json);
@@ -17,6 +19,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pendingCapture } from './debug-lib.mjs';
 import { verdictCount } from './flash-verdict.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -56,7 +59,7 @@ const recordedRounds = (dir) => {
 	return n;
 };
 
-// -> 'blocked' | 'needs_debug' | 'done' | null
+// -> 'blocked' | 'needs_debug' | 'capture' | 'done' | null
 export function handedOff({ worktree, phase }, { ready = buildReady, headOf = head } = {}) {
 	const run = path.join(worktree, '.dev-factory');
 	const has = (f) => fs.existsSync(path.join(run, f));
@@ -75,7 +78,10 @@ export function handedOff({ worktree, phase }, { ready = buildReady, headOf = he
 		const h = headOf(worktree);
 		return h && has(path.join('review', 'peer', `${h}-${arg}.json`)) ? 'done' : null;
 	}
-	if (kind === 'debug') return recordedRounds(path.join(run, 'debug')) > Number(arg) ? 'done' : null;
+	if (kind === 'debug') {
+		if (recordedRounds(path.join(run, 'debug')) > Number(arg)) return 'done';
+		return pendingCapture(worktree) ? 'capture' : null;
+	}
 	if (kind === 'hil') return verdictCount(worktree) > Number(arg) ? 'done' : null;
 	if (kind === 'research') return fs.existsSync(path.join(worktree, 'docs', 'plans', arg, 'research.md')) ? 'done' : null;
 	if (kind === 'criteria') return fs.existsSync(path.join(worktree, 'docs', 'plans', arg, 'criteria.md')) ? 'done' : null;

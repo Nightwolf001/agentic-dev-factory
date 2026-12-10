@@ -874,6 +874,23 @@ test('the tick dispatches the flasher for a hil walk and handles each verdict', 
 	assert.match(tick, /`hil:<hilBefore>` \(the flasher's walk on a board\)/);
 });
 
+// A debugger that asked for a capture from the board: the tick has the flasher walk the requested cases in capture mode, then sends the
+// debugger back into the same round with the log paths. A capture spends no fix budget; its infra_error counts as for any walk.
+test('the tick answers a debugger capture request with a flasher capture walk, then re-dispatches the debugger with the logs', () => {
+	const tick = read('tick.md');
+	const at = tick.indexOf('Capture from the board (a `capture` result for `debug:<n>`');
+	assert.ok(at > 0, 'the capture paragraph');
+	const para = tick.slice(at, tick.indexOf('\n', at));
+	assert.match(para, /Set `role` `flasher`, `hilBefore` `<verdicts>` and `hilMode` `capture`/);
+	assert.match(para, /dispatch the `factory-flasher` agent with the key, the absolute worktree path, the mode `capture`, the cases and the `app`/);
+	assert.match(para, /handoff\.mjs wait --for <worktree>=hil:<verdicts>/);
+	assert.match(para, /spends none of `caps\.maxQaFixAttempts`/);
+	assert.match(para, /at `maxInfraErrors`, go to section 6 with reason `bench problem: <last\.summary>`/);
+	assert.match(para, /dispatch the `factory-debugger` agent again with the same trigger[^\n]*the log path of each case/);
+	assert.match(tick, /`capture` \(a debugger asked for a capture from the board, step 4\)/);
+	assert.match(tick, /a `capture` result is handled as in step 4/, 'unstick too');
+});
+
 test('the firmware commands exist, say what they do and touch a board only through the flasher', () => {
 	for (const f of ['flash-verify.md', 'sim-verify.md', 'hil-test.md', 'size-report.md', 'board.md']) {
 		const text = read(f);

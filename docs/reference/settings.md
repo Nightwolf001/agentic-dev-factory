@@ -440,10 +440,11 @@ Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, a
 
 #### Debug budget
 
-| Key                    | Default | What it does                                                          |
-| ---------------------- | ------- | --------------------------------------------------------------------- |
-| `debug.maxDebugRounds` | `2`     | Debugger rounds per task; a third is refused and the task is blocked. |
-| `debug.debugMinutes`   | `20`    | Minutes one debug command may run.                                    |
+| Key                        | Default | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `debug.maxDebugRounds`     | `2`     | Debugger rounds per task; a third is refused and the task is blocked.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `debug.debugMinutes`       | `20`    | Minutes one debug command may run.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `debug.maxCaptureRequests` | `2`     | Captures from the board the debugger may ask for in one round (`qa.mjs debug request-capture`, `environment.type` `hil` only), for a bug that shows only on the device; then it must record a root cause or block. Each is a walk of existing `.fw.md` cases by the flasher in capture mode: it spends none of `caps.maxQaFixAttempts`, its wait is not charged to `debug.debugMinutes`, and an `infra_error` counts toward `caps.maxInfraErrors`. `0` turns captures off. |
 
 #### Validation
 

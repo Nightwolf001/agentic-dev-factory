@@ -307,7 +307,8 @@
 	},
 	"debug": {
 		"maxDebugRounds": 2,
-		"debugMinutes": 20
+		"debugMinutes": 20,
+		"maxCaptureRequests": 2
 	},
 	"validation": {
 		"minHoursAfterMerge": 24

@@ -1035,6 +1035,12 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"debug.maxCaptureRequests": {
+			"group": "Review and QA",
+			"title": "Board captures the debugger may ask for per round",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"validation.minHoursAfterMerge": {
 			"group": "Review and QA",
 			"title": "Hours to wait before post-merge validation",

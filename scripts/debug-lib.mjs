@@ -5,18 +5,23 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { readVerdicts } from './flash-verdict.mjs';
 import { evaluate } from './guard-lib.mjs';
 import { scrubFindings } from './scrub-lib.mjs';
 
 export const TRIGGERS = ['triage', 'unstick', 'validate'];
 export const EVIDENCE_KINDS = ['sentry', 'axiom', 'log', 'test'];
 export const MIN_ROOT_CAUSE_CHARS = 40;
+export const DEFAULT_MAX_CAPTURE_REQUESTS = 2;
 
 export class DebugError extends Error {}
 
 const dirOf = (root) => path.join(root, '.dev-factory', 'debug');
 const fileOf = (root, id) => path.join(dirOf(root), `${String(id).padStart(3, '0')}.json`);
 const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+// The debugger's one request for a capture from the board: .dev-factory/debug/capture.json, written only by qa.mjs debug request-capture
+// (the shell guard refuses every write under .dev-factory/debug/). It never holds "status": "recorded", which the scheduler's wait counts.
+export const captureFile = (root) => path.join(dirOf(root), 'capture.json');
 
 export function listRecords(root) {
 	const d = dirOf(root);
@@ -63,7 +68,112 @@ export function status(root, { maxDebugRounds = 2 } = {}) {
 			.map((r) => r.id),
 		hasRootCause: recs.some((r) => r.status === 'recorded' && r.trigger !== 'validate'),
 		fingerprints: recs.map((r) => r.fingerprint),
+		capture: captureState(root),
+		capturePending: !!pendingCapture(root),
 	};
+}
+
+// ---- a capture from the board ----
+//
+// The debugger never opens a serial port or touches a board: only the flasher, holding the board's lock, does. For a bug that shows only on
+// the device, with no stored log and no simulator that reproduces it, the debugger asks for a capture instead: it names existing .fw.md
+// cases of the task, the scheduler dispatches the flasher in capture mode to walk just those cases on the board (run.json hilMode
+// "capture"), and the debugger is dispatched again into the same round with the logs. A capture is evidence for the round, not QA of the
+// task: no QA run is started for it, so it spends nothing of caps.maxQaFixAttempts, and the minutes it waited on the board are not
+// charged to the round's debug.debugMinutes. An infra_error capture counts toward caps.maxInfraErrors like any walk on the board.
+
+const readJsonOr = (f, fallback) => {
+	try {
+		return JSON.parse(fs.readFileSync(f, 'utf8'));
+	} catch {
+		return fallback;
+	}
+};
+
+// The verdict flasher.mjs closed for a capture, or null while it has not.
+const verdictFor = (root, id) => readVerdicts(root).find((v) => v.capture === id) ?? null;
+
+// The capture request still waiting for the board, or null.
+export function pendingCapture(root) {
+	const c = readJsonOr(captureFile(root), null);
+	if (!c || typeof c !== 'object' || !c.id || c.withdrawn) return null;
+	return verdictFor(root, c.id) ? null : c;
+}
+
+// The last capture request and, once the board was walked, its verdict and the log of each case: what the debugger is given again.
+export function captureState(root) {
+	const c = readJsonOr(captureFile(root), null);
+	if (!c || typeof c !== 'object' || !c.id) return null;
+	const v = verdictFor(root, c.id);
+	const out = { id: c.id, round: c.round, cases: c.cases, app: c.app, reason: c.reason, pending: !v && !c.withdrawn };
+	if (c.withdrawn) out.withdrawn = true;
+	if (v)
+		Object.assign(out, {
+			verdict: v.verdict,
+			summary: v.summary,
+			logs: Object.fromEntries(Object.entries(v.cases ?? {}).map(([slug, r]) => [slug, r.log])),
+			capturedAt: v.at,
+		});
+	return out;
+}
+
+// Minutes the round waited on the board, which its debug.debugMinutes does not count.
+function waitedMs(root, rec) {
+	let ms = 0;
+	for (const c of rec.captures ?? []) {
+		const v = verdictFor(root, c.id);
+		const from = Date.parse(c.requestedAt);
+		const to = Date.parse(v?.at);
+		if (Number.isFinite(from) && Number.isFinite(to) && to > from) ms += to - from;
+	}
+	return ms;
+}
+
+//   cases        the slugs asked for (link.fw), each an existing .fw.md case of the task
+//   fwCases      the task's .fw.md case slugs, from qa.mjs listCaseFiles
+//   envType      environment.type of the settings: only a hil project has a board to capture on
+//   app          the firmware folder holding build/, relative to the worktree (the flasher flashes that build)
+export function requestCapture({ root, id, cases, reason, app = '.', fwCases = [], envType = null, caps = {}, now = Date.now() }) {
+	if (envType !== 'hil')
+		throw new DebugError(
+			`no board to capture on: environment.type is ${envType ?? 'unset'}, not hil, so the flasher has no board for this project; block the round with "needs a board: <what the capture would show>" for a person to run /dev-factory:hil-test`,
+		);
+	const rec = load(root, id);
+	if (rec.status !== 'open') throw new DebugError(`round ${id} is already ${rec.status}`);
+	if (rec.trigger === 'validate') throw new DebugError('a validate round reads telemetry after a merge; it has no board to capture on');
+	const pending = pendingCapture(root);
+	if (pending) throw new DebugError(`capture ${pending.id} is still waiting for the board: stop and let the scheduler walk it`);
+	const max = caps.maxCaptureRequests ?? DEFAULT_MAX_CAPTURE_REQUESTS;
+	const made = (rec.captures ?? []).length;
+	if (made >= max)
+		throw new DebugError(
+			`capture budget spent: ${made} of ${max} captures asked for in round ${id} (debug.maxCaptureRequests); conclude with qa.mjs debug record or block`,
+		);
+	const list = [...new Set((Array.isArray(cases) ? cases : [cases]).filter(Boolean))];
+	if (!list.length) throw new DebugError('request-capture needs --case SLUG, an existing .fw.md case of the task (repeat it for more)');
+	const unknown = list.filter((s) => !fwCases.includes(s));
+	if (unknown.length)
+		throw new DebugError(
+			`not a .fw.md case of the task: ${unknown.join(', ')} (there are: ${fwCases.join(', ') || 'none'}); a capture walks only cases already written, which the debugger cannot write`,
+		);
+	if (!reason || !reason.trim()) throw new DebugError('request-capture needs --reason: what the capture should show');
+	if (typeof app !== 'string' || !app || path.isAbsolute(app) || path.normalize(app).startsWith('..'))
+		throw new DebugError('--app is the firmware folder relative to the worktree');
+	if (!fs.existsSync(path.join(root, app, 'build', 'flasher_args.json')))
+		throw new DebugError(
+			`no ESP-IDF build to flash at ${path.join(app, 'build')} (flasher_args.json): build it first in the toolchain container through qa.mjs debug run, then ask again`,
+		);
+	const c = { id: `${id}-${made + 1}`, round: id, cases: list, app, reason: reason.trim(), requestedAt: new Date(now).toISOString() };
+	rec.captures = [...(rec.captures ?? []), c];
+	fs.writeFileSync(fileOf(root, id), JSON.stringify(rec, null, 2) + '\n');
+	fs.writeFileSync(captureFile(root), JSON.stringify({ ...c, status: 'requested' }, null, 2) + '\n');
+	return { ...c, left: max - made - 1 };
+}
+
+// A round recorded while its capture was still waiting has no use for it: the request is withdrawn, so the scheduler does not walk it.
+function withdrawCapture(root, id) {
+	const c = pendingCapture(root);
+	if (c && c.round === id) fs.writeFileSync(captureFile(root), JSON.stringify({ ...c, status: 'withdrawn', withdrawn: true }, null, 2) + '\n');
 }
 
 export function open({ root, trigger, command, output = '', caps = {}, now = Date.now() }) {
@@ -110,7 +220,7 @@ export function record({ root, id, loop, rootCause, evidence, fixPlan, validatio
 	const rec = load(root, id);
 	if (rec.status !== 'open') throw new DebugError(`round ${id} is already ${rec.status}`);
 	const minutes = caps.debugMinutes ?? 20;
-	if (now - Date.parse(rec.openedAt) > minutes * 60000)
+	if (now - Date.parse(rec.openedAt) - waitedMs(root, rec) > minutes * 60000)
 		throw new DebugError(`round ${id} is past its ${minutes} minute budget; block the ticket for a person`);
 	const ran = rec.loops.find((l) => l.command === loop);
 	if (!loop || !ran) throw new DebugError('--loop must be a command run through qa.mjs debug run in this round');
@@ -141,6 +251,7 @@ export function record({ root, id, loop, rootCause, evidence, fixPlan, validatio
 		recordedAt: new Date(now).toISOString(),
 	});
 	fs.writeFileSync(fileOf(root, id), JSON.stringify(rec, null, 2) + '\n');
+	withdrawCapture(root, id);
 	return rec;
 }
 

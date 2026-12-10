@@ -7,6 +7,8 @@
 //                                                        or once one failure (same case, same normalised assertion) is in 3 runs.
 //                                                        --lane hil: the flasher's walk on a board, which spends the fix budget like
 //                                                        any run but is never the run a PR is verified on (the builder's is)
+//                                                        refused in the flasher's capture walk for the debugger (run.json hilMode
+//                                                        capture), which records no QA run
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //                  [--serial FILE [--exit-code N]] [--junit FILE]   a fw case: the serial log judged against its Expect and Fail lines
 //                  and the crash signatures (exit 124 or 42 is a timeout) and qa.firmware.heapMinFreeBytes, and the JUnit XML pytest-embedded wrote
@@ -37,6 +39,9 @@
 //   qa.mjs debug open --trigger triage|unstick|validate --command CMD [--output-file F]
 //   qa.mjs debug run --id N -- CMD...      run one command under the debugger shell rules
 //   qa.mjs debug record --id N --loop CMD --root-cause TEXT --evidence JSON --fix-plan TEXT [--validation-plan TEXT]
+//   qa.mjs debug request-capture --id N --case SLUG [--case SLUG...] --reason TEXT [--app DIR]   ask the scheduler for a capture of
+//                                          existing .fw.md cases on the board (environment.type hil only, at most debug.maxCaptureRequests a
+//                                          round); the flasher walks them in capture mode and the debugger resumes round N with the logs
 //   qa.mjs debug status | debug block --reason TEXT
 //   qa.mjs ticket lint --file F [--strict true]   exit 1 and list what the issue description lacks
 //          [--criteria-file C]                   accept docs/plans/<KEY>/criteria.md (ASSUMED: and QUESTIONS:) in place of the
@@ -399,6 +404,12 @@ export function start({ root, key, profile, maxFixAttempts = null, lane = null }
 	if (!key || !profile) throw new QaError('start needs --key and --profile');
 	if (lane != null && lane !== 'hil') throw new QaError("--lane is hil (the flasher's walk on a board) or left out");
 	if (lane === 'hil' && profile !== 'firmware') throw new QaError('a hil walk runs under --profile firmware');
+	// a capture for the debugger is evidence for its round, not QA of the task: it starts no run, so it spends no fix budget
+	const own = runJson(root);
+	if (own?.role === 'flasher' && own.hilMode === 'capture')
+		throw new QaError(
+			'this is a capture walk for the debugger (run.json hilMode capture): it records no QA run and spends no fix budget; walk the requested cases with flasher.mjs case, then close it with flasher.mjs verdict',
+		);
 	const profiles = knownProfiles(root);
 	if (!profiles.includes(profile))
 		throw new QaError(`profile ${profile} is not in the QA profiles (${profiles.join(', ')}); a repository adds one in its .devfactory/qa.yaml`);
@@ -2431,7 +2442,7 @@ function requirePeer(root, what) {
 function debugCommand({ root, args, a }) {
 	const [sub] = a._;
 	const caps = cfg().debug ?? {};
-	if (['open', 'run', 'record', 'block'].includes(sub))
+	if (['open', 'run', 'record', 'block', 'request-capture'].includes(sub))
 		requireRole(root, 'debugger', `opens, runs, records or blocks a debug round (debug ${sub})`);
 	switch (sub) {
 		case 'open':
@@ -2459,12 +2470,36 @@ function debugCommand({ root, args, a }) {
 				caps,
 				scrubPatterns: scrubPatterns(),
 			});
+		case 'request-capture': {
+			// the settings of the worktree's own repository decide whether it has a board, whatever directory the agent's shell is in
+			let conf = {};
+			try {
+				conf = loadConfig(undefined, { from: root });
+			} catch {
+				/* unreadable settings: no board known, refused below */
+			}
+			const key = runJson(root)?.key;
+			return debugLib.requestCapture({
+				root,
+				id: Number(a.id),
+				cases: multi(args, 'case'),
+				reason: a.reason,
+				app: a.app ?? '.',
+				fwCases: key
+					? listCaseFiles(root, key)
+							.filter((c) => c.kind === 'fw')
+							.map((c) => c.slug)
+					: [],
+				envType: conf.environment?.type ?? null,
+				caps: conf.debug ?? caps,
+			});
+		}
 		case 'status':
 			return debugLib.status(root, caps);
 		case 'block':
 			return debugLib.block({ root, reason: a.reason });
 		default:
-			throw new QaError('usage: qa.mjs debug open|run|record|status|block');
+			throw new QaError('usage: qa.mjs debug open|run|record|request-capture|status|block');
 	}
 }
 

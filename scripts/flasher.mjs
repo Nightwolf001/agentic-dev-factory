@@ -13,6 +13,13 @@
 //                    elsewhere (a qemu or Wokwi run of /dev-factory:sim-verify) against the case, {verdict, summary}; writes nothing
 //   flasher.mjs block --worktree W --reason TEXT [--decision TEXT]   write .dev-factory/blocked.json for the flasher, which has no editor
 //
+// Capture mode (run.json hilMode "capture", which only the scheduler writes): the debugger asked for a capture of some fw cases with
+// qa.mjs debug request-capture (.dev-factory/debug/capture.json), because the bug shows only on the device. case walks only the cases the
+// request names, its logs go to .dev-factory/fw/capture-<id>-<slug>.log so the task's own walk logs stay, --app defaults to the request's,
+// flash is refused, and verdict closes the walk once every requested case ran, with the request's id in the verdict (capture). The
+// verdicts, the lock and the recovery ladder are the same, and an infra_error counts toward caps.maxInfraErrors, but a capture is
+// evidence for the debugger, not QA of the task: qa.mjs start refuses in a capture walk, so it spends nothing of caps.maxQaFixAttempts.
+//
 // Why on this machine and not in the toolchain container: Docker Desktop and OrbStack on macOS cannot pass a USB serial device into a
 // Linux container. The other way, esptool's RFC2217 server on this machine with the container connecting to it, keeps a server open
 // on a TCP port of every interface for as long as the walk lasts, reachable by any container and by the network unless a firewall
@@ -38,6 +45,7 @@ import { fwCaseLines, listCaseFiles, casesDirFor, serialVerdict } from '../bin/q
 import { heldBoard } from './boards.mjs';
 import { get, load } from './config.mjs';
 import { SECURE_WHY, enablesSecurity } from './firmware-guard.mjs';
+import { pendingCapture } from './debug-lib.mjs';
 import { benchProblem, hilDir, infraErrors, readCases, readVerdicts, stageVerdict } from './flash-verdict.mjs';
 import { isMain } from './is-main.mjs';
 import { notifyOn, recoverBoard, recoverable } from './recovery.mjs';
@@ -112,6 +120,7 @@ function remember(root, head, slug, result) {
 export function walk({
 	root,
 	slug,
+	logName = slug,
 	test,
 	app = '.',
 	buildDir = 'build',
@@ -130,10 +139,10 @@ export function walk({
 	if (!head) throw new FlasherError(`${root} is not a git worktree`);
 	const fwDir = path.join(root, '.dev-factory', 'fw');
 	fs.mkdirSync(fwDir, { recursive: true });
-	const log = path.join(fwDir, `${slug}.log`);
-	const junit = path.join(fwDir, `${slug}.xml`);
+	const log = path.join(fwDir, `${logName}.log`);
+	const junit = path.join(fwDir, `${logName}.xml`);
 	const rel = (p) => path.relative(root, p);
-	const recoveryLog = path.join(fwDir, `${slug}.recovery.log`);
+	const recoveryLog = path.join(fwDir, `${logName}.recovery.log`);
 	fs.rmSync(recoveryLog, { force: true });
 	let recovery = null;
 	const finish = (verdict, reasons, exitCode = null) => {
@@ -280,8 +289,9 @@ function caseLines(root, key, slug) {
 	return lines;
 }
 
-// Closes the walk in progress. Every fw case of the task must have been walked, unless the bench failed (the rest would not run).
-export function closeWalk(root, { key = null, at = new Date().toISOString() } = {}) {
+// Closes the walk in progress. Every fw case of the task must have been walked, unless the bench failed (the rest would not run). A
+// capture walk (capture: the request) needs only the cases the request names, and its verdict carries the request's id.
+export function closeWalk(root, { key = null, capture = null, at = new Date().toISOString() } = {}) {
 	const head = headOf(root);
 	const cur = readCases(root);
 	if (!cur || !Object.keys(cur.cases).length) throw new FlasherError('nothing walked yet: run flasher.mjs case (or flash) first');
@@ -289,15 +299,24 @@ export function closeWalk(root, { key = null, at = new Date().toISOString() } = 
 		throw new FlasherError(`the walk was made at ${String(cur.head).slice(0, 9)} and HEAD is ${String(head).slice(0, 9)}: walk again`);
 	const results = Object.entries(cur.cases);
 	const verdict = stageVerdict(results.map(([, r]) => r.verdict));
-	if (verdict !== 'infra_error' && key) {
-		const missing = listCaseFiles(root, key)
-			.filter((c) => c.kind === 'fw' && !cur.cases[c.slug])
-			.map((c) => c.slug);
-		if (missing.length) throw new FlasherError(`walk every fw case of ${key} first: ${missing.join(', ')}`);
+	if (capture) {
+		const extra = results.map(([slug]) => slug).filter((slug) => !capture.cases.includes(slug));
+		if (extra.length) throw new FlasherError(`capture ${capture.id} asked only for ${capture.cases.join(', ')}, not ${extra.join(', ')}`);
+	}
+	if (verdict !== 'infra_error' && (key || capture)) {
+		const wanted = capture
+			? capture.cases
+			: listCaseFiles(root, key)
+					.filter((c) => c.kind === 'fw')
+					.map((c) => c.slug);
+		const missing = wanted.filter((slug) => !cur.cases[slug]);
+		if (missing.length)
+			throw new FlasherError(`walk every ${capture ? `case of capture ${capture.id}` : `fw case of ${key}`} first: ${missing.join(', ')}`);
 	}
 	const [slug, deciding] = results.find(([, r]) => r.verdict === verdict) ?? results[0];
 	const out = { verdict, log: deciding.log, summary: deciding.summary || `${results.length} case(s) ${verdict}` };
 	if (verdict !== 'pass') out.summary = `${slug}: ${out.summary}`;
+	if (capture) out.capture = capture.id;
 	const all = readVerdicts(root);
 	all.push({ head, ...out, cases: cur.cases, at });
 	writeJson(path.join(hilDir(root), 'verdicts.json'), all);
@@ -310,11 +329,27 @@ export function status(root, { cfg = load(undefined, { from: root }), board = he
 	const all = readVerdicts(root);
 	return {
 		verdicts: all.length,
-		last: all.length ? { head: all.at(-1).head, verdict: all.at(-1).verdict, log: all.at(-1).log, summary: all.at(-1).summary } : null,
+		last: all.length
+			? {
+					head: all.at(-1).head,
+					verdict: all.at(-1).verdict,
+					log: all.at(-1).log,
+					summary: all.at(-1).summary,
+					...(all.at(-1).capture ? { capture: all.at(-1).capture } : {}),
+				}
+			: null,
 		infraErrors: infraErrors(root, run.qaSince ?? null),
 		maxInfraErrors: get('caps.maxInfraErrors', { config: cfg }) ?? 3,
 		board: board ? { id: board.id, chip: board.chip, port: board.port } : null,
 	};
+}
+
+// The debugger's capture request this walk is for, when the scheduler dispatched the flasher in capture mode (run.json hilMode).
+function captureOf(root, run, sub) {
+	if (run.hilMode !== 'capture' || !['case', 'flash', 'verdict'].includes(sub)) return null;
+	const c = pendingCapture(root);
+	if (!c) throw new FlasherError('run.json says capture mode, but no capture request is waiting (.dev-factory/debug/capture.json)');
+	return c;
 }
 
 function parse(argv) {
@@ -354,16 +389,33 @@ function main(argv) {
 		return { verdict: c.verdict, log: path.relative(root, log), summary: summarise(c.reasons) };
 	}
 	const run = ownRun(root);
+	const capture = captureOf(root, run, sub);
 	if (sub === 'case' || sub === 'flash') {
 		const board = heldBoard({ worktree: root });
-		if (sub === 'flash') return walk({ root, slug: 'flash', test: BOOT_TEST, app: o.app, buildDir: o['build-dir'], seconds: o.seconds, board });
+		if (sub === 'flash') {
+			if (capture) throw new FlasherError(`this is a capture walk for the debugger: walk the cases of capture ${capture.id} with case`);
+			return walk({ root, slug: 'flash', test: BOOT_TEST, app: o.app, buildDir: o['build-dir'], seconds: o.seconds, board });
+		}
 		if (!o.case || !SLUG.test(o.case)) throw new FlasherError('case needs --case SLUG (a .fw.md case of the task)');
+		if (capture && !capture.cases.includes(o.case))
+			throw new FlasherError(`capture ${capture.id} asked for ${capture.cases.join(', ')}, not ${o.case}`);
 		const lines = caseLines(root, run.key, o.case);
 		const test = inside(root, o.test, '--test');
 		if (!fs.existsSync(test)) throw new FlasherError(`no test at ${o.test}`);
-		return walk({ root, slug: o.case, test, app: o.app, buildDir: o['build-dir'], k: o.k, seconds: o.seconds, board, ...lines });
+		return walk({
+			root,
+			slug: o.case,
+			logName: capture ? `capture-${capture.id}-${o.case}` : o.case,
+			test,
+			app: o.app ?? (capture ? capture.app : undefined),
+			buildDir: o['build-dir'],
+			k: o.k,
+			seconds: o.seconds,
+			board,
+			...lines,
+		});
 	}
-	if (sub === 'verdict') return closeWalk(root, { key: run.key ?? null });
+	if (sub === 'verdict') return closeWalk(root, { key: run.key ?? null, capture });
 	if (sub === 'block') {
 		if (!o.reason) throw new FlasherError('block needs --reason');
 		const out = { reason: o.reason, decision: o.decision ?? 'A person checks the bench or the build and resumes the task.' };
