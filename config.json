@@ -345,6 +345,9 @@
 	"mcp": {
 		"servers": {}
 	},
+	"context7": {
+		"libraries": []
+	},
 	"plugins": {
 		"enabled": {},
 		"keepInPasses": []

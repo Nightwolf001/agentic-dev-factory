@@ -8,7 +8,7 @@ The `firmware` specialist step reads an ESP32 change (ESP-IDF or PlatformIO) for
 -   The chip: `CONFIG_IDF_TARGET` in `sdkconfig` or `sdkconfig.defaults`, `environment.qemu.target`, or the `board` in `platformio.ini`.
 -   What `sdkconfig` turns on that the pins depend on: `grep -n "CONFIG_SPIRAM\|CONFIG_ESP_CONSOLE\|CONFIG_TINYUSB\|CONFIG_ESP_TASK_WDT" <worktree>/sdkconfig*`.
 
-For a claim about an API you are unsure of, read the IDF documentation for the pinned version through `context7` and cite what it says. Do not judge an API against the newest IDF when the project pins an older one.
+For a claim about an API you are unsure of, read the IDF documentation for the pinned version through `context7` and cite what it says: when `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get context7.libraries` lists an IDF index (such as `/websites/espressif_projects_esp-idf_en_release-v5_5_esp32s3`), query that id directly rather than resolving one. Do not judge an API against the newest IDF when the project pins an older one.
 
 ## Task watchdog
 

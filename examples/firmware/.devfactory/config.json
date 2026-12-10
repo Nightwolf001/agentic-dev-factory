@@ -36,6 +36,11 @@
 			]
 		}
 	},
+	"context7": {
+		"libraries": ["/espressif/esp-idf/v5_4_2"]
+	},
+	"mcp": { "servers": { "platformio": true } },
+	"plugins": { "enabled": { "wokwi@wokwi-skills": true } },
 	"sandbox": {
 		"enabled": true,
 		"presets": ["esp", "wokwi"]

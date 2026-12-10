@@ -37,7 +37,7 @@ test('the reference names no setting that config.json does not have', () => {
 	const readme = readReference('settings');
 	const reference = readme.slice(readme.indexOf('### Complete reference'), readme.indexOf('## Starting a session'));
 	const known = new Set(leaves(config));
-	const documented = [...reference.matchAll(/^\|\s*`([a-z][A-Za-z.]+)`\s*\|/gm)].map((m) => m[1]);
+	const documented = [...reference.matchAll(/^\|\s*`([a-z][A-Za-z0-9.]+)`\s*\|/gm)].map((m) => m[1]);
 	assert.ok(documented.length >= known.size);
 	for (const k of documented) assert.ok(known.has(k), `the reference documents ${k}, which is not a setting`);
 });

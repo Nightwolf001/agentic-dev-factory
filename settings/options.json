@@ -1097,6 +1097,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"context7.libraries": {
+			"group": "Review and QA",
+			"title": "Pinned Context7 library ids",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"plugins.keepInPasses": {
 			"group": "Sandbox",
 			"title": "Other plugins kept in scheduled passes",

@@ -26,6 +26,10 @@ import { machineDir, parseEnvText } from './state-env.mjs';
 const CATALOG = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp', 'catalog.json');
 
 export const catalog = () => JSON.parse(fs.readFileSync(CATALOG, 'utf8')).servers;
+// A server flagged `"passes": false` is for a person's own sessions only and a scheduled pass never starts it, opens its hosts or
+// allows its tools: the firmware servers drive a board or a paid simulator from the host (flash, monitor, Wokwi minutes), outside
+// the toolchain container and outside the shell guard that limits those to the flasher and the Wokwi runner.
+export const inPasses = (id, cat = catalog()) => cat[id]?.passes !== false;
 // The secrets the factory itself reads, not a server: each with its purpose and the settings that make it needed ({path: value}).
 export const secretCatalog = () => JSON.parse(fs.readFileSync(CATALOG, 'utf8')).secrets ?? {};
 
@@ -507,6 +511,7 @@ export function writePassConfig({
 	const claudeEnv = { ...process.env, ...env };
 	const standsIn = (id) => canStandIn(id, findServer(id, entries), { cat, env, claudeEnv, repo: root });
 	for (const { id } of want) {
+		if (!inPasses(id, cat)) continue;
 		if (!mine.has(id) && !legacy.includes(id) && findServer(id, entries) && !standsIn(id)) {
 			external.push(id);
 			continue;

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { SANDBOX_PRESETS, get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
-import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
+import { allowRules, catalog, claudeListing, desired, externalServers, inPasses, mainCheckout, readProject } from './mcp.mjs';
 import { desiredPlugins, pluginCatalog } from './plugins.mjs';
 import { accountVars } from './qa-accounts.mjs';
 import { writableWorktreeFolders } from './worktree.mjs';
@@ -132,7 +132,9 @@ export function build({
 			(out.extraKnownMarketplaces ??= {})[market] = { source: { source: m.source, repo: m.repo } };
 	}
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
-	const wanted = want.map((w) => w.id);
+	// a server for a person's own sessions only (catalog `passes: false`) gets neither hosts nor tools in a pass
+	const wanted = want.map((w) => w.id).filter((id) => inPasses(id, cat));
+	external = external.filter((id) => inPasses(id, cat));
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))
 		for (const d of cat[id]?.domains ?? []) domains.add(d);
 	const source = get('tasks.source', { config: cfg });

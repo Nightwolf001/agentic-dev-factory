@@ -57,6 +57,8 @@ export const SANDBOX_PRESETS = {
 	// the Wokwi simulator: wokwi-cli talks to wss://wokwi.com/api/ws/beta (its DEFAULT_SERVER), and its releases are GitHub assets
 	wokwi: ['wokwi.com', 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'],
 };
+// A Context7 library id: /org/project, or /org/project/version.
+export const CONTEXT7_ID = /^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
 
 // The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
@@ -957,6 +959,11 @@ export function validate(config, { env = process.env } = {}) {
 		!(Array.isArray(readFirst) && readFirst.every((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split('/').includes('..')))
 	)
 		problems.push('review.readFirst must be a list of file paths inside the repository (no absolute path, no ..)');
+	// Context7 ids such as /websites/espressif_projects_esp-idf_en_release-v6_0 or /espressif/esp-idf/v5.5.3: the agents query them
+	// as they are, so a pinned project reads the docs of its own release instead of whatever a name search ranks first
+	const c7 = dig(config, 'context7.libraries');
+	if (c7 !== undefined && !(Array.isArray(c7) && c7.every((id) => typeof id === 'string' && CONTEXT7_ID.test(id))))
+		problems.push('context7.libraries must be a list of Context7 library ids such as /org/project or /org/project/version');
 	const questionLabel = dig(config, 'tasks.questionLabel');
 	if (questionLabel !== undefined && (typeof questionLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(questionLabel)))
 		problems.push('tasks.questionLabel must be a label name (letters, digits, . _ : -)');

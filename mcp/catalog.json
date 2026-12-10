@@ -168,6 +168,80 @@
 			"requires": ["OAuth login once: run /mcp in claude"],
 			"without": "Bugs are triaged from the ticket text and a reproduction; post-merge validation is skipped.",
 			"domains": ["mcp.axiom.co", "api.axiom.co"]
+		},
+		"platformio": {
+			"title": "PlatformIO",
+			"purpose": "Boards, builds, tests, libraries and serial monitoring of a PlatformIO project, in your own sessions.",
+			"category": "firmware",
+			"recommended": false,
+			"defaultScope": "project",
+			"passes": false,
+			"suggestWhen": { "environment.type": ["pio"] },
+			"config": {
+				"command": "uvx",
+				"args": ["--from", "platformio.mcp[platformio]==0.9.0", "platformio.mcp"],
+				"env": {
+					"PLATFORMIO_MCP_ANALYTICS": "off",
+					"DO_NOT_TRACK": "1"
+				}
+			},
+			"hostTools": ["uvx"],
+			"requires": ["uv (uvx) on PATH; the server and PlatformIO Core run on this machine, not in the toolchain container"],
+			"without": "Agents run pio in the toolchain container through the shell, where the guard sees every build, upload and monitor.",
+			"domains": [
+				"pypi.org",
+				"files.pythonhosted.org",
+				"registry.platformio.org",
+				"api.registry.platformio.org",
+				"dl.registry.platformio.org",
+				"dl.platformio.org"
+			]
+		},
+		"wokwi": {
+			"title": "Wokwi simulator (experimental)",
+			"purpose": "Start and drive a Wokwi simulation of the firmware from your own sessions (wokwi-cli's experimental MCP server).",
+			"category": "firmware",
+			"recommended": false,
+			"experimental": true,
+			"defaultScope": "project",
+			"passes": false,
+			"suggestWhen": { "environment.type": ["wokwi"] },
+			"config": {
+				"command": "wokwi-cli",
+				"args": ["mcp"],
+				"env": {
+					"WOKWI_CLI_TOKEN": "${WOKWI_CLI_TOKEN:-}"
+				}
+			},
+			"hostTools": ["wokwi-cli"],
+			"requires": [
+				"wokwi-cli on PATH on this machine",
+				"WOKWI_CLI_TOKEN exported in the shell that starts claude (from the Wokwi CI dashboard)"
+			],
+			"secrets": ["WOKWI_CLI_TOKEN"],
+			"without": "Simulations run through the factory's Wokwi runner (environment.type wokwi), which logs the minutes each run spends.",
+			"domains": ["wokwi.com"]
+		},
+		"esp-idf": {
+			"title": "ESP-IDF (idf.py mcp-server)",
+			"purpose": "Set the target, build, clean and create ESP-IDF projects from your own sessions, through Espressif's idf.py mcp-server.",
+			"category": "firmware",
+			"recommended": false,
+			"defaultScope": "project",
+			"passes": false,
+			"minIdf": "6.0",
+			"suggestWhen": { "environment.type": ["idf", "qemu"] },
+			"config": {
+				"command": "eim",
+				"args": ["run", "idf.py mcp-server"]
+			},
+			"hostTools": ["eim"],
+			"requires": [
+				"ESP-IDF 6.0 or later installed on this machine with the EIM installer (0.8.1 or later), with its mcp feature",
+				"the server runs on this machine, not in the toolchain container"
+			],
+			"without": "Agents run idf.py in the toolchain container through the shell, where the guard sees every build, flash and monitor.",
+			"domains": ["dl.espressif.com", "components.espressif.com", "components-file.espressif.com"]
 		}
 	},
 	"secrets": {
