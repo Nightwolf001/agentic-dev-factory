@@ -131,6 +131,11 @@
 	"plan": {
 		"signOffLabel": "needs-signoff"
 	},
+	"release": {
+		"label": "release",
+		"secureVersionLabel": "secure-version-approved",
+		"sdkconfig": null
+	},
 	"caps": {
 		"maxOpenPrs": 3,
 		"maxConcurrent": 1,

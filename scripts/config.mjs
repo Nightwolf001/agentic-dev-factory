@@ -1080,6 +1080,38 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push(
 			'plan.signOffLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel, autoMerge.label and blocked.partialLabel',
 		);
+	// release gates: the label that makes a PR a release (its lint and SBOM check are required), and the label only a person adds to
+	// approve a secure-version bump (it burns an eFuse bit on every device). The two must differ from each other and from every label
+	// the factory sets itself, or the factory would approve its own bump.
+	const factoryLabels = [
+		'tasks.label',
+		'tasks.blockedLabel',
+		'tasks.questionLabel',
+		'tasks.confirmLabel',
+		'autoMerge.label',
+		'blocked.partialLabel',
+		'plan.signOffLabel',
+	];
+	for (const k of ['release.label', 'release.secureVersionLabel']) {
+		const v = dig(config, k);
+		if (v === undefined) continue;
+		if (typeof v !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(v)) problems.push(`${k} must be a label name (letters, digits, . _ : -)`);
+		else if (factoryLabels.some((o) => v.toLowerCase() === String(dig(config, o)).toLowerCase()))
+			problems.push(`${k} must differ from ${factoryLabels.join(', ')}`);
+	}
+	const releaseLabel = dig(config, 'release.label');
+	if (typeof releaseLabel === 'string' && releaseLabel.toLowerCase() === String(dig(config, 'release.secureVersionLabel')).toLowerCase())
+		problems.push('release.label and release.secureVersionLabel must differ');
+	const releaseConfig = dig(config, 'release.sdkconfig');
+	if (
+		releaseConfig != null &&
+		!(
+			Array.isArray(releaseConfig) &&
+			releaseConfig.length > 0 &&
+			releaseConfig.every((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes('..'))
+		)
+	)
+		problems.push('release.sdkconfig must be null or a list of sdkconfig files relative to the repository, in the order ESP-IDF merges them');
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');

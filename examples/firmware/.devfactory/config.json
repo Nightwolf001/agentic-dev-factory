@@ -15,6 +15,11 @@
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },
 	"plan": { "signOffLabel": "needs-signoff" },
+	"release": {
+		"label": "release",
+		"secureVersionLabel": "secure-version-approved",
+		"sdkconfig": ["firmware/cyd/sdkconfig.defaults", "firmware/cyd/sdkconfig.release"]
+	},
 	"environment": {
 		"type": "qemu",
 		"idf": { "version": "v5.4.1", "image": null },

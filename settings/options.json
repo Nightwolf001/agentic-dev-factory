@@ -119,6 +119,24 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"release.label": {
+			"group": "Tasks",
+			"title": "Label that makes a PR a firmware release",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"release.secureVersionLabel": {
+			"group": "Tasks",
+			"title": "Label a person adds to approve a secure-version bump",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"release.sdkconfig": {
+			"group": "Tasks",
+			"title": "Release sdkconfig files, in merge order",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"sources.local.dir": {
 			"group": "Sources",
 			"title": "Local tasks folder",

@@ -71,6 +71,15 @@ Run the pin-map linter first: `node "${CLAUDE_PLUGIN_ROOT}/scripts/pin-lint.mjs"
 -   An offset, size or name changed for `nvs`, `otadata`, `phy_init` or an OTA app slot in a product that is already shipped: High, flagged for a person in the note: devices in the field keep their old table on an OTA update.
 -   A new `Kconfig` option with no `default`, or one whose default differs from what the code assumed before: Medium.
 
+## Release gates
+
+When `.dev-factory/run.json` has `"release": true` (details in `docs/reference/release.md`):
+
+-   Read the builder's record: `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" release status --worktree <worktree> --head <sha>`. No passing record at this head: High (ship and auto-merge refuse it anyway, so say what is missing).
+-   Run the lint yourself, `cd <worktree> && node "${CLAUDE_PLUGIN_ROOT}/scripts/release-lint.mjs" check --worktree <worktree> --base origin/<base>`, and report each High finding as High and each Medium one as Medium, with its Kconfig option and fix.
+-   Read the excluded CVEs in the record (`sbom.excluded`, each with its reason) against the VEX file in the diff, if it changed: a statement that does not say why the code is not affected is Medium, flagged for a person.
+-   A change to `CONFIG_BOOTLOADER_APP_SECURE_VERSION` (the record's `secureVersion`, or any `sdkconfig*` line in the diff): say in the summary that it burns an eFuse bit on every device that installs it and needs `release.secureVersionLabel` from a person; it is not a finding when `run.json` has `"secureVersionApproved": true`, and High when it has not.
+
 ## Recording
 
 Record once with `qa.mjs review record --worktree <worktree> --axis firmware --head <sha> --summary "..." --findings '<json array>'`. The summary names the IDF version and chip you judged against, and any pin you checked against a datasheet rather than this list.

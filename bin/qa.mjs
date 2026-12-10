@@ -61,6 +61,9 @@
 //   qa.mjs promote audit [--ref R]     {"stale": [...]} learned rules at R (default HEAD) whose named paths are all gone
 //   qa.mjs scrub --file F     fail when F holds emails, phone numbers, tokens or long identifiers
 //   qa.mjs size --file F      {ok, deltas, over, reasons, budget}: an idf.py size --diff report judged against qa.firmware.sizeBudget
+//   qa.mjs release record --sbom FILE   the firmware release check at HEAD (the sdkconfig security lint, the esp-idf-sbom JSON report,
+//                  the secure version against the base), kept in .dev-factory/qa/release/<head>.json; the builder's, or outside a run
+//   qa.mjs release status [--head SHA]  {head, recorded, ok, reasons, secureVersion}; exit 1 when no passing check is recorded there
 //
 //   every command also accepts --worktree DIR; an agent run by a pass always passes it (several agents can be bound at once). Without it the cwd's run.json, then the one worktree a factory agent is bound to, then the git root decides which tree is read; with agents bound to two or more worktrees it stops and asks for --worktree
 //
@@ -89,6 +92,7 @@ import { stateDir as machineStateDir } from '../scripts/state-env.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
 import { benchProblem } from '../scripts/flash-verdict.mjs';
 import { junitResults } from '../scripts/coverage-lib.mjs';
+import { SECURE_VERSION_KEY, releaseCheck, secureVersionFromGit } from '../scripts/release-lint.mjs';
 
 export const MIN_ASSERTION_CHARS = 8;
 export const MIN_IMAGE_BYTES = 1024;
@@ -996,6 +1000,118 @@ function sizeEvidence({ root, m, caseSlug, step, file, budget }) {
 		text,
 		extra: { ok: v.ok, verdict: v.ok ? 'pass' : 'fail', deltas: v.deltas, reasons: v.reasons },
 	});
+}
+
+// ---- Firmware release gates ----
+// A release PR (release.label on the task or the PR) is judged before it may be marked ready: its release sdkconfig is linted for the
+// security options a shipped device needs, its SBOM is checked for known CVEs, and a change to the app's secure version is named.
+// The lint and the secure version are worked out here, from the committed tree; the SBOM report is the JSON the builder's
+// `esp-idf-sbom check --format json` wrote in the fw container. The record is per commit, like a review record.
+const releaseDir = (root) => path.join(stateDir(root), 'release');
+const releaseFile = (root, head) => path.join(releaseDir(root), `${head}.json`);
+export const MAX_SBOM_REPORT_BYTES = 16 * 1024 * 1024;
+
+const tracked = (root) => (rel) => {
+	try {
+		git(root, 'ls-files', '--error-unmatch', '--', rel);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+export function releaseRecord({ root, sbomFile, files = null, base = baseFor(root) }) {
+	if (!sbomFile) throw new QaError('release record needs --sbom, the JSON report of esp-idf-sbom check --format json');
+	if (!fs.existsSync(sbomFile)) throw new QaError(`no SBOM report at ${sbomFile}`);
+	const st = fs.statSync(sbomFile);
+	if (st.size > MAX_SBOM_REPORT_BYTES) throw new QaError(`the SBOM report is ${st.size} bytes; at most ${MAX_SBOM_REPORT_BYTES}`);
+	// the lint reads the files on disk, so they must be the commit the record is for
+	const dirty = dirtyFiles(root);
+	if (dirty.length) throw new QaError(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
+	const head = git(root, 'rev-parse', 'HEAD');
+	const r = releaseCheck({ root, files, sbomText: fs.readFileSync(sbomFile, 'utf8'), requireSbom: true, base, tracked: tracked(root) });
+	const rec = {
+		head,
+		at: new Date().toISOString(),
+		ok: r.ok,
+		reasons: r.reasons,
+		notes: r.notes,
+		groups: r.groups,
+		findings: r.findings,
+		sbom: r.sbom && {
+			tool: r.sbom.tool,
+			packages: r.sbom.packages,
+			vulnerable: r.sbom.vulnerable,
+			possible: r.sbom.possible,
+			// suppressed CVEs are shown with their reason: a person reviews what the VEX file says
+			excluded: r.sbom.excluded,
+			vexFiles: r.sbom.vexFiles,
+			vexProblems: r.sbom.vexProblems,
+		},
+		secureVersion: r.secureVersion,
+	};
+	fs.mkdirSync(releaseDir(root), { recursive: true });
+	writeJson(releaseFile(root, head), rec);
+	return rec;
+}
+
+// The release check recorded at head (a full sha or a prefix of one), or null.
+export function releaseAt(root, head) {
+	if (!head) return null;
+	let full = head;
+	try {
+		full = git(root, 'rev-parse', '--verify', `${head}^{commit}`);
+	} catch {
+		/* not a commit here: look for the prefix as written */
+	}
+	const f = releaseFile(root, full);
+	if (fs.existsSync(f)) return readJson(f);
+	const dir = releaseDir(root);
+	if (!fs.existsSync(dir)) return null;
+	const hit = fs.readdirSync(dir).find((n) => n.endsWith('.json') && (n.startsWith(head) || head.startsWith(n.slice(0, -5))));
+	return hit ? readJson(path.join(dir, hit)) : null;
+}
+
+export function releaseStatus({ root, head }) {
+	const at = head || git(root, 'rev-parse', 'HEAD');
+	const rec = releaseAt(root, at);
+	if (!rec) return { head: at, recorded: false, ok: false, reasons: [`no release check is recorded at ${at.slice(0, 9)}`], secureVersion: null };
+	return {
+		head: rec.head,
+		recorded: true,
+		ok: rec.ok === true,
+		reasons: rec.reasons ?? [],
+		notes: rec.notes ?? [],
+		secureVersion: rec.secureVersion ?? null,
+	};
+}
+
+// What verify asks of a firmware release, with `release` = { required, approved } from run.json (the scheduler writes both from the
+// task's and the PR's labels; a run never writes run.json): a release needs a passing release check at the head, and a change to the
+// secure version needs the approval label, release or not. A base git cannot read says nothing here; auto-merge reads the PR's
+// own diff and waits on an unknown answer.
+export function releaseProblems({ root, heads, base, release }) {
+	const problems = [];
+	if (release?.required) {
+		const rec = heads.map((h) => releaseAt(root, h)).find(Boolean);
+		if (!rec)
+			problems.push(
+				`this is a firmware release and no release check is recorded at ${heads[0].slice(0, 9)}: run the sdkconfig lint and esp-idf-sbom check and record them with qa.mjs release record --sbom <report>`,
+			);
+		else if (rec.ok !== true) problems.push(`the release check failed: ${(rec.reasons ?? []).slice(0, 5).join('; ')}`);
+	}
+	const sv = secureVersionFromGit(root, base, heads[0]);
+	if (sv.changed && release?.approved !== true)
+		problems.push(
+			`the change bumps ${SECURE_VERSION_KEY} (${sv.files.map((f) => `${f.file}: ${f.from ?? 'unset'} -> ${f.to ?? 'unset'}`).join(', ')}), which burns an eFuse bit on every device that installs it: it needs the approval label (release.secureVersionLabel) a person adds to the task or the PR`,
+		);
+	return problems;
+}
+
+// release = { required, approved } from run.json, for verify and build-ready.
+export function releaseFromRun(root) {
+	const run = runJson(root);
+	return { required: run?.release === true, approved: run?.secureVersionApproved === true };
 }
 
 export function record({
@@ -2056,7 +2172,7 @@ export function runForKey(root, key, head, base = null) {
 // HEAD (or the change is recorded as not applicable), and the file names the commit QA was made at. The file existing proves none of
 // that, and a premature one costs review rounds and is caught only at ship. Returns the problems, empty when the build is ready.
 // noAttribution is what ship checks too (git.agentAttribution off): a commit ship would refuse is not ready for review either.
-export function buildReadiness({ root, key, doneText = '', base = baseFor(root), noAttribution = false, sizeBudget = null }) {
+export function buildReadiness({ root, key, doneText = '', base = baseFor(root), noAttribution = false, sizeBudget = null, release = null }) {
 	const problems = [];
 	const dirty = dirtyFiles(root);
 	if (dirty.length) problems.push(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
@@ -2064,7 +2180,7 @@ export function buildReadiness({ root, key, doneText = '', base = baseFor(root),
 	let qaHead = null;
 	if (key) {
 		try {
-			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD', sizeBudget }).head;
+			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD', sizeBudget, release }).head;
 		} catch (e) {
 			if (!(e instanceof QaError)) throw e;
 			problems.push(e.message);
@@ -2099,6 +2215,7 @@ export function buildReadyProblems({ root }) {
 			doneText: fs.readFileSync(file, 'utf8'),
 			noAttribution: config.git?.agentAttribution !== true,
 			sizeBudget: config.qa?.firmware?.sizeBudget ?? null,
+			release: releaseFromRun(root),
 		});
 		if (run.kind === 'bug' && !debugLib.status(root).hasRootCause)
 			problems.push('this is a bug ticket and no root cause is recorded (qa.mjs debug status)');
@@ -2144,6 +2261,7 @@ export function verify({
 	prTitle,
 	peer = null,
 	sizeBudget = null,
+	release = null,
 }) {
 	if (!head) throw new QaError('verify needs --head');
 	// a draft opened for a blocked task (blocked.publishPartial) is not a finished PR, whatever its QA says
@@ -2193,6 +2311,8 @@ export function verify({
 				`the diff changes firmware (${fw.slice(0, 3).join(', ')}) and qa.firmware.sizeBudget is set, so the run needs a size check within the budget: record idf.py size --diff output on a fw case with --size`,
 			);
 	}
+	// a firmware release: the release check at this head, and no secure-version bump without a person's label
+	if (release) problems.push(...releaseProblems({ root, heads: [full, manifest.head], base, release }));
 	for (const e of manifest.evidence ?? []) {
 		const f = path.join(root, e.file);
 		if (!fs.existsSync(f)) problems.push(`evidence missing: ${e.file}`);
@@ -2520,6 +2640,7 @@ const READS_TREE = new Set([
 	'review',
 	'debug',
 	'show',
+	'release',
 ]);
 
 async function main() {
@@ -2630,7 +2751,29 @@ async function main() {
 					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
 					peer: settings.review?.peer,
 					sizeBudget: settings.qa?.firmware?.sizeBudget ?? null,
+					release: releaseFromRun(root),
 				});
+				break;
+			}
+			case 'release': {
+				if (a._[0] === 'record') {
+					// the builder's, in its QA phase, or a person's outside a run; never a read-only role's
+					const run = runJson(root);
+					if (run?.role && run.role !== 'builder')
+						throw new QaError(`only the builder records a release check (run.json role ${run.role})`);
+					const files = cfg().release?.sdkconfig;
+					result = releaseRecord({ root, sbomFile: a.sbom, files: Array.isArray(files) && files.length ? files : null });
+					if (!result.ok) {
+						console.log(JSON.stringify(result, null, 2));
+						process.exit(1);
+					}
+				} else if (a._[0] === 'status') {
+					result = releaseStatus({ root, head: a.head });
+					if (!result.ok) {
+						console.log(JSON.stringify(result, null, 2));
+						process.exit(1);
+					}
+				} else throw new QaError('usage: qa.mjs release record --sbom FILE | release status [--head SHA]');
 				break;
 			}
 			case 'learnings':
@@ -2784,7 +2927,7 @@ async function main() {
 				break;
 			default:
 				console.error(
-					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|docs|scrub|size|debug|ticket (see header of this file)',
+					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|docs|scrub|size|release|debug|ticket (see header of this file)',
 				);
 				process.exit(3);
 		}

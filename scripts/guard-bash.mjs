@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { boardLockFor, readRegistry } from './boards.mjs';
 import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
+import { signingKeyNames } from './firmware-guard.mjs';
 import { evaluate } from './guard-lib.mjs';
 import { takeoverOn } from './takeover.mjs';
 import { FACTORY_AGENT, bindAgent, judgedRole, parseBindCommand, resolveRun, unboundReason } from './run-context.mjs';
@@ -112,7 +113,24 @@ function judge(evt, factory) {
 	} catch {
 		/* no readable registry: no relay command to refuse */
 	}
+	// the signing key the project's sdkconfig names (CONFIG_SECURE_BOOT_SIGNING_KEY), which no run reads, and the label that approves a
+	// secure-version bump, which no run adds
+	let signingKeys = [];
+	try {
+		if (resolved.root) signingKeys = signingKeyNames(resolved.root);
+	} catch {
+		/* an unreadable tree: the key names the guard knows by pattern still hold */
+	}
+	let approvalLabels = ['secure-version-approved'];
+	try {
+		const l = get('release.secureVersionLabel');
+		if (typeof l === 'string' && l) approvalLabels = [l, 'secure-version-approved'];
+	} catch {
+		/* no readable config: the default label is refused */
+	}
 	const verdict = evaluate(command, {
+		approvalLabels,
+		signingKeys,
 		accountVars,
 		cwd,
 		trackerHosts,

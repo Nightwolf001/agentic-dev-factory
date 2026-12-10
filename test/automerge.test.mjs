@@ -498,3 +498,42 @@ test("auto-merge refuses a PR waiting for a person's sign-off, on the task or th
 	assert.equal(decide(base({ cfg: { ...cfg, plan: { signOffLabel: '' } }, labels: [''] })).action, 'merge');
 	assert.equal(decide(base({ labels: ['needs-signoff'] })).action, 'merge');
 });
+
+// Firmware release gates: a secure-version bump burns an eFuse bit on every device that installs it, so only a person's label lets
+// it merge; a release PR needs its release check (lint and SBOM) passed at the head.
+const releaseCfg = () => ({ ...cfg, release: { label: 'release', secureVersionLabel: 'secure-version-approved' } });
+const bump = { changed: true, files: [{ file: 'firmware/app/sdkconfig.release', from: '1', to: '2' }] };
+
+test('auto-merge refuses a secure-version bump without the approval label, on the task or the PR, and allows it with the label', () => {
+	const refused = decide(base({ cfg: releaseCfg(), secureVersion: bump, labels: ['auto-merge'] }));
+	assert.equal(refused.action, 'refused');
+	assert.equal(refused.reasons.length, 1);
+	assert.match(refused.reasons[0], /secure version \(firmware\/app\/sdkconfig\.release\).*eFuse.*secure-version-approved/);
+	// the label on the task, or on the PR, written in any case
+	assert.equal(decide(base({ cfg: releaseCfg(), secureVersion: bump, labels: ['Secure-Version-Approved'] })).action, 'merge');
+	assert.equal(decide(withPr({ labels: [{ name: 'secure-version-approved' }] }, { cfg: releaseCfg(), secureVersion: bump })).action, 'merge');
+	// another label does not stand in for it, and no change is no refusal
+	assert.equal(decide(base({ cfg: releaseCfg(), secureVersion: bump, labels: ['release'], release: { passed: true } })).action, 'refused');
+	assert.equal(decide(base({ cfg: releaseCfg(), secureVersion: { changed: false, files: [] } })).action, 'merge');
+});
+
+test('auto-merge waits when the secure version change could not be read, unless the approval label is there', () => {
+	const unknown = { changed: null, files: [], unknown: 'diff too large' };
+	const w = decide(base({ cfg: releaseCfg(), secureVersion: unknown }));
+	assert.equal(w.action, 'wait');
+	assert.deepEqual(w.reasons, ['whether it changes the secure version is unknown (diff too large)']);
+	assert.equal(decide(base({ cfg: releaseCfg(), secureVersion: unknown, labels: ['secure-version-approved'] })).action, 'merge');
+});
+
+test('auto-merge refuses a release PR whose release check has not passed at the head, and merges it once it has', () => {
+	const failed = decide(base({ cfg: releaseCfg(), labels: ['release'], release: { passed: false, reasons: ['CVE-2024-1 (HIGH) in mbedtls'] } }));
+	assert.equal(failed.action, 'refused');
+	assert.deepEqual(failed.reasons, [
+		'it is a release (label release) and its release check has not passed at this commit: CVE-2024-1 (HIGH) in mbedtls',
+	]);
+	// no release fact at all (the check was never read) is refused too, and the label on the PR counts the same
+	assert.equal(decide(withPr({ labels: [{ name: 'Release' }] }, { cfg: releaseCfg() })).action, 'refused');
+	assert.equal(decide(base({ cfg: releaseCfg(), labels: ['release'], release: { passed: true, reasons: [] } })).action, 'merge');
+	// a PR that is no release needs no release check
+	assert.equal(decide(base({ cfg: releaseCfg() })).action, 'merge');
+});

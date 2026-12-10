@@ -20,6 +20,7 @@ Part of the [dev-factory reference](../reference.md).
 | Firmware: walk the cases on a board        | `/dev-factory:hil-test TASK-12`, see [The flasher](environments.md#the-flasher)                           |
 | Firmware: flash a build and check it boots | `/dev-factory:flash-verify TASK-12`                                                                       |
 | Firmware: size growth against the base     | `/dev-factory:size-report [TASK-12]` (judged against `qa.firmware.sizeBudget`)                            |
+| Firmware: the release gates                | `/dev-factory:release-check [TASK-12]` (sdkconfig security lint, SBOM CVE check, secure-version bump)     |
 | See the hardware bench                     | `/dev-factory:board`                                                                                      |
 | Run one scheduled pass                     | `dev-factory tick` or `/dev-factory:tick`                                                                 |
 | Switch the schedule on or off              | `/dev-factory:scheduler on\|off\|status` or `dev-factory scheduler on\|off\|status`                       |

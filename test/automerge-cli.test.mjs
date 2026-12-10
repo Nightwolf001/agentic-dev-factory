@@ -45,6 +45,8 @@ function harness({
 	config = cfg,
 	blocker = {},
 	bases = {},
+	diff = '',
+	releaseStatus = null,
 } = {}) {
 	const ghCalls = [];
 	const wt = fs.mkdtempSync(path.join(root, 'wt-'));
@@ -83,6 +85,11 @@ function harness({
 			const b = bases[argv[argv.indexOf('--head') + 1]];
 			return JSON.stringify(b?.merged ?? []);
 		}
+		// the PR's diff: a string, or an Error when gh cannot give it
+		if (key === 'pr diff') {
+			if (diff instanceof Error) throw diff;
+			return diff;
+		}
 		if (key === 'pr ready' || key === 'pr merge') return '';
 		throw new Error(`unexpected gh call: ${argv.join(' ')}`);
 	};
@@ -96,6 +103,9 @@ function harness({
 			const known = reviewedHead === null || reviewedHead === asked;
 			return { status: 0, stdout: JSON.stringify({ head: asked, ...(known ? review : { clean: false, triggered: [] }) }) };
 		}
+		// the release check at the head: { status, json } as qa release status answers
+		if (argv[0] === 'release' && argv[1] === 'status' && releaseStatus)
+			return { status: releaseStatus.status ?? 0, stdout: JSON.stringify(releaseStatus.json) };
 		throw new Error(`unexpected qa call: ${argv.join(' ')}`);
 	};
 	const writes = () => ghCalls.filter((a) => a[0] === 'pr' && (a[1] === 'ready' || a[1] === 'merge'));
@@ -541,7 +551,8 @@ test('with Bugbot off nothing is asked of GitHub about it', async () => {
 	await run(h.args(), h.deps);
 	assert.deepEqual(
 		h.ghCalls.map((a) => a.slice(0, 2).join(' ')),
-		['pr view', 'pr merge'],
+		// the diff is read for a secure-version bump, whatever Bugbot's setting
+		['pr view', 'pr diff', 'pr merge'],
 	);
 });
 
@@ -770,4 +781,52 @@ test('a device plan carrying the sign-off label on the PR is refused, even small
 	assert.equal(r.code, EXIT.REFUSED);
 	assert.ok(r.result.reasons.includes("it waits for a person's sign-off (label needs-signoff)"), r.result.reasons.join('|'));
 	assert.deepEqual(h.writes(), []);
+});
+
+// The PR's own diff decides a secure-version bump; a release PR is judged on the release check qa.mjs recorded at its head.
+const releaseConfig = withCfg({ release: { label: 'release', secureVersionLabel: 'secure-version-approved' } });
+const BUMP_DIFF = [
+	'diff --git a/firmware/app/sdkconfig.release b/firmware/app/sdkconfig.release',
+	'--- a/firmware/app/sdkconfig.release',
+	'+++ b/firmware/app/sdkconfig.release',
+	'@@ -3 +3 @@',
+	'-CONFIG_BOOTLOADER_APP_SECURE_VERSION=1',
+	'+CONFIG_BOOTLOADER_APP_SECURE_VERSION=2',
+	'',
+].join('\n');
+
+test('a PR whose diff bumps the secure version is refused without the approval label, nothing is written, and merges with it', async () => {
+	const h = harness({ diff: BUMP_DIFF, config: releaseConfig });
+	const r = await run(h.args(), h.deps);
+	assert.equal(r.code, EXIT.REFUSED);
+	assert.match(r.result.reasons.join('|'), /secure version \(firmware\/app\/sdkconfig\.release\)/);
+	assert.deepEqual(h.writes(), []);
+	assert.ok(h.ghCalls.some((a) => a[0] === 'pr' && a[1] === 'diff' && a[2] === '7'));
+	const ok = harness({ diff: BUMP_DIFF, config: releaseConfig });
+	assert.equal((await run(ok.args([], 'secure-version-approved\n'), ok.deps)).code, EXIT.DONE);
+	// a diff gh could not give is a wait, never a merge
+	const lost = harness({ diff: new Error('diff too large'), config: releaseConfig });
+	const w = await run(lost.args(), lost.deps);
+	assert.equal(w.code, EXIT.WAIT);
+	assert.deepEqual(lost.writes(), []);
+});
+
+test('a release PR asks qa for the release check at its head and is refused until it passed there', async () => {
+	const bad = harness({
+		config: releaseConfig,
+		releaseStatus: { status: 1, json: { head: 'abc123', ok: false, reasons: ['Secure Boot is off'] } },
+	});
+	const r = await run(bad.args([], 'release\n'), bad.deps);
+	assert.equal(r.code, EXIT.REFUSED);
+	assert.match(r.result.reasons.join('|'), /release check has not passed at this commit: Secure Boot is off/);
+	assert.ok(bad.qaCalls.some((a) => a.join(' ') === `release status --head abc123 --worktree ${bad.wt}`));
+	// a passing record of another commit does not count
+	const stale = harness({ config: releaseConfig, releaseStatus: { status: 0, json: { head: 'old999', ok: true, reasons: [] } } });
+	assert.equal((await run(stale.args([], 'release\n'), stale.deps)).code, EXIT.REFUSED);
+	const good = harness({ config: releaseConfig, releaseStatus: { status: 0, json: { head: 'abc123', ok: true, reasons: [] } } });
+	assert.equal((await run(good.args([], 'release\n'), good.deps)).code, EXIT.DONE);
+	// no release label: qa is not asked
+	const plain = harness({ config: releaseConfig });
+	assert.equal((await run(plain.args(), plain.deps)).code, EXIT.DONE);
+	assert.ok(!plain.qaCalls.some((a) => a[0] === 'release'));
 });
