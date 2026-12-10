@@ -941,3 +941,29 @@ test('a builder may not edit criteria.md, which only a criteria researcher write
 	// a session with no run (the owner's) is unaffected
 	assert.equal(evaluateEdit({ filePath: path.join(root, 'docs/plans/APP-1/criteria.md'), root, home: HOME, stateDir: STATE }).deny, false);
 });
+
+// A firmware toolchain environment (idf, pio) is a container environment for the hook too, and its service is fw.
+test('the Bash hook treats environment.type idf and pio as container environments whose service is fw', () => {
+	const hookScript = path.join(import.meta.dirname, '..', 'scripts', 'guard-bash.mjs');
+	const base = fs.mkdtempSync(path.join(os.tmpdir(), 'df-guard-fw-'));
+	const env = { ...process.env, DF_ACTIVE: '1', DF_STATE_DIR: path.join(base, 'state'), HOME: path.join(base, 'home') };
+	delete env.DF_CONFIG;
+	const run = (type, command) => {
+		const repo = path.join(base, type);
+		fs.mkdirSync(path.join(repo, '.devfactory'), { recursive: true });
+		const environment = { type, idf: { version: 'v5.4.1' }, pio: { image: 'example/platformio:6.1.16' } };
+		fs.writeFileSync(path.join(repo, '.devfactory', 'config.json'), JSON.stringify({ environment }));
+		return spawnSync(process.execPath, [hookScript], {
+			input: JSON.stringify({ cwd: repo, tool_input: { command } }),
+			env,
+			cwd: repo,
+			encoding: 'utf8',
+		});
+	};
+	for (const type of ['idf', 'pio']) {
+		const r = run(type, 'pio test -e native');
+		assert.equal(r.status, 2, `${type}: ${r.stderr}`);
+		assert.match(r.stderr, /exec -T fw \.\.\./, type);
+	}
+	assert.equal(run('none', 'pio test -e native').status, 0, 'with no container the host runs them');
+});

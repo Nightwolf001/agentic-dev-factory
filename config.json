@@ -180,7 +180,14 @@
 		"seedCommand": null,
 		"submodules": [],
 		"buildFiles": [],
-		"preCommit": null
+		"preCommit": null,
+		"idf": {
+			"version": null,
+			"image": null
+		},
+		"pio": {
+			"image": null
+		}
 	},
 	"scheduler": {
 		"intervalMinutes": 5,

@@ -595,6 +595,55 @@ function togglesProblems(data, config) {
 
 const nonEmptyNames = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string' && x);
 
+// The environment types whose one service is a pinned toolchain container (e2e-env.sh writes its compose file): builds and host
+// tests run there, so they never depend on a tool install or an export script of the person whose machine runs the pass.
+export const FIRMWARE_TYPES = ['idf', 'pio'];
+// An ESP-IDF release as Espressif tags its images: v5.4.1, 5.4.1 or v6.0. A branch name or `latest` would move under the build.
+export const IDF_VERSION = /^v?\d+\.\d+(\.\d+)?$/;
+// An image is pinned by a digest, or by a tag that is not `latest`; the tag is what follows the last : after the last / (a
+// registry port such as host:5000/name is not a tag).
+export function pinnedImage(ref) {
+	if (typeof ref !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(ref) || ref.length > 255) return false;
+	const at = ref.indexOf('@');
+	if (at !== -1) return /^sha256:[a-f0-9]{64}$/.test(ref.slice(at + 1));
+	const name = ref.slice(ref.lastIndexOf('/') + 1);
+	const colon = name.lastIndexOf(':');
+	if (colon <= 0) return false;
+	const tag = name.slice(colon + 1);
+	return /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag) && tag !== 'latest';
+}
+// The toolchain image of a firmware environment -> { image } or { problem }. idf: environment.idf.image when set, else
+// espressif/idf at environment.idf.version (with the v its tags carry); pio: environment.pio.image, as there is no official one.
+export function firmwareImage(config) {
+	const type = dig(config, 'environment.type');
+	const own = dig(config, `environment.${type}.image`);
+	if (type === 'idf') {
+		const version = dig(config, 'environment.idf.version');
+		if (!(typeof version === 'string' && IDF_VERSION.test(version)))
+			return {
+				problem:
+					'environment.idf.version must be an ESP-IDF release such as v5.4.1, 5.4.1 or v6.0 (never latest or a branch): it pins the espressif/idf image the builds run in',
+			};
+		if (own != null) {
+			if (!pinnedImage(own))
+				return {
+					problem: 'environment.idf.image must be an image with a tag that is not latest (or a digest), such as espressif/idf:v5.4.1',
+				};
+			return { image: own };
+		}
+		return { image: `espressif/idf:v${version.replace(/^v/, '')}` };
+	}
+	if (type === 'pio') {
+		if (!pinnedImage(own))
+			return {
+				problem:
+					'environment.pio.image must name a PlatformIO image with a tag that is not latest (or a digest), such as your-registry/platformio:6.1.16: there is no official image, so the factory does not pick one',
+			};
+		return { image: own };
+	}
+	return { problem: `environment.type ${type ?? 'none'} has no toolchain image` };
+}
+
 // With no argument the configuration in effect is checked, and so is each layer on its own: a required server turned off
 // in the user's file is a mistake even where the project's file turns it back on.
 // The DF_* model and effort variables in `env` are checked too, and in the layered form each bad model or effort names its layer.
@@ -736,10 +785,26 @@ export function validate(config, { env = process.env } = {}) {
 	const preCommit = dig(config, 'environment.preCommit');
 	if (preCommit != null && (typeof preCommit !== 'string' || !preCommit)) problems.push('environment.preCommit must be a command or null');
 	const type = dig(config, 'environment.type');
-	if (type !== undefined && !['none', 'compose'].includes(type)) problems.push('environment.type must be none or compose');
+	if (type !== undefined && !['none', 'compose', ...FIRMWARE_TYPES].includes(type))
+		problems.push('environment.type must be none, compose, idf or pio');
+	if (FIRMWARE_TYPES.includes(type)) {
+		const fw = firmwareImage(config);
+		if (fw.problem) problems.push(fw.problem);
+	}
+	// set but not used is fine; set and malformed is a mistake waiting for the day the type changes
+	const idfVersion = dig(config, 'environment.idf.version');
+	if (type !== 'idf' && idfVersion != null && !(typeof idfVersion === 'string' && IDF_VERSION.test(idfVersion)))
+		problems.push('environment.idf.version must be an ESP-IDF release such as v5.4.1, 5.4.1 or v6.0 (never latest or a branch)');
+	for (const t of FIRMWARE_TYPES) {
+		const image = dig(config, `environment.${t}.image`);
+		if (type !== t && image != null && !pinnedImage(image))
+			problems.push(`environment.${t}.image must be an image with a tag that is not latest (or a digest)`);
+	}
 	if (type === 'compose') {
 		for (const k of ['composeFile', 'service'])
 			if (!dig(config, `environment.${k}`)) problems.push(`environment.${k} is required when environment.type is compose`);
+	}
+	if (type === 'compose' || FIRMWARE_TYPES.includes(type)) {
 		const setup = dig(config, 'environment.setup');
 		const step = (c) =>
 			(typeof c === 'string' && c) ||
@@ -1103,6 +1168,14 @@ if (isMain(import.meta.url)) {
 			);
 		}
 		if (rows.some((r) => r.problem)) process.exit(1);
+	} else if (cmd === 'firmware-image') {
+		// the pinned toolchain image of an idf or pio environment, for e2e-env.sh and the doctor; the reason on stderr otherwise
+		const fw = firmwareImage(load());
+		if (fw.problem) {
+			console.error(`config: ${fw.problem}`);
+			process.exit(1);
+		}
+		console.log(fw.image);
 	} else if (cmd === 'validate') {
 		for (const n of notices()) console.error(`note: ${n}`);
 		const problems = validate();
@@ -1132,7 +1205,9 @@ if (isMain(import.meta.url)) {
 		for (const m of messages) console.error(`config: ${m}`);
 		process.exit(code);
 	} else {
-		console.error('usage: config.mjs get <path> | agent <role> | models [--doctor] | validate | write-from-env [--if-set] [--force]');
+		console.error(
+			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-image | validate | write-from-env [--if-set] [--force]',
+		);
 		process.exit(3);
 	}
 }

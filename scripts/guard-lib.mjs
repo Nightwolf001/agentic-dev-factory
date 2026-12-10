@@ -2037,14 +2037,22 @@ function judge(command, ctx) {
 		) {
 			reason = `dependencies are installed and tests run inside the ticket's environment container, not on the host (docker compose exec ... ${ctx.service || '<service>'} ...)`;
 		}
+		// a firmware build or host test on this machine would use whatever toolchain its user exported, not the pinned one
+		if (!reason && ctx.containerOnly && !runsInContainer(index) && !inHostDir(st.cwd, ctx.hostDirs) && HOST_FIRMWARE.test(body)) {
+			const project = ctx.key ? ownProject(ctx.key) : 'df-<key>';
+			reason = `firmware builds and tests run inside the ticket's toolchain container, not on the host (docker compose -p ${project} exec -T ${ctx.service || 'fw'} ...)`;
+		}
 		if (reason) return deny(reason);
 	}
 	return { deny: false };
 }
 
+// Firmware builds and host test runners: idf.py, pio or platformio run and test, pytest (bare or as python -m) and ctest.
+const HOST_FIRMWARE = /^(idf\.py\b|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(python3?\s+-m\s+)?pytest\b|ctest\b)/;
+
 // Shell writes to the factory directory (its own QA cases aside), run state, evidence and review records, hook wiring and husky are refused.
 const PROTECTED_BASH =
-	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.override\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
+	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.(override|fw)\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
 const WRITE_LIKE = /(^|[^2&0-9])>{1,2}\s*[^&\s]|\btee\b|\b(cp|mv|rm|ln|truncate|dd|install)\b|\bsed\s+-i|\bperl\s+-i/;
 
 const FORBIDDEN = new RegExp(['co[-_ ]?' + 'work', 'co[-_ ]?' + 'lab', 'night[-_ ]?' + 'shift', 'day[-_ ]?' + 'shift'].join('|'), 'i');
@@ -2197,7 +2205,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	// the installed plugin is outside the worktree, in the plugin cache: no ticket edits it by absolute path
 	if (/(^|\/)\.claude\/plugins\//i.test(abs)) return { deny: true, reason: 'dev-factory guard: the installed plugin is not edited by a ticket' };
 	const protectedPath =
-		/^(dev-factory\.config\.json$|\.factory\/(tasks|qa\/cases)\/|dev-factory\/|\.claude\/|\.github\/|\.husky\/|\.dev-factory\/(review|qa|evidence|debug)\/|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|\.dev-factory\/compose\.override\.yml)/i.test(
+		/^(dev-factory\.config\.json$|\.factory\/(tasks|qa\/cases)\/|dev-factory\/|\.claude\/|\.github\/|\.husky\/|\.dev-factory\/(review|qa|evidence|debug)\/|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|\.dev-factory\/compose\.(override|fw)\.yml)/i.test(
 			rel,
 		);
 	if (protectedPath && !ownCase) {

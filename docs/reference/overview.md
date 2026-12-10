@@ -32,15 +32,15 @@ Part of the [dev-factory reference](../reference.md).
 
 ## Requirements
 
-| Needed                                                         | Why                                                              | Check                        |
-| -------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------- |
-| Claude Code                                                    | runs the commands and agents                                     | `claude --version`           |
-| git, and a GitHub remote                                       | worktrees, branches, PRs                                         | `git remote -v`              |
-| GitHub CLI signed in                                           | opens PRs, reads reviews, and is the `github` task source        | `gh auth status`             |
-| Node 20 or newer                                               | every script and the tests (`.nvmrc` is honoured when present)   | `node -v`                    |
-| Docker or OrbStack (only for `environment.type: compose`)      | an isolated stack per task                                       | `docker info`                |
-| Xcode simulator and Maestro (only when `mobile.appDir` is set) | the device lane                                                  | `xcrun simctl list runtimes` |
-| macOS (only for the launchd scheduler)                         | `dev-factory install` renders launchd jobs; the cloud needs none | `uname`                      |
+| Needed                                                                     | Why                                                              | Check                        |
+| -------------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------- |
+| Claude Code                                                                | runs the commands and agents                                     | `claude --version`           |
+| git, and a GitHub remote                                                   | worktrees, branches, PRs                                         | `git remote -v`              |
+| GitHub CLI signed in                                                       | opens PRs, reads reviews, and is the `github` task source        | `gh auth status`             |
+| Node 20 or newer                                                           | every script and the tests (`.nvmrc` is honoured when present)   | `node -v`                    |
+| Docker or OrbStack (only for `environment.type` `compose`, `idf` or `pio`) | an isolated stack or toolchain container per task                | `docker info`                |
+| Xcode simulator and Maestro (only when `mobile.appDir` is set)             | the device lane                                                  | `xcrun simctl list runtimes` |
+| macOS (only for the launchd scheduler)                                     | `dev-factory install` renders launchd jobs; the cloud needs none | `uname`                      |
 
 `dev-factory doctor` checks all of this against your actual config and prints the fix for each failure.
 

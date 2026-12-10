@@ -62,6 +62,20 @@ if [ "$ENV_TYPE" = compose ]; then
     if [ -n "$cv" ] && [ "$(printf '%s\n2.24.0\n' "$cv" | sort -V | head -1)" != 2.24.0 ]; then bad "docker compose $cv is older than 2.24 (needed to isolate ports): update Docker"
     else ok "docker compose ${cv:-present}"; fi
   else bad "docker compose missing"; fi
+elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ]; then
+  # a firmware environment builds and tests in its pinned toolchain image: docker has to answer and the image be here already,
+  # since a pass that pulled several gigabytes would spend its time on that (and a sandboxed one may not reach the registry)
+  if ! command -v docker >/dev/null 2>&1; then bad "docker not installed: environment.type $ENV_TYPE builds in a toolchain container (install OrbStack or Docker Desktop)"
+  elif ! docker info >/dev/null 2>&1; then bad "docker daemon unreachable: start OrbStack or Docker Desktop (environment.type $ENV_TYPE builds in a toolchain container)"
+  else
+    dctx="$(docker context show 2>/dev/null | head -1)"
+    ok "docker reachable (context ${dctx:-unknown})"
+    docker compose version >/dev/null 2>&1 && ok "docker compose present" || bad "docker compose missing: update Docker"
+    if fw_image="$(node "$DIR/scripts/config.mjs" firmware-image 2>&1)"; then
+      if docker image inspect "$fw_image" >/dev/null 2>&1; then ok "toolchain image $fw_image present"
+      else bad "toolchain image $fw_image is not on this machine: docker pull $fw_image"; fi
+    else bad "no toolchain image: ${fw_image#config: }"; fi
+  fi
 else
   ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"
 fi

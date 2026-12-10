@@ -397,6 +397,7 @@ const RUN_STATE = [
 	['.dev-factory', 'metro.pid'],
 	['.dev-factory', 'emulator.pid'],
 	['.dev-factory', 'compose.override.yml'],
+	['.dev-factory', 'compose.fw.yml'],
 	['.dev-factory', 'review'],
 	['.dev-factory', 'qa'],
 	['.dev-factory', 'evidence'],

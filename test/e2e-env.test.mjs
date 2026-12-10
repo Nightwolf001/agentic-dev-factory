@@ -1501,3 +1501,141 @@ esac
 	const sealed = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-sealed.json'), 'utf8'));
 	assert.deepEqual(Object.keys(sealed), ['package-lock.json'], 'the environment’s rewrite is sealed, the ticket’s edit is not');
 });
+
+// A firmware stack (environment.type idf or pio) on a fake docker that keeps a little state: whether the image is on this machine
+// (`image inspect`, made true by `pull`), and whether fw runs (`up -d`, undone by `down`). The toolchain answers with `version`.
+function firmware(environment, { hasImage = true, version = 'ESP-IDF v5.4.1', pullFails = false } = {}) {
+	const f = fixture({ environment });
+	const flag = (name) => path.join(f.base, name);
+	if (hasImage) fs.writeFileSync(flag('image'), '');
+	fs.writeFileSync(
+		path.join(f.base, 'bin/docker'),
+		`#!/bin/bash
+echo "$@" >> "${f.base}/docker.log"
+case "$*" in
+  "image inspect "*) [ -f "${flag('image')}" ] ;;
+  "pull "*) ${pullFails ? 'echo "manifest unknown" >&2; exit 1' : `touch "${flag('image')}"`} ;;
+  *"config -q"*) exit 0 ;;
+  *" up -d"*) touch "${flag('running')}" ;;
+  *" down "*) rm -f "${flag('running')}" ;;
+  *"ps -a --format json"*) [ -f "${flag('running')}" ] && echo '{"Service":"fw","State":"running"}'; exit 0 ;;
+  *"exec -T fw /opt/esp/entrypoint.sh idf.py --version"*) echo "Setting IDF_PATH... Done!"; echo ${JSON.stringify(version)} ;;
+  *"exec -T fw pio --version"*) echo "PlatformIO Core, version 6.1.16" ;;
+  *) exit 1 ;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+	return f;
+}
+const envJson = (f) => JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env.json'), 'utf8'));
+const fwFile = (f) => path.join(f.worktree, '.dev-factory/compose.fw.yml');
+
+test('idf: up writes a one-service compose file on the pinned espressif/idf image, starts it, and verify checks the version', () => {
+	const f = firmware({ type: 'idf', idf: { version: 'v5.4.1' } });
+	const r = f.run('up', '--key', 'FW-1', '--ports', 'canonical');
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stderr, /publishes no ports: --ports canonical is ignored/);
+	const yml = fs.readFileSync(fwFile(f), 'utf8');
+	assert.match(yml, /^ {2}fw:$/m);
+	assert.match(yml, /image: "espressif\/idf:v5\.4\.1"/);
+	assert.match(yml, /pull_policy: never/);
+	assert.match(yml, /working_dir: \/project/);
+	assert.match(yml, /target: \/project/);
+	assert.ok(yml.includes(`source: "${loggedPath(f.worktree)}"`), yml);
+	assert.match(yml, /dev-factory: "1"/);
+	assert.ok(yml.includes(`dev-factory.owner: "${process.pid}"`), yml);
+	assert.doesNotMatch(yml, /ports:/);
+	const log = f.log();
+	assert.doesNotMatch(log, / build/, 'nothing is built');
+	assert.doesNotMatch(log, /^pull /m, 'an image already here is not pulled again');
+	assert.match(log, /compose -f \S+compose\.fw\.yml -p df-fw-1 up -d/);
+	assert.match(log, /exec -T fw \/opt\/esp\/entrypoint\.sh idf\.py --version/);
+	const env = envJson(f);
+	assert.equal(env.project, 'df-fw-1');
+	assert.equal(env.ports, 'none');
+	assert.equal(env.image, 'espressif/idf:v5.4.1');
+	assert.match(env.exec, /^docker compose -f \S+compose\.fw\.yml -p df-fw-1 exec -T fw \/opt\/esp\/entrypoint\.sh$/);
+	assert.ok(fs.existsSync(path.join(f.state, 'live/df-fw-1')), 'counted against the cap like any stack');
+	assert.ok(!fs.existsSync(path.join(f.state, '..', 'ports.lock')) && !fs.existsSync(path.join(f.state, 'ports.lock')), 'no ports lock');
+
+	const v = f.run('verify');
+	assert.equal(v.status, 0, v.stderr);
+	assert.match(v.stderr, /verify ok: df-fw-1/);
+
+	const d = f.run('down');
+	assert.equal(d.status, 0, d.stderr);
+	assert.match(f.log(), /compose -f \S+compose\.fw\.yml -p df-fw-1 down -v --remove-orphans/);
+	assert.ok(!fs.existsSync(path.join(f.worktree, '.dev-factory/env.json')));
+	assert.ok(!fs.existsSync(fwFile(f)));
+	assert.ok(!fs.existsSync(path.join(f.state, 'live/df-fw-1')));
+});
+
+test('idf: a missing image is pulled once; a failed pull names the image and tears down', () => {
+	const f = firmware({ type: 'idf', idf: { version: '5.4.1' } }, { hasImage: false });
+	const r = f.run('up', '--key', 'FW-2');
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(f.log(), /^pull espressif\/idf:v5\.4\.1$/m, 'a version without the v still names the v-tagged image');
+
+	const bad = firmware({ type: 'idf', idf: { version: 'v5.4.1' } }, { hasImage: false, pullFails: true });
+	const b = bad.run('up', '--key', 'FW-3');
+	assert.equal(b.status, 1);
+	assert.match(b.stderr, /could not pull espressif\/idf:v5\.4\.1/);
+	const failure = JSON.parse(fs.readFileSync(path.join(bad.worktree, '.dev-factory/env-failure.json'), 'utf8'));
+	assert.equal(failure.step, 'pull');
+	assert.doesNotMatch(bad.log(), / up -d/);
+});
+
+test('idf: verify fails, naming both versions, when the toolchain is not the pinned release', () => {
+	const f = firmware({ type: 'idf', idf: { version: 'v5.4.1' } }, { version: 'ESP-IDF v5.3.2' });
+	const r = f.run('up', '--key', 'FW-4');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /the toolchain in fw is ESP-IDF v5\.3\.2, but environment\.idf\.version pins v5\.4\.1/);
+	assert.match(f.log(), / down -v/, 'a failed start is taken down');
+
+	// a build suffix after the pinned release is the same release
+	const dirty = firmware({ type: 'idf', idf: { version: '6.0' } }, { version: 'ESP-IDF v6.0-dirty' });
+	assert.equal(dirty.run('up', '--key', 'FW-5').status, 0);
+	// a stopped container is a failed verify, as for any stack
+	fs.rmSync(path.join(dirty.base, 'running'));
+	const v = dirty.run('verify');
+	assert.equal(v.status, 1);
+	assert.match(v.stderr, /no services found/);
+});
+
+test('idf: environment.idf.image replaces the espressif image, and a version that is not pinned starts nothing', () => {
+	const f = firmware({ type: 'idf', idf: { version: 'v5.4.1', image: 'mirror.local:5000/espressif/idf:v5.4.1' } });
+	assert.equal(f.run('up', '--key', 'FW-6').status, 0);
+	assert.match(fs.readFileSync(fwFile(f), 'utf8'), /image: "mirror\.local:5000\/espressif\/idf:v5\.4\.1"/);
+
+	const loose = firmware({ type: 'idf', idf: { version: 'latest' } });
+	const r = loose.run('up', '--key', 'FW-7');
+	assert.equal(r.status, 1);
+	assert.match(r.stderr, /environment\.idf\.version must be an ESP-IDF release/);
+	assert.equal(loose.log(), '', 'docker is never asked');
+});
+
+test('pio: up runs the configured image as fw, verify asks pio --version, and --device is refused', () => {
+	const f = firmware({ type: 'pio', pio: { image: 'example/platformio:6.1.16' } });
+	const r = f.run('up', '--key', 'FW-8');
+	assert.equal(r.status, 0, r.stderr);
+	const yml = fs.readFileSync(fwFile(f), 'utf8');
+	assert.match(yml, /image: "example\/platformio:6\.1\.16"/);
+	assert.match(yml, /entrypoint: \["tail", "-f", "\/dev\/null"\]/, "the image's own entrypoint (often pio) would exit at once");
+	assert.doesNotMatch(yml, /IDF_GIT_SAFE_DIR/);
+	assert.match(f.log(), /exec -T fw pio --version/);
+	assert.match(envJson(f).exec, / exec -T fw$/);
+	assert.equal(f.run('verify').status, 0);
+	assert.equal(f.run('down').status, 0);
+	assert.ok(!fs.existsSync(fwFile(f)));
+
+	const unpinned = firmware({ type: 'pio', pio: { image: 'example/platformio:latest' } });
+	const u = unpinned.run('up', '--key', 'FW-9');
+	assert.equal(u.status, 1);
+	assert.match(u.stderr, /environment\.pio\.image must name a PlatformIO image with a tag that is not latest/);
+
+	const dev = firmware({ type: 'pio', pio: { image: 'example/platformio:6.1.16' } });
+	const d = dev.run('up', '--key', 'FW-10', '--device');
+	assert.equal(d.status, 1);
+	assert.match(d.stderr, /has no device lane/);
+});

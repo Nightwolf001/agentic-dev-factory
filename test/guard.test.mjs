@@ -1730,6 +1730,40 @@ test('tests in the container and in the mobile app folder are allowed; host test
 	assert.equal(evaluate('cd /w/APP-1/app && npx jest', { ...ctx, hostDirs: [] }).deny, true, 'with no mobile app nothing is exempt');
 });
 
+// A firmware environment (idf, pio) is a container too: a build or a host test on this machine would use whatever toolchain its user
+// exported, so it is refused with the command that runs it in the ticket's fw container instead.
+test('with a firmware toolchain container, firmware builds and host tests run in fw, not on the host', () => {
+	const fw = { role: 'builder', branch: 'feature/FW-1-x', key: 'FW-1', containerOnly: true, service: 'fw' };
+	const b = (c) => evaluate(c, fw);
+	for (const c of [
+		'idf.py build',
+		'idf.py -C firmware build 2>&1 | tail -40',
+		'pio run -e cyd',
+		'pio test -e native',
+		'platformio test -e native',
+		'pytest --target linux',
+		'python3 -m pytest test/',
+		'ctest --test-dir build',
+		'cd firmware && idf.py build',
+	]) {
+		const v = b(c);
+		assert.equal(v.deny, true, c);
+		assert.match(v.reason, /docker compose -p df-fw-1 exec -T fw \.\.\./, c);
+	}
+	for (const c of [
+		'docker compose -f .dev-factory/compose.fw.yml -p df-fw-1 exec -T fw /opt/esp/entrypoint.sh idf.py build',
+		"docker compose -p df-fw-1 exec -T fw sh -c 'pio test -e native'",
+		'docker compose -p df-fw-1 exec -T fw ctest --test-dir build',
+		'pio --version',
+		'git diff --stat',
+	])
+		assert.equal(b(c).deny, false, c);
+	// with no container (type none) the host is where they run
+	assert.equal(evaluate('idf.py build', { ...fw, containerOnly: false }).deny, false);
+	// the generated compose file is the scheduler's, like the override
+	assert.equal(b('echo x > .dev-factory/compose.fw.yml').deny, true);
+});
+
 // The usage snapshot is written by the scheduler (and the doctor) only: an agent reads it, or asks the gate, or prints the report.
 test('guard lets an agent run usage.mjs read, gate and report, and refuses usage.mjs refresh and throttle', () => {
 	const own = `${PLUGIN_ROOT}/scripts/usage.mjs`;

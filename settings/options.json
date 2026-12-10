@@ -632,6 +632,24 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"environment.idf.version": {
+			"group": "Environment",
+			"title": "ESP-IDF version of the toolchain image",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.idf.image": {
+			"group": "Environment",
+			"title": "ESP-IDF image (instead of espressif/idf)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.pio.image": {
+			"group": "Environment",
+			"title": "PlatformIO toolchain image",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"environments": {
 			"group": "Environment",
 			"title": "Telemetry environments",
