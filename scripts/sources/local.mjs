@@ -105,7 +105,7 @@ export function localSource(cfg, { root = process.cwd(), env = process.env, now 
 			const index = new Map(everything.map((d) => [d.meta.key, stateName(d)]));
 			return everything
 				.map((d) => normalise(d, index))
-				.filter((t) => t.labels.includes(label))
+				.filter((t) => t.labels.includes(filter.onlyLabel ?? label))
 				.filter((t) => !(filter.states?.includes('ready') && t.labels.includes(blocked)))
 				.filter((t) => matches(t, filter, now().getTime()));
 		},

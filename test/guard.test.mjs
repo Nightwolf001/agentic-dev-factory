@@ -1843,3 +1843,11 @@ test('a review run claim after options is still judged, and an option value that
 	// a reviewer's own rules want the subcommand right after review, so it is refused any reordered form (the safe side)
 	assert.equal(evaluate(`${qa} --worktree /w review --head abc run -- npm test`, { role: 'reviewer' }).deny, true);
 });
+
+// A reviewer checks the repository's agent docs the way its CI will, through qa.mjs docs check, and nothing else of qa.mjs docs.
+test('a reviewer may run qa.mjs docs check, but not another docs sub-command or a chained write', () => {
+	const r = (c) => evaluate(c, { role: 'reviewer', branch: 'task/APP-12-fix-thing' });
+	assert.equal(r('node dev-factory/bin/qa.mjs docs check --worktree /tmp/w').deny, false);
+	assert.equal(r('node dev-factory/bin/qa.mjs docs fix --worktree /tmp/w').deny, true);
+	assert.equal(r('node dev-factory/bin/qa.mjs docs check --worktree /tmp/w > out.txt').deny, true);
+});

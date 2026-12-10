@@ -24,8 +24,8 @@ The person who runs this factory chose a set of plugins and MCP servers for it t
 
 -   Refusing to ship when a skill was not loaded (option C). A bookkeeping miss must not stall a ticket overnight.
 -   mattpocock skills marked `disable-model-invocation` (to-spec, to-tickets, triage, grill-me, implement and others): an agent cannot invoke them, so they are out of the flow.
--   Changing `/dev-factory:plan` or the researcher.
--   Creating or splitting `AGENTS.md` files.
+-   Changing the researcher.
+-   Creating or splitting `AGENTS.md` files inside a ticket run without a person. Revised 2026-12-10: the factory now owns a layout for agent docs (`2026-12-10-project-architecture-standard-design.md`). Setup and `/dev-factory:adopt` create or split these files only in a draft PR a person approves, an existing project only when a person queues its adopt task, and a builder only keeps the docs of the areas its ticket changes. `/dev-factory:plan` gains the `Areas:` line and, for a feature, a committed `plan.md`.
 
 ## Anti-goals
 

@@ -66,6 +66,10 @@ A test is how the next person knows the change works, so the standards step read
 -   A skipped or focused test left in (`.skip`, `.only`, `xit`, `fit`, `test.todo` standing in for a criterion) is High.
 -   A missing edge-case test that is not an acceptance criterion stays Medium, as before.
 
+## Agent docs (standards step)
+
+When the repository has `agents-standard.json` at the commit under review, the standards reviewer runs `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" docs check --worktree <worktree>`: a failure is High, because the repository's CI fails on it. A change to behaviour that a component `AGENTS.md` or a `docs/agents/` doc describes, with that doc left as it was, is Medium. A fact added to a second doc instead of the one that holds it is Low. Any edit to a `## Learned rules` section by the builder is High: the promoter owns those sections.
+
 ## Learnings (standards step)
 
 Learnings are written at ship, so the reviewer does not run the check; `qa.mjs learnings check` runs there. The standards reviewer flags as a High finding any learnings file committed into the repository (`docs/plans/*/learnings.md` or similar): learnings live in the PR body, short and scoped. It also checks the diff and tests for real identifiers: fixtures use invented emails, phone numbers, tokens and device serials.
