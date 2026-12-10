@@ -132,7 +132,12 @@ test('a serial monitor needs a timeout', () => {
 		'nohup idf.py monitor',
 	])
 		denied(c, {}, MONITOR_WHY.slice(0, 30));
-	for (const c of ['timeout 30 idf.py monitor', 'timeout -k 5 30 pio device monitor', 'gtimeout 30 idf.py -p /dev/ttyUSB0 monitor', 'timeout 20 idf.py qemu monitor'])
+	for (const c of [
+		'timeout 30 idf.py monitor',
+		'timeout -k 5 30 pio device monitor',
+		'gtimeout 30 idf.py -p /dev/ttyUSB0 monitor',
+		'timeout 20 idf.py qemu monitor',
+	])
 		allowed(c);
 });
 

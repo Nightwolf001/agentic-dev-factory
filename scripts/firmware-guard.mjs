@@ -8,32 +8,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const base = (t) => String(t ?? '').replace(/^\\/, '').replace(/^.*\//, '');
+const base = (t) =>
+	String(t ?? '')
+		.replace(/^\\/, '')
+		.replace(/^.*\//, '');
 const tool = (t) => base(t).toLowerCase().replace(/\.py$/, '');
 
 // The human gates the refusals name, so the message says who runs the command instead.
 export const EFUSE_WHY =
-	'eFuse burns and read/write protection cannot be undone; provisioning a board (eFuses, Secure Boot, Flash Encryption) is a person\'s step (human gate G8), never a run\'s';
+	"eFuse burns and read/write protection cannot be undone; provisioning a board (eFuses, Secure Boot, Flash Encryption) is a person's step (human gate G8), never a run's";
 export const SIGNING_WHY =
 	'signing keys are made and used only by a person, outside any run (human gate G8: production signing); a run never generates or signs with a key';
 export const FLASH_WHY =
-	'flashing or erasing a board is the flasher\'s alone, while it holds that board\'s lock; a board is one physical device that no two runs share, and an upload port in a project file would flash whatever is plugged in';
+	"flashing or erasing a board is the flasher's alone, while it holds that board's lock; a board is one physical device that no two runs share, and an upload port in a project file would flash whatever is plugged in";
 export const SECURE_WHY =
-	'this build enables Secure Boot or Flash Encryption: flashing it to a board burns eFuses that cannot be undone, so it is a person\'s step (human gate G8)';
-export const MONITOR_WHY =
-	'a serial monitor never ends on its own; wrap it in a timeout (timeout 30 idf.py monitor) so the run is not stuck';
+	"this build enables Secure Boot or Flash Encryption: flashing it to a board burns eFuses that cannot be undone, so it is a person's step (human gate G8)";
+export const MONITOR_WHY = 'a serial monitor never ends on its own; wrap it in a timeout (timeout 30 idf.py monitor) so the run is not stuck';
 
-const IDF_FLASH = new Set([
-	'flash',
-	'app-flash',
-	'bootloader-flash',
-	'partition-table-flash',
-	'encrypted-flash',
-	'encrypted-app-flash',
-	'erase-flash',
-	'erase-otadata',
-	'dfu-flash',
-].flatMap((a) => [a, a.replace(/-/g, '_')]));
+const IDF_FLASH = new Set(
+	[
+		'flash',
+		'app-flash',
+		'bootloader-flash',
+		'partition-table-flash',
+		'encrypted-flash',
+		'encrypted-app-flash',
+		'erase-flash',
+		'erase-otadata',
+		'dfu-flash',
+	].flatMap((a) => [a, a.replace(/-/g, '_')]),
+);
 const IDF_EFUSE = /^efuse[-_](burn|burn[-_]key|read[-_]protect|write[-_]protect)$/;
 const IDF_SIGN = /^secure[-_](generate|sign)/;
 const ESPEFUSE_DENY = /^(burn|write[-_]protect|read[-_]protect|execute[-_]scripts|set[-_]flash[-_]voltage)/;
