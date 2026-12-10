@@ -1,5 +1,5 @@
 ---
-description: Check, after a merge, whether the problem behind a bug task actually stopped happening (usage /dev-factory:validate TASK-12; needs a telemetry MCP server)
+description: Check, after a merge, whether the problem behind a bug task actually stopped happening (usage /dev-factory:validate TASK-12; needs a telemetry MCP server, or a device telemetry source for firmware)
 argument-hint: '<TASK-KEY>'
 ---
 

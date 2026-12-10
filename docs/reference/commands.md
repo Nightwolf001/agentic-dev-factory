@@ -15,7 +15,7 @@ Part of the [dev-factory reference](../reference.md).
 | Lay out the agent docs                     | `/dev-factory:adopt report\|apply`, see [Agent docs layout](architecture.md#adopting-it)                  |
 | See what is going on                       | `/dev-factory:status`                                                                                     |
 | Check the machine and config               | `/dev-factory:doctor`                                                                                     |
-| Check a fix after the merge                | `/dev-factory:validate TASK-12` (needs a telemetry MCP server)                                            |
+| Check a fix after the merge                | `/dev-factory:validate TASK-12` (needs a telemetry MCP server or a device telemetry source)               |
 | Firmware: run the cases in a simulator     | `/dev-factory:sim-verify TASK-12` (QEMU or Wokwi, as `environment.type` says)                             |
 | Firmware: walk the cases on a board        | `/dev-factory:hil-test TASK-12`, see [The flasher](environments.md#the-flasher)                           |
 | Firmware: flash a build and check it boots | `/dev-factory:flash-verify TASK-12`                                                                       |
