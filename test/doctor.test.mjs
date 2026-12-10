@@ -541,3 +541,41 @@ test('doctor says whether claude takes --autocompact for models.builderContextWi
 	current.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '200000';
 	assert.match(current.run().stdout, /warn {2}CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000 is set and overrides models\.builderContextWindow/);
 });
+
+// A mixed repository: a server on the host (type none) and firmware projects, each with its own pinned toolchain image
+test('doctor checks each firmware project of environment.firmware: its folder, its image and its own ESP-IDF pin', () => {
+	const m = machine();
+	withFirmware(m, {
+		type: 'none',
+		idf: { version: 'v5.4.1' },
+		firmware: [
+			{ dir: 'firmware/main', type: 'idf', idf: { version: 'v6.0.1' } },
+			{ dir: 'firmware/cyd', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+		],
+	});
+	fs.mkdirSync(path.join(m.repo, 'firmware', 'main'), { recursive: true });
+	firmwareDocker(m, ['espressif/idf:v6.0.1']);
+	const out = m.run().stdout;
+	assert.match(
+		out,
+		/ok {4}environment\.type is none: tests run on the host, the firmware projects of environment\.firmware in their toolchain containers/,
+	);
+	assert.match(out, /ok {4}docker reachable \(context orbstack\)/);
+	assert.match(out, /ok {4}firmware project firmware\/main \(idf\) is a folder of the repository/);
+	assert.match(out, /FAIL {2}firmware project firmware\/cyd of environment\.firmware is not a folder of/);
+	assert.match(out, /ok {4}firmware project firmware\/main: toolchain image espressif\/idf:v6\.0\.1 present/);
+	assert.match(
+		out,
+		/FAIL {2}firmware project firmware\/cyd: toolchain image example\/platformio:6\.1\.16 is not on this machine: docker pull example\/platformio:6\.1\.16/,
+	);
+	// the project's own pin, not the repository's v5.4.1
+	assert.match(out, /ok {4}firmware\/main: ESP-IDF v6\.0\.1 \(the tag of espressif\/idf:v6\.0\.1\) matches environment\.idf\.version v6\.0\.1/);
+	assert.doesNotMatch(out, /v5\.4\.1/);
+
+	// the release of the project's running service, from env.json's firmware record
+	const exec = path.join(m.root, 'bin', 'fw-exec');
+	fs.writeFileSync(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n', { mode: 0o755 });
+	fs.mkdirSync(path.join(m.repo, '.dev-factory'));
+	fs.writeFileSync(path.join(m.repo, '.dev-factory', 'env.json'), JSON.stringify({ firmware: { 'firmware/main': { toolchain: 'idf', exec } } }));
+	assert.match(m.run().stdout, /FAIL {2}firmware\/main: ESP-IDF v6\.0 \(idf\.py --version in the running fw container\) is not the v6\.0\.1/);
+});

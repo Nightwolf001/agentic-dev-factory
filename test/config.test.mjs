@@ -8,6 +8,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
 	findRepoConfig,
 	firmwareImage,
+	firmwareProjects,
+	firmwareService,
 	firmwareToolchain,
 	get,
 	isLegacyConfig,
@@ -16,9 +18,11 @@ import {
 	merge,
 	notices,
 	pinnedImage,
+	projectConfig,
 	requiredServers,
 	setIn,
 	sourceOf,
+	touchedFirmwareProjects,
 	userConfigFile,
 	validate,
 } from '../scripts/config.mjs';
@@ -1727,4 +1731,138 @@ test('sandbox.presets takes only known preset names', () => {
 	assert.deepEqual(validate(merge(load(), { sandbox: { presets: ['esp', 'wokwi'] } })), []);
 	assert.ok(validate(merge(load(), { sandbox: { presets: ['espressif-typo'] } })).some((x) => /sandbox\.presets/.test(x)));
 	assert.ok(validate(merge(load(), { sandbox: { presets: 'esp' } })).some((x) => /sandbox\.presets/.test(x)));
+});
+
+// A mixed repository: a server on the host (type none) or in a compose stack, and firmware projects by folder
+const withFirmware = (firmware, more = {}) => {
+	const c = load();
+	c.environment = { ...c.environment, type: 'none', idf: { version: 'v5.4.1', image: null }, ...more, firmware };
+	return c;
+};
+const MIXED = [
+	{ dir: 'firmware/main-dfr1154', type: 'idf', paths: ['shared/screen_link/**'], qa: { heapMinFreeBytes: 60000 } },
+	{ dir: './firmware/screen-cyd/', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+];
+
+test('environment.firmware: a valid list passes, with type none or compose, and each project reads its own settings', () => {
+	assert.deepEqual(validate(withFirmware(MIXED)), []);
+	assert.deepEqual(validate(withFirmware(MIXED, { type: 'compose', composeFile: 'docker-compose.yml', service: 'api' })), []);
+	assert.deepEqual(validate(withFirmware([])), [], 'the shipped empty list');
+	const c = withFirmware(MIXED);
+	const [main, cyd] = firmwareProjects(c);
+	assert.equal(cyd.dir, 'firmware/screen-cyd', 'the folder is cleaned');
+	assert.equal(main.service, 'fw-firmware-main-dfr1154');
+	assert.equal(firmwareService('Devices/CYD_2'), 'fw-devices-cyd-2');
+	assert.equal(firmwareImage(projectConfig(c, main)).image, 'espressif/idf:v5.4.1', 'the repository pin when the project has none');
+	assert.equal(firmwareImage(projectConfig(c, cyd)).image, 'example/platformio:6.1.16');
+	assert.equal(firmwareToolchain(projectConfig(c, cyd)), 'pio');
+	assert.equal(projectConfig(c, main).qa.firmware.heapMinFreeBytes, 60000, 'the project qa block over qa.firmware');
+	const own = projectConfig(withFirmware([{ dir: 'fw/s3', type: 'idf', idf: { version: 'v5.3.2' } }]), {
+		dir: 'fw/s3',
+		type: 'idf',
+		idf: { version: 'v5.3.2' },
+	});
+	assert.equal(firmwareImage(own).image, 'espressif/idf:v5.3.2', 'a project pin over the repository one');
+	const wokwi = projectConfig(c, { dir: 'fw/sim', type: 'wokwi' });
+	assert.equal(wokwi.environment.wokwi.projectDir, 'fw/sim', "a wokwi project's simulator files are in its own folder");
+});
+
+test('environment.firmware: folders, types, overlaps and required per-type settings are checked', () => {
+	const has = (firmware, re, more) => {
+		const p = validate(withFirmware(firmware, more));
+		assert.ok(
+			p.some((x) => re.test(x)),
+			`${JSON.stringify(firmware)}: ${p.join(' | ')}`,
+		);
+	};
+	has({ dir: 'x', type: 'idf' }, /environment\.firmware must be a list/);
+	for (const dir of ['/abs/fw', '../fw', '.', '', 'fw/*']) has([{ dir, type: 'idf' }], /dir must be a folder inside the repository/);
+	has([{ dir: 'fw', type: 'esp' }], /type must be one of idf, pio, qemu, wokwi, hil/);
+	has([{ dir: 'fw', type: 'idf', board: 'x' }], /board is not a project setting/);
+	has(
+		[
+			{ dir: 'fw', type: 'idf' },
+			{ dir: 'fw/sub', type: 'pio', pio: { image: 'a/b:1' } },
+		],
+		/overlaps fw/,
+	);
+	has(
+		[
+			{ dir: 'fw', type: 'idf' },
+			{ dir: 'fw/', type: 'idf' },
+		],
+		/overlaps fw/,
+	);
+	has(
+		[
+			{ dir: 'a-b', type: 'idf' },
+			{ dir: 'a/b', type: 'idf' },
+		],
+		/same service name fw-a-b/,
+	);
+	has([{ dir: 'fw', type: 'idf', idf: { version: 'latest' } }], /environment\.firmware\[0\] \(fw\): environment\.idf\.version must be/);
+	has([{ dir: 'fw', type: 'pio' }], /\(fw\): environment\.pio\.image must name/);
+	has([{ dir: 'fw', type: 'qemu' }], /\(fw\): qemu\.target must be one of/);
+	has([{ dir: 'fw', type: 'wokwi', wokwi: { cliVersion: 'latest' } }], /\(fw\): wokwi\.cliVersion must be/);
+	has([{ dir: 'fw', type: 'hil' }], /\(fw\): hil\.chip must be one of/);
+	has(
+		[
+			{ dir: 'a', type: 'hil', hil: { chip: 'esp32' } },
+			{ dir: 'b', type: 'hil', hil: { chip: 'esp32' } },
+		],
+		/may hold one hil project/,
+	);
+	has([{ dir: 'fw', type: 'idf', paths: ['../x'] }], /paths must be a list of globs inside the repository/);
+	has([{ dir: 'fw', type: 'idf', qa: { sizeBudget: { flashBytes: -1 } } }], /qa\.sizeBudget must be an object/);
+	has([{ dir: 'fw', type: 'idf', qa: { heapMinFreeBytes: 'lots' } }], /qa\.heapMinFreeBytes must be a whole number/);
+	// a firmware environment.type is one project already
+	const c = load();
+	c.environment = { ...c.environment, type: 'idf', idf: { version: 'v5.4.1' }, firmware: [{ dir: 'fw', type: 'idf' }] };
+	assert.ok(validate(c).some((x) => /environment\.firmware is for a repository whose environment\.type is none or compose/.test(x)));
+});
+
+test('environment.firmware: the files of a task map to the projects they belong to, and other firmware is outside', () => {
+	const c = withFirmware(MIXED);
+	const isFirmware = (f) => f.startsWith('firmware/') || /sdkconfig/.test(f);
+	const toRegExp = (g) => new RegExp(`^${g.replace(/\*\*/g, '.*')}$`);
+	const t = touchedFirmwareProjects(
+		c,
+		['server/src/a.ts', 'shared/screen_link/frame.h', 'firmware/old/sdkconfig', './firmware/screen-cyd/platformio.ini'],
+		{
+			isFirmware,
+			toRegExp,
+		},
+	);
+	assert.deepEqual(t.projects, ['firmware/main-dfr1154', 'firmware/screen-cyd']);
+	assert.deepEqual(t.outside, ['firmware/old/sdkconfig']);
+});
+
+test('config.mjs firmware-projects and firmware-image --project resolve each project for the scripts', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fwproj-'));
+	const conf = path.join(dir, 'config.json');
+	fs.writeFileSync(conf, JSON.stringify({ environment: withFirmware(MIXED).environment }));
+	const env = { ...process.env, DF_CONFIG: conf };
+	const cli = (...args) =>
+		spawnSync(process.execPath, [new URL('../scripts/config.mjs', import.meta.url).pathname, ...args], { env, encoding: 'utf8' });
+	const all = cli('firmware-projects');
+	assert.equal(all.status, 0, all.stderr);
+	const lines = all.stdout
+		.trim()
+		.split('\n')
+		.map((l) => JSON.parse(l));
+	assert.deepEqual(
+		lines.map((l) => [l.dir, l.service, l.type, l.toolchain, l.image]),
+		[
+			['firmware/main-dfr1154', 'fw-firmware-main-dfr1154', 'idf', 'idf', 'espressif/idf:v5.4.1'],
+			['firmware/screen-cyd', 'fw-firmware-screen-cyd', 'pio', 'pio', 'example/platformio:6.1.16'],
+		],
+	);
+	const one = cli('firmware-projects', '--dirs', 'firmware/screen-cyd');
+	assert.equal(one.stdout.trim().split('\n').length, 1);
+	const bad = cli('firmware-projects', '--dirs', 'server');
+	assert.equal(bad.status, 1);
+	assert.match(bad.stderr, /not a firmware project of environment\.firmware: server/);
+	assert.equal(cli('firmware-image', '--project', 'firmware/screen-cyd').stdout.trim(), 'example/platformio:6.1.16');
+	assert.equal(cli('firmware-toolchain', '--project', 'firmware/main-dfr1154').stdout.trim(), 'idf');
+	assert.equal(cli('firmware-image', '--project', 'nope').status, 1);
 });

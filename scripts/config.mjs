@@ -676,6 +676,160 @@ export function firmwareImage(config) {
 	return { problem: `environment.type ${dig(config, 'environment.type') ?? 'none'} has no toolchain image` };
 }
 
+// ---- Firmware projects of a mixed repository ----
+// A repository whose environment.type is none or compose (a server, an app) can also hold firmware, one project per folder, each
+// with its own toolchain: environment.firmware lists them as {dir, type, paths?, idf?, pio?, qemu?, wokwi?, hil?, qa?}. A task gets
+// the toolchain container of a project only when it touches that project's folder (scripts/lane.mjs records which, e2e-env.sh starts
+// them), so a server-only task runs as it always did and a firmware task is built in the pinned toolchain of its own project.
+// Each project reads its toolchain settings as a firmware environment.type of that type would, with its own blocks over the
+// repository's environment.idf, .pio, .qemu, .wokwi and .hil, and its `qa` block over qa.firmware (two chips have two heaps).
+export const FIRMWARE_PROJECT_KEYS = ['dir', 'type', 'paths', 'idf', 'pio', 'qemu', 'wokwi', 'hil', 'qa'];
+const TOOL_BLOCKS = ['idf', 'pio', 'qemu', 'wokwi', 'hil'];
+// a folder as the settings name it, without ./ in front or / at the end
+export const cleanDir = (dir) =>
+	String(dir ?? '')
+		.replace(/^(\.\/)+/, '')
+		.replace(/\/+$/, '');
+// The compose service of a project: fw-<its folder, lower case, every other character a ->, so each project has its own and a
+// container name compose makes of it (df-<key>-fw-<slug>-1) is a valid one
+export const firmwareSlug = (dir) =>
+	cleanDir(dir)
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '-')
+		.replace(/^-+|-+$/g, '');
+export const firmwareService = (dir) => `fw-${firmwareSlug(dir)}`;
+// The declared projects, each with its folder cleaned and its service -> [{dir, type, service, paths, ...blocks}]. What is not an
+// object with a dir is left out here; validate says so.
+export function firmwareProjects(config) {
+	const list = dig(config, 'environment.firmware');
+	if (!Array.isArray(list)) return [];
+	return list
+		.filter((p) => p && typeof p === 'object' && !Array.isArray(p) && typeof p.dir === 'string' && cleanDir(p.dir))
+		.map((p) => ({ ...p, dir: cleanDir(p.dir), service: firmwareService(p.dir), paths: Array.isArray(p.paths) ? p.paths : [] }));
+}
+export const firmwareProject = (config, dir) => firmwareProjects(config).find((p) => p.dir === cleanDir(dir)) ?? null;
+// The settings as one project sees them: environment.type is the project's type, its toolchain blocks lie over the repository's,
+// a wokwi project's simulator files are in its own folder unless it names another, and its qa block lies over qa.firmware. Every
+// helper of a firmware environment (firmwareToolchain, firmwareImage, the doctor's release check) then reads it unchanged.
+export function projectConfig(config, project) {
+	const environment = { ...(config?.environment ?? {}), type: project.type };
+	delete environment.firmware;
+	for (const k of TOOL_BLOCKS) if (project[k] && typeof project[k] === 'object') environment[k] = { ...(environment[k] ?? {}), ...project[k] };
+	if (project.type === 'wokwi' && !(project.wokwi && Object.hasOwn(project.wokwi, 'projectDir')))
+		environment.wokwi = { ...(environment.wokwi ?? {}), projectDir: project.dir };
+	const qa = { ...(config?.qa ?? {}) };
+	if (project.qa && typeof project.qa === 'object') qa.firmware = { ...(qa.firmware ?? {}), ...project.qa };
+	return { ...config, environment, qa };
+}
+const insideDir = (file, dir) => file === dir || file.startsWith(`${dir}/`);
+// The problems with environment.firmware, each naming the project. Folders are checked as text here (relative, inside the
+// repository, no two overlapping); whether each is in the checkout is the doctor's and e2e-env.sh's to say, as a setting may be
+// written before the folder is.
+export function firmwareProjectProblems(config) {
+	const list = dig(config, 'environment.firmware');
+	if (list === undefined || list === null) return [];
+	if (!Array.isArray(list))
+		return ['environment.firmware must be a list of firmware projects, each {"dir": "<folder>", "type": "idf|pio|qemu|wokwi|hil"}'];
+	if (!list.length) return [];
+	const problems = [];
+	const type = dig(config, 'environment.type');
+	if (FIRMWARE_TYPES.includes(type))
+		problems.push(
+			`environment.firmware is for a repository whose environment.type is none or compose; with environment.type ${type} the whole repository is one firmware project already`,
+		);
+	const seen = [];
+	let hil = 0;
+	list.forEach((p, i) => {
+		const at = `environment.firmware[${i}]`;
+		if (!p || typeof p !== 'object' || Array.isArray(p))
+			return problems.push(`${at} must be an object such as {"dir": "firmware/app", "type": "idf"}`);
+		const name = typeof p.dir === 'string' && p.dir ? `${at} (${cleanDir(p.dir)})` : at;
+		for (const k of Object.keys(p))
+			if (!FIRMWARE_PROJECT_KEYS.includes(k)) problems.push(`${name}: ${k} is not a project setting (${FIRMWARE_PROJECT_KEYS.join(', ')})`);
+		const dir = typeof p.dir === 'string' ? cleanDir(p.dir) : '';
+		if (!dir || dir === '.' || path.isAbsolute(p.dir) || dir.split('/').includes('..') || /[\0-\x1f\x7f\\*?[\]{}]/.test(dir))
+			problems.push(
+				`${name}: dir must be a folder inside the repository (relative, not the root, no .. or glob characters), such as firmware/app`,
+			);
+		else {
+			for (const o of seen)
+				if (insideDir(dir, o.dir) || insideDir(o.dir, dir))
+					problems.push(`${name}: its folder overlaps ${o.dir}: a file must belong to one project`);
+				else if (firmwareService(dir) === firmwareService(o.dir))
+					problems.push(`${name}: its folder and ${o.dir} make the same service name ${firmwareService(dir)}: rename one folder`);
+			seen.push({ dir });
+		}
+		if (!FIRMWARE_TYPES.includes(p.type)) return problems.push(`${name}: type must be one of ${FIRMWARE_TYPES.join(', ')}`);
+		if (p.type === 'hil') hil++;
+		if (
+			p.paths !== undefined &&
+			!(Array.isArray(p.paths) && p.paths.every((g) => typeof g === 'string' && g && !path.isAbsolute(g) && !g.split('/').includes('..')))
+		)
+			problems.push(
+				`${name}: paths must be a list of globs inside the repository (files outside the folder that belong to the project, such as a shared header)`,
+			);
+		for (const k of [...TOOL_BLOCKS, 'qa'])
+			if (p[k] !== undefined && (p[k] === null || typeof p[k] !== 'object' || Array.isArray(p[k])))
+				problems.push(`${name}: ${k} must be an object`);
+		// the project's own settings, checked by the same rules a firmware environment.type of its type is
+		const own = projectConfig(config, p);
+		const fw = firmwareImage(own);
+		if (fw.problem) problems.push(`${name}: ${fw.problem}`);
+		if (p.type === 'qemu' && !Object.hasOwn(QEMU_TARGETS, dig(own, 'environment.qemu.target') ?? ''))
+			problems.push(`${name}: qemu.target must be one of ${Object.keys(QEMU_TARGETS).join(', ')}: it is required for a qemu project`);
+		if (
+			p.type === 'wokwi' &&
+			!(typeof dig(own, 'environment.wokwi.cliVersion') === 'string' && WOKWI_CLI_VERSION.test(dig(own, 'environment.wokwi.cliVersion')))
+		)
+			problems.push(`${name}: wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest)`);
+		if (p.type === 'hil' && !BOARD_CHIPS.includes(dig(own, 'environment.hil.chip')))
+			problems.push(`${name}: hil.chip must be one of ${BOARD_CHIPS.join(', ')}: it is required for a hil project`);
+		const hilBoard = dig(own, 'environment.hil.board');
+		if (p.type === 'hil' && hilBoard != null && !(typeof hilBoard === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(hilBoard)))
+			problems.push(`${name}: hil.board must be the label (role) or id of a registered board, or null for any board of the chip`);
+		if (p.qa && typeof p.qa === 'object') {
+			for (const k of Object.keys(p.qa))
+				if (!['sizeBudget', 'heapMinFreeBytes'].includes(k))
+					problems.push(`${name}: qa.${k} is not a project setting (sizeBudget, heapMinFreeBytes)`);
+			const sb = p.qa.sizeBudget;
+			if (
+				sb !== undefined &&
+				sb !== null &&
+				(typeof sb !== 'object' ||
+					Array.isArray(sb) ||
+					!Object.entries(sb).every(
+						([k, v]) => ['flashBytes', 'dramBytes', 'iramBytes'].includes(k) && (v === null || (Number.isInteger(v) && v >= 0)),
+					))
+			)
+				problems.push(
+					`${name}: qa.sizeBudget must be an object of flashBytes, dramBytes and iramBytes, each a whole number of bytes or null`,
+				);
+			const hm = p.qa.heapMinFreeBytes;
+			if (hm !== undefined && hm !== null && !(Number.isInteger(hm) && hm >= 0))
+				problems.push(`${name}: qa.heapMinFreeBytes must be a whole number of bytes, 0 or more, or null`);
+		}
+	});
+	// one board per task: env.json's boardLock, the bench lock and the flasher's walk each hold one board, so one project is a hil one
+	if (hil > 1) problems.push('environment.firmware may hold one hil project: a task claims one board of the bench');
+	return problems;
+}
+// The projects whose files are in a list of changed (or named) files -> { projects: [dir...], outside: [file...] }. A file is a
+// project's when it is under its folder or matches one of its paths; `firmware` (a matcher of the firmware globs) says which of the
+// other files are firmware all the same, and those are `outside`: a firmware change no declared project builds.
+export function touchedFirmwareProjects(config, files, { isFirmware = () => false, toRegExp } = {}) {
+	const projects = firmwareProjects(config);
+	const hit = new Set();
+	const outside = [];
+	for (const raw of Array.isArray(files) ? files : []) {
+		const f = cleanDir(raw);
+		if (!f) continue;
+		const p = projects.find((x) => insideDir(f, x.dir) || (toRegExp && x.paths.some((g) => toRegExp(g).test(f))));
+		if (p) hit.add(p.dir);
+		else if (isFirmware(f)) outside.push(f);
+	}
+	return { projects: projects.filter((p) => hit.has(p.dir)).map((p) => p.dir), outside };
+}
+
 // With no argument the configuration in effect is checked, and so is each layer on its own: a required server turned off
 // in the user's file is a mistake even where the project's file turns it back on.
 // The DF_* model and effort variables in `env` are checked too, and in the layered form each bad model or effort names its layer.
@@ -823,6 +977,7 @@ export function validate(config, { env = process.env } = {}) {
 		const fw = firmwareImage(config);
 		if (fw.problem) problems.push(fw.problem);
 	}
+	problems.push(...firmwareProjectProblems(config));
 	// set but not used is fine; set and malformed is a mistake waiting for the day the type changes
 	const qemuTarget = dig(config, 'environment.qemu.target');
 	if ((type === 'qemu' || qemuTarget != null) && !Object.hasOwn(QEMU_TARGETS, qemuTarget ?? ''))
@@ -1293,6 +1448,19 @@ export function writeFromEnv({ from = process.cwd(), env = process.env, ifSet = 
 	return { code, messages, notes, wrote };
 }
 
+// The settings a firmware command of the CLI reads: the repository's, or with --project DIR the settings as that project of
+// environment.firmware sees them (an unknown folder is refused)
+function forProject(cfg) {
+	const at = process.argv.indexOf('--project');
+	if (at < 0) return cfg;
+	const p = firmwareProject(cfg, process.argv[at + 1] ?? '');
+	if (!p) {
+		console.error(`config: not a firmware project of environment.firmware: ${process.argv[at + 1] ?? ''}`);
+		process.exit(1);
+	}
+	return projectConfig(cfg, p);
+}
+
 if (isMain(import.meta.url)) {
 	const [cmd, arg] = process.argv.slice(2);
 	const flag = (name) => process.argv.slice(3).includes(name);
@@ -1353,15 +1521,52 @@ if (isMain(import.meta.url)) {
 		if (rows.some((r) => r.problem)) process.exit(1);
 	} else if (cmd === 'firmware-toolchain') {
 		// idf or pio: what a firmware environment builds with (qemu is idf; wokwi is environment.wokwi.toolchain); empty for any other type
-		console.log(firmwareToolchain(load()) ?? '');
+		console.log(firmwareToolchain(forProject(load())) ?? '');
 	} else if (cmd === 'firmware-image') {
 		// the pinned toolchain image of an idf or pio environment, for e2e-env.sh and the doctor; the reason on stderr otherwise
-		const fw = firmwareImage(load());
+		const fw = firmwareImage(forProject(load()));
 		if (fw.problem) {
 			console.error(`config: ${fw.problem}`);
 			process.exit(1);
 		}
 		console.log(fw.image);
+	} else if (cmd === 'firmware-projects') {
+		// the firmware projects of a mixed repository, one JSON line each, as e2e-env.sh and the doctor read them: with --dirs a,b only
+		// those (each must be declared), else all. A project whose image cannot be made carries its problem instead of an image.
+		const cfg = load();
+		const all = firmwareProjects(cfg);
+		const at = process.argv.indexOf('--dirs');
+		const wanted =
+			at > 0
+				? String(process.argv[at + 1] ?? '')
+						.split(',')
+						.map(cleanDir)
+						.filter(Boolean)
+				: all.map((p) => p.dir);
+		const unknown = wanted.filter((d) => !all.some((p) => p.dir === d));
+		if (unknown.length) {
+			console.error(`config: not a firmware project of environment.firmware: ${unknown.join(', ')}`);
+			process.exit(1);
+		}
+		for (const p of all.filter((x) => wanted.includes(x.dir))) {
+			const own = projectConfig(cfg, p);
+			const fw = firmwareImage(own);
+			const e = own.environment;
+			console.log(
+				JSON.stringify({
+					dir: p.dir,
+					service: p.service,
+					type: p.type,
+					toolchain: firmwareToolchain(own),
+					...(fw.problem ? { problem: fw.problem } : { image: fw.image }),
+					idfVersion: e.idf?.version ?? null,
+					qemuTarget: p.type === 'qemu' ? e.qemu?.target ?? null : null,
+					wokwiCli: p.type === 'wokwi' ? String(e.wokwi?.cliVersion ?? '').replace(/^v/, '') : null,
+					hilChip: p.type === 'hil' ? e.hil?.chip ?? null : null,
+					hilBoard: p.type === 'hil' ? e.hil?.board ?? null : null,
+				}),
+			);
+		}
 	} else if (cmd === 'validate') {
 		for (const n of notices()) console.error(`note: ${n}`);
 		const problems = validate();
@@ -1392,7 +1597,7 @@ if (isMain(import.meta.url)) {
 		process.exit(code);
 	} else {
 		console.error(
-			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-toolchain | firmware-image | validate | write-from-env [--if-set] [--force]',
+			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-toolchain [--project DIR] | firmware-image [--project DIR] | firmware-projects [--dirs A,B] | validate | write-from-env [--if-set] [--force]',
 		);
 		process.exit(3);
 	}

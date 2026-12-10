@@ -17,8 +17,15 @@
 #                  is plugged in, under its machine-wide lock, and records it in env.json as boardLock {id, chip, port, usbSerial};
 #                  no board free is exit 75, like the other caps. down (and scripts/cleanup.mjs) gives the board back; verify
 #                  checks the lock folder still names this worktree. Flashing it is the flasher role's alone (firmware-guard.mjs)
+#   environment.firmware (type none or compose: a repository that also holds firmware, one project per folder): the projects this
+#                  task touches (--firmware DIR[,DIR], else run.json's firmwareProjects, which lane.mjs records) each get a toolchain
+#                  service of their own, fw-<folder slug>, in .dev-factory/compose.fw.yml, in the same df-<key> project as the compose
+#                  stack (with none, that file is the whole project). Each is the service its type above would run, on its own image
+#                  and settings (the project's blocks over the repository's), with the worktree mounted at /project; env.json records
+#                  each project's exec under `firmware`. A task that touches no project starts what it always did. A hil project
+#                  claims its board as a hil environment does
 #
-#   e2e-env.sh up     [--worktree DIR] --key KEY [--ports canonical|direct|none] [--device]   start and verify
+#   e2e-env.sh up     [--worktree DIR] --key KEY [--ports canonical|direct|none] [--device] [--firmware DIR[,DIR]]   start and verify
 #   e2e-env.sh verify [--worktree DIR]                        re-check the environment contract
 #   e2e-env.sh down   [--worktree DIR]                        down -v and forget
 #   e2e-env.sh sweep                                          remove df-* projects with no live owner
@@ -71,6 +78,8 @@ cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }
 ENV_TYPE="$(cfg type)"; ENV_TYPE="${ENV_TYPE:-none}"
 # a firmware toolchain environment: its one service is always fw, and it serves nothing a ping could reach
 FW=""; case "$ENV_TYPE" in idf|pio|qemu|wokwi|hil) FW="$ENV_TYPE" ;; esac
+# the declared firmware projects of a mixed repository (environment.firmware, type none or compose), one JSON line each
+FW_DECLARED=""; [ -z "$FW" ] && FW_DECLARED="$(node "$SELF_DIR/config.mjs" firmware-projects 2>/dev/null || true)"
 # what it builds with: idf or pio (qemu is ESP-IDF's own support, so idf; wokwi and hil are environment.<type>.toolchain, idf by default)
 FW_TOOL=""
 case "$FW" in idf|qemu) FW_TOOL=idf ;; pio) FW_TOOL=pio ;; wokwi|hil) FW_TOOL="$(cfg "$FW.toolchain")"; FW_TOOL="${FW_TOOL:-idf}" ;; esac
@@ -82,6 +91,8 @@ PING_URL="${DF_PING_URL:-$(cfg pingUrl)}"
 [ -n "$FW" ] && PING_URL=""
 WEB_BASE_URL="$(cfg webBaseUrl)"
 PROCESS_CHECK="$(cfg processCheck)"
+# type none serves nothing either: its only stack is the toolchain services of a mixed repository
+[ "$ENV_TYPE" = none ] && { PING_URL=""; PROCESS_CHECK=""; }
 # seconds to wait for a fresh stack to answer: DF_READY_TIMEOUT, else environment.readyTimeout, else 900 (a first start installs dependencies)
 READY_TIMEOUT="${DF_READY_TIMEOUT:-$(cfg readyTimeout)}"; READY_TIMEOUT="${READY_TIMEOUT:-900}"
 # seconds one run of the process check may take (bounded only where a `timeout` command exists), and the pause between runs
@@ -121,7 +132,7 @@ exit_meaning() {
 }
 
 cmd="${1:-}"; [ -n "$cmd" ] && shift
-WORKTREE="$(pwd)"; KEY=""; DEVICE=0; PORTS=none; PORTS_FLAG=""; REMOTE=""; ACCOUNT=""
+WORKTREE="$(pwd)"; KEY=""; DEVICE=0; PORTS=none; PORTS_FLAG=""; REMOTE=""; ACCOUNT=""; FW_FLAG=""; FW_FLAG_SET=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --worktree) WORKTREE="$(cd "$2" && pwd)"; shift 2 ;;
@@ -129,6 +140,7 @@ while [ $# -gt 0 ]; do
     --device) DEVICE=1; shift ;;
     --remote) REMOTE="${2:-}"; shift 2 ;;
     --account) ACCOUNT="${2:-}"; shift 2 ;;
+    --firmware) FW_FLAG="${2:-}"; FW_FLAG_SET=1; shift 2 ;;
     --ports) case "${2:-}" in canonical|direct|none) PORTS="$2"; PORTS_FLAG="$2" ;; *) die "--ports must be canonical, direct or none" ;; esac; shift 2 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -153,7 +165,8 @@ RUN_DIR="$WORKTREE/.dev-factory"
 ENV_JSON="$RUN_DIR/env.json"
 COMPOSE_FILE="$WORKTREE/$COMPOSE_REL"
 OVERRIDE="$RUN_DIR/compose.override.yml"
-[ -n "$FW" ] && COMPOSE_FILE="$RUN_DIR/compose.fw.yml"
+FW_FILE="$RUN_DIR/compose.fw.yml"
+[ -n "$FW" ] && COMPOSE_FILE="$FW_FILE"
 FW_IMAGE=""
 
 project_for() { echo "df-$(echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g')"; }
@@ -169,8 +182,15 @@ valid_project() { printf '%s' "$1" | grep -Eq '^df-[a-z0-9_-]+$'; }
 env_get_path() { ENV_JSON="$ENV_JSON" node -e "try{const j=JSON.parse(require('fs').readFileSync(process.env.ENV_JSON,'utf8'));process.stdout.write(String(process.argv[1].split('.').reduce((o,k)=>o==null?undefined:o[k],j)??''))}catch(e){}" "$1"; }
 
 # the -f arguments: the compose file, and the override when there is one (a firmware stack's file is written whole, so a
-# leftover override from a compose type is never laid over it)
-compose_files() { COMPOSE_ARGS=(-f "$COMPOSE_FILE"); [ -z "$FW" ] && [ -f "$OVERRIDE" ] && COMPOSE_ARGS+=(-f "$OVERRIDE"); return 0; }
+# leftover override from a compose type is never laid over it). A mixed repository adds its toolchain services' file when this
+# task has one; with type none that file is the whole project.
+compose_files() {
+  if [ -n "$FW" ]; then COMPOSE_ARGS=(-f "$COMPOSE_FILE"); return 0; fi
+  if [ "$ENV_TYPE" = none ]; then COMPOSE_ARGS=(-f "$FW_FILE"); return 0; fi
+  COMPOSE_ARGS=(-f "$COMPOSE_FILE"); [ -f "$OVERRIDE" ] && COMPOSE_ARGS+=(-f "$OVERRIDE")
+  [ -n "$FW_DECLARED" ] && [ -f "$FW_FILE" ] && COMPOSE_ARGS+=(-f "$FW_FILE")
+  return 0
+}
 compose() { # compose <args...> using the recorded project
   local project="$1"; shift
   compose_files
@@ -249,34 +269,53 @@ write_override() { # write_override [DIRECT_URL]
 # would exit at once), with init so it stops at once. The worktree is mounted at /project, the working directory, and the same
 # owner and worktree labels as the override's let a sweep from any state folder tell who owns it. An idf image's tools are put
 # on PATH by /opt/esp/entrypoint.sh, which every command runs through (FW_ENTRY); IDF_GIT_SAFE_DIR lets its git read the mount.
-write_fw_compose() {
-  mkdir -p "$RUN_DIR"
+fw_service_yaml() { # fw_service_yaml SERVICE IMAGE TOOLCHAIN: one toolchain service of the compose file
   local owner wt
   owner="${DF_OWNER_PID:-$PPID}"
   wt="$(printf '%s' "$WORKTREE" | sed -e 's/\$/$$/g' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  echo "  $1:"
+  echo "    image: \"$2\""
+  echo "    pull_policy: never"
+  echo "    entrypoint: [\"tail\", \"-f\", \"/dev/null\"]"
+  echo "    init: true"
+  echo "    working_dir: /project"
+  echo "    volumes:"
+  echo "      - type: bind"
+  echo "        source: \"$wt\""
+  echo "        target: /project"
+  if [ "$3" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
+  echo "    labels:"
+  echo "      dev-factory: \"1\""
+  echo "      dev-factory.owner: \"$owner\""
+  echo "      dev-factory.worktree: \"$wt\""
+}
+write_fw_compose() {
+  mkdir -p "$RUN_DIR"
+  if [ -n "$FW" ]; then
+    {
+      echo "# written by dev-factory (scripts/e2e-env.sh) for environment.type $FW; changed only through the settings"
+      echo "services:"
+      fw_service_yaml fw "$FW_IMAGE" "$FW_TOOL"
+    } > "$COMPOSE_FILE"
+    rm -f "$OVERRIDE"
+    return 0
+  fi
+  # a mixed repository: one service per firmware project this task touches, each on its own image, the whole worktree mounted so a
+  # project can include a folder beside it (a header shared with the server)
+  local i=0
   {
-    echo "# written by dev-factory (scripts/e2e-env.sh) for environment.type $FW; changed only through the settings"
+    echo "# written by dev-factory (scripts/e2e-env.sh) for the firmware projects of environment.firmware this task touches"
     echo "services:"
-    echo "  fw:"
-    echo "    image: \"$FW_IMAGE\""
-    echo "    pull_policy: never"
-    echo "    entrypoint: [\"tail\", \"-f\", \"/dev/null\"]"
-    echo "    init: true"
-    echo "    working_dir: /project"
-    echo "    volumes:"
-    echo "      - type: bind"
-    echo "        source: \"$wt\""
-    echo "        target: /project"
-    if [ "$FW_TOOL" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
-    echo "    labels:"
-    echo "      dev-factory: \"1\""
-    echo "      dev-factory.owner: \"$owner\""
-    echo "      dev-factory.worktree: \"$wt\""
-  } > "$COMPOSE_FILE"
-  rm -f "$OVERRIDE"
+    while [ "$i" -lt "$MIX_N" ]; do fw_service_yaml "${P_SVC[$i]}" "${P_IMAGE[$i]}" "${P_TOOL[$i]}"; i=$((i + 1)); done
+  } > "$FW_FILE"
 }
 # what a command inside fw runs through: the idf image's entrypoint, which sources export.sh; nothing for pio
 FW_ENTRY=""; [ "$FW_TOOL" = idf ] && FW_ENTRY=/opt/esp/entrypoint.sh
+# the toolchain service the checks and installs below run in, as whom, and the release it must report: fw and the repository's
+# settings, or one project of a mixed repository (use_project). environment.user is the compose stack's; a project's toolchain image
+# runs as its own user.
+FW_SVC=fw; FW_USER="$SERVICE_USER"; FW_IDF_WANT="$(cfg idf.version)"; FW_PROJECT=""
+FW_EXEC=(exec -T); [ -n "$FW_USER" ] && FW_EXEC+=(-u "$FW_USER"); FW_EXEC+=("$FW_SVC")
 
 # The QEMU a qemu environment runs: the C3 is a RISC-V core, the other chips Espressif's QEMU emulates are Xtensa (config.mjs
 # QEMU_TARGETS; validate refuses any other target)
@@ -287,6 +326,73 @@ if [ "$FW" = qemu ]; then
 fi
 WOKWI_CLI_VERSION=""; [ "$FW" = wokwi ] && { WOKWI_CLI_VERSION="$(cfg wokwi.cliVersion)"; WOKWI_CLI_VERSION="${WOKWI_CLI_VERSION#v}"; }
 HIL_CHIP=""; HIL_BOARD=""; [ "$FW" = hil ] && { HIL_CHIP="$(cfg hil.chip)"; HIL_BOARD="$(cfg hil.board)"; }
+
+# ---- The firmware projects of a mixed repository ----
+# MIX_N projects, index by index in P_DIR, P_SVC, P_TYPE, P_TOOL, P_IMAGE, P_PROBLEM, P_QEMU, P_WOKWI, P_CHIP, P_BOARD and P_IDFV,
+# as config.mjs firmware-projects resolves them (each project's settings over the repository's). Arrays of one value per index, as
+# bash 3.2 has no associative arrays.
+MIX_N=0
+P_DIR=(); P_SVC=(); P_TYPE=(); P_TOOL=(); P_IMAGE=(); P_PROBLEM=(); P_QEMU=(); P_WOKWI=(); P_CHIP=(); P_BOARD=(); P_IDFV=()
+# load_projects DIRS: the projects named (a comma list) into the arrays; 1, with the reason on stderr, when one is not declared
+load_projects() {
+  local lines line us; us="$(printf '\037')"
+  MIX_N=0; P_DIR=(); P_SVC=(); P_TYPE=(); P_TOOL=(); P_IMAGE=(); P_PROBLEM=(); P_QEMU=(); P_WOKWI=(); P_CHIP=(); P_BOARD=(); P_IDFV=()
+  [ -n "$1" ] || return 0
+  lines="$(node "$SELF_DIR/config.mjs" firmware-projects --dirs "$1" 2>&1)" || { printf '%s\n' "${lines#config: }" >&2; return 1; }
+  lines="$(printf '%s\n' "$lines" | node -e '
+    const sep = String.fromCharCode(31);
+    for (const l of require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean)) {
+      const p = JSON.parse(l), v = (x) => (x == null ? "" : String(x).replace(/[\x00-\x1f]/g, " "));
+      console.log([p.dir, p.service, p.type, p.toolchain, p.image, p.problem, p.qemuTarget, p.wokwiCli, p.hilChip, p.hilBoard, p.idfVersion].map(v).join(sep) + sep);
+    }')" || return 1
+  while IFS="$us" read -r P_DIR[$MIX_N] P_SVC[$MIX_N] P_TYPE[$MIX_N] P_TOOL[$MIX_N] P_IMAGE[$MIX_N] P_PROBLEM[$MIX_N] P_QEMU[$MIX_N] P_WOKWI[$MIX_N] P_CHIP[$MIX_N] P_BOARD[$MIX_N] P_IDFV[$MIX_N] _rest; do
+    MIX_N=$((MIX_N + 1))
+  done <<EOF_PROJECTS
+$lines
+EOF_PROJECTS
+  # a here-document of an empty string is one empty line
+  [ "$MIX_N" = 1 ] && [ -z "${P_DIR[0]}" ] && MIX_N=0
+  return 0
+}
+# use_project I: the globals the toolchain functions read (FW, FW_TOOL, FW_ENTRY, FW_SVC, FW_EXEC, QEMU_*, WOKWI_CLI_VERSION, HIL_*,
+# FW_IDF_WANT, FW_PROJECT) set to project I's
+use_project() {
+  local i="$1"
+  FW="${P_TYPE[$i]}"; FW_TOOL="${P_TOOL[$i]}"; FW_ENTRY=""; [ "$FW_TOOL" = idf ] && FW_ENTRY=/opt/esp/entrypoint.sh
+  FW_SVC="${P_SVC[$i]}"; FW_USER=""; FW_EXEC=(exec -T "$FW_SVC"); FW_IDF_WANT="${P_IDFV[$i]}"; FW_PROJECT="${P_DIR[$i]}"
+  QEMU_TARGET="${P_QEMU[$i]}"; QEMU_ARCH=""; [ "$FW" = qemu ] && { case "$QEMU_TARGET" in esp32c3) QEMU_ARCH=riscv32 ;; *) QEMU_ARCH=xtensa ;; esac; }
+  WOKWI_CLI_VERSION="${P_WOKWI[$i]}"; HIL_CHIP="${P_CHIP[$i]}"; HIL_BOARD="${P_BOARD[$i]}"
+}
+# the folders this task's projects are: --firmware, else run.json's firmwareProjects (lane.mjs --record), as a comma list
+wanted_projects() {
+  if [ -n "$FW_FLAG_SET" ]; then printf '%s' "$FW_FLAG"; return 0; fi
+  node -e 'try{const l=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).firmwareProjects;if(Array.isArray(l))process.stdout.write(l.filter((x)=>typeof x==="string"&&!x.includes(",")).join(","))}catch(e){}' "$RUN_DIR/run.json"
+}
+# the folders env.json recorded toolchain services for, as a comma list (only ever compared with, and checked against, the settings)
+recorded_projects() {
+  ENV_JSON="$ENV_JSON" node -e 'try{const f=JSON.parse(require("fs").readFileSync(process.env.ENV_JSON,"utf8")).firmware;if(f&&typeof f==="object")process.stdout.write(Object.keys(f).filter((x)=>!x.includes(",")).join(","))}catch(e){}'
+}
+# covers HAVE WANT: every folder of the comma list WANT is in HAVE
+covers() { node -e 'const h=process.argv[1].split(",");process.exit(process.argv[2].split(",").filter(Boolean).every((d)=>h.includes(d))?0:1)' "$1" "$2"; }
+# record_firmware PROJECT: each project's service, toolchain, image and exec, added to env.json as firmware {dir: {...}}
+record_firmware() {
+  local i=0 args=() ex
+  while [ "$i" -lt "$MIX_N" ]; do
+    ex="docker compose -f $(printf '%q' "$FW_FILE") -p $1 exec -T ${P_SVC[$i]}"; [ "${P_TOOL[$i]}" = idf ] && ex="$ex /opt/esp/entrypoint.sh"
+    args+=("${P_DIR[$i]}" "${P_SVC[$i]}" "${P_TYPE[$i]}" "${P_TOOL[$i]}" "${P_IMAGE[$i]}" "$ex" "${P_QEMU[$i]}" "${P_WOKWI[$i]}")
+    i=$((i + 1))
+  done
+  ENV_JSON="$ENV_JSON" DF_FW_FILE="$FW_FILE" node -e '
+    const f = process.env.ENV_JSON, a = process.argv.slice(1);
+    const j = JSON.parse(require("fs").readFileSync(f, "utf8"));
+    j.firmwareComposeFile = process.env.DF_FW_FILE;
+    j.firmware = {};
+    for (let i = 0; i + 7 < a.length; i += 8) {
+      const [dir, service, type, toolchain, image, exec, qemuTarget, wokwiCli] = a.slice(i, i + 8);
+      j.firmware[dir] = { service, type, toolchain, image, exec, ...(qemuTarget ? { qemuTarget } : {}), ...(wokwiCli ? { wokwiCli } : {}) };
+    }
+    require("fs").writeFileSync(f, JSON.stringify(j, null, 2));' "${args[@]}"
+}
 
 # The board of a hil environment (scripts/boards.mjs). hil_claim: a free registered board matching environment.hil.chip and
 # environment.hil.board, lent to this repository, plugged in, locked for this worktree (one it holds already comes first, so a
@@ -327,11 +433,11 @@ fw_install() { # fw_install PROJECT: 0 when the emulator or simulator is there; 
   local project="$1" rc out="$RUN_DIR/fw-install.out"
   case "$FW" in
     qemu)
-      STEP="qemu install"; log "installing qemu-$QEMU_ARCH in fw when the image lacks it"
-      compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" bash -c "$QEMU_INSTALL_SH" qemu "$QEMU_ARCH" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
+      STEP="qemu install"; log "installing qemu-$QEMU_ARCH in $FW_SVC when the image lacks it"
+      compose "$project" "${FW_EXEC[@]}" "$FW_ENTRY" bash -c "$QEMU_INSTALL_SH" qemu "$QEMU_ARCH" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
     wokwi)
-      STEP="wokwi-cli install"; log "installing wokwi-cli $WOKWI_CLI_VERSION in fw"
-      compose "$project" exec -T -u 0 fw sh -c "$WOKWI_INSTALL_SH" wokwi "$WOKWI_CLI_VERSION" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
+      STEP="wokwi-cli install"; log "installing wokwi-cli $WOKWI_CLI_VERSION in $FW_SVC"
+      compose "$project" exec -T -u 0 "$FW_SVC" sh -c "$WOKWI_INSTALL_SH" wokwi "$WOKWI_CLI_VERSION" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
     *) return 0 ;;
   esac
   [ "$rc" = 0 ] && return 0
@@ -498,40 +604,41 @@ do_verify_remote() {
 fw_check() {
   local project="$1" out rc want got
   if [ "$FW_TOOL" = idf ]; then
-    out="$(compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" idf.py --version </dev/null 2>&1)"; rc=$?
-    want="$(cfg idf.version)"; want="${want#v}"
+    out="$(compose "$project" "${FW_EXEC[@]}" "$FW_ENTRY" idf.py --version </dev/null 2>&1)"; rc=$?
+    want="${FW_IDF_WANT#v}"
     got="$(printf '%s\n' "$out" | sed -n 's/.*ESP-IDF v\{0,1\}\([0-9][0-9A-Za-z.+-]*\).*/\1/p' | tail -n 1)"
     if [ "$rc" != 0 ]; then
-      echo "idf.py --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+      echo "idf.py --version failed in $FW_SVC ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
     elif [ -z "$got" ]; then
-      echo "idf.py --version in fw printed no ESP-IDF version: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+      echo "idf.py --version in $FW_SVC printed no ESP-IDF version: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
     else
-      case "$got" in "$want"|"$want"-*) ;; *) echo "the toolchain in fw is ESP-IDF v$got, but environment.idf.version pins v$want (image $(fw_image_shown))" ;; esac
+      case "$got" in "$want"|"$want"-*) ;; *) echo "the toolchain in $FW_SVC is ESP-IDF v$got, but environment.idf.version pins v$want$([ -n "$FW_PROJECT" ] && echo " for $FW_PROJECT") (image $(fw_image_shown))" ;; esac
     fi
   else
-    out="$(compose "$project" "${EXEC_ARGS[@]}" pio --version </dev/null 2>&1)"; rc=$?
-    [ "$rc" = 0 ] || echo "pio --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    out="$(compose "$project" "${FW_EXEC[@]}" pio --version </dev/null 2>&1)"; rc=$?
+    [ "$rc" = 0 ] || echo "pio --version failed in $FW_SVC ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
   fi
   if [ "$FW" = qemu ]; then
-    out="$(compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" "qemu-system-$QEMU_ARCH" --version </dev/null 2>&1)"; rc=$?
-    [ "$rc" = 0 ] || echo "qemu-system-$QEMU_ARCH --version failed in fw ($(exit_meaning "$rc")), so environment.qemu.target $QEMU_TARGET cannot run: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200) (an image without QEMU's libraries needs them added by an environment.setup step run as root)"
+    out="$(compose "$project" "${FW_EXEC[@]}" "$FW_ENTRY" "qemu-system-$QEMU_ARCH" --version </dev/null 2>&1)"; rc=$?
+    [ "$rc" = 0 ] || echo "qemu-system-$QEMU_ARCH --version failed in $FW_SVC ($(exit_meaning "$rc")), so environment.qemu.target $QEMU_TARGET cannot run: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200) (an image without QEMU's libraries needs them added by an environment.setup step run as root)"
   fi
   if [ "$FW" = wokwi ]; then
-    out="$(compose "$project" "${EXEC_ARGS[@]}" wokwi-cli --version </dev/null 2>&1)"; rc=$?
-    if [ "$rc" != 0 ]; then echo "wokwi-cli --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
-    elif ! printf '%s\n' "$out" | grep -qF "$WOKWI_CLI_VERSION"; then echo "wokwi-cli in fw is not $WOKWI_CLI_VERSION, the release environment.wokwi.cliVersion pins: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"; fi
+    out="$(compose "$project" "${FW_EXEC[@]}" wokwi-cli --version </dev/null 2>&1)"; rc=$?
+    if [ "$rc" != 0 ]; then echo "wokwi-cli --version failed in $FW_SVC ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    elif ! printf '%s\n' "$out" | grep -qF "$WOKWI_CLI_VERSION"; then echo "wokwi-cli in $FW_SVC is not $WOKWI_CLI_VERSION, the release environment.wokwi.cliVersion pins: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"; fi
     # the token's presence only, never its value: wokwi-run.mjs passes it to each run and the run fails without it
     node "$SELF_DIR/wokwi-run.mjs" token --worktree "$WORKTREE" >/dev/null 2>&1 || echo "WOKWI_CLI_TOKEN is not set: store it with dev-factory settings set secret:WOKWI_CLI_TOKEN (a Wokwi CI token, from the Wokwi CI dashboard)"
   fi
   return 0
 }
-fw_image_shown() { node "$SELF_DIR/config.mjs" firmware-image 2>/dev/null || echo unknown; }
+fw_image_shown() { if [ -n "$FW_PROJECT" ]; then node "$SELF_DIR/config.mjs" firmware-image --project "$FW_PROJECT" 2>/dev/null || echo unknown; else node "$SELF_DIR/config.mjs" firmware-image 2>/dev/null || echo unknown; fi; }
 
 do_verify() {
   if [ "$(env_get mode)" = remote ]; then do_verify_remote; return $?; fi
   if [ "$ENV_TYPE" = none ]; then
     [ -f "$ENV_JSON" ] || die "no environment recorded in $ENV_JSON"
-    return 0
+    # a mixed repository's task with firmware has its toolchain services to check; any other has nothing
+    [ -n "$(env_get project)" ] && [ -n "$FW_DECLARED" ] || return 0
   fi
   local project; project="$(env_get project)"
   [ -n "$project" ] || die "no environment recorded in $ENV_JSON"
@@ -566,8 +673,21 @@ do_verify() {
     local fw_problems; fw_problems="$(fw_check "$project")"
     [ -n "$fw_problems" ] && add "$fw_problems"
   fi
+  # the projects env.json names are checked with the settings' values for each, never env.json's (the run can write it)
+  local mixed_hil=""
+  if [ -n "$FW_DECLARED" ] && [ -n "$(recorded_projects)" ]; then
+    local load_err; load_err="$(load_projects "$(recorded_projects)" 2>&1)" || add "the firmware projects env.json records are not all in environment.firmware: $load_err"
+    load_projects "$(recorded_projects)" 2>/dev/null || MIX_N=0
+    local i=0 p_problems
+    while [ "$i" -lt "$MIX_N" ]; do
+      p_problems="$( use_project "$i"; fw_check "$project" )"
+      [ -n "$p_problems" ] && add "$p_problems"
+      [ "${P_TYPE[$i]}" = hil ] && mixed_hil=1
+      i=$((i + 1))
+    done
+  fi
   # the board is read from the lock folder, which the run cannot write, never from env.json's boardLock, which it can
-  if [ "$FW" = hil ]; then
+  if [ "$FW" = hil ] || [ -n "$mixed_hil" ]; then
     local held; held="$(node "$SELF_DIR/boards.mjs" held --worktree "$WORKTREE" --any-owner 2>/dev/null)"
     case "$held" in *'"id"'*) ;; *) add "this worktree holds no board of the bench (its lock is gone, or another run took it over): run up again to claim one" ;; esac
   fi
@@ -729,15 +849,33 @@ do_up() {
   rm -f "$RUN_DIR/env-failure.json"
   UP_RUNNING=1; STEP=settings
   [ -n "$REMOTE" ] && { STEP=remote; do_up_remote; return 0; }
-  [ "$ENV_TYPE" = none ] && { do_up_none; return 0; }
+  # a mixed repository: the firmware projects this task touches, each declared, in the checkout, and with an image it can pin
+  if [ -n "$FW_DECLARED" ]; then
+    local wanted load_err i=0
+    wanted="$(wanted_projects)"
+    load_err="$(load_projects "$wanted" 2>&1)" || die "--firmware or run.json names a folder that is not a firmware project: ${load_err}"
+    load_projects "$wanted"
+    while [ "$i" -lt "$MIX_N" ]; do
+      [ -d "$WORKTREE/${P_DIR[$i]}" ] || die "the firmware project ${P_DIR[$i]} of environment.firmware is not a folder of this checkout"
+      [ -n "${P_PROBLEM[$i]}" ] && die "firmware project ${P_DIR[$i]}: ${P_PROBLEM[$i]}"
+      case "${P_TYPE[$i]}:${P_QEMU[$i]}" in qemu:esp32|qemu:esp32s3|qemu:esp32c3|idf:*|pio:*|wokwi:*|hil:*) ;; *) die "firmware project ${P_DIR[$i]}: qemu.target must be esp32, esp32s3 or esp32c3 (the chips Espressif's QEMU emulates)" ;; esac
+      if [ "${P_TYPE[$i]}" = wokwi ] && ! printf '%s' "${P_WOKWI[$i]}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then die "firmware project ${P_DIR[$i]}: wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest)"; fi
+      [ "${P_TYPE[$i]}" = hil ] && [ -z "${P_CHIP[$i]}" ] && die "firmware project ${P_DIR[$i]}: hil.chip is required for a hil project"
+      i=$((i + 1))
+    done
+    [ "$MIX_N" -gt 0 ] && [ "$ENV_TYPE" = none ] && { DEVICE=0; PORTS=none; }
+  fi
+  [ "$ENV_TYPE" = none ] && [ "$MIX_N" = 0 ] && { do_up_none; return 0; }
   if [ -n "$FW" ]; then
     FW_IMAGE="$(node "$SELF_DIR/config.mjs" firmware-image 2>&1)" || die "${FW_IMAGE#config: }"
     # what the emulator or simulator needs before anything starts (config.mjs validate says the same)
     case "$FW:$QEMU_TARGET" in qemu:esp32|qemu:esp32s3|qemu:esp32c3|idf:*|pio:*|wokwi:*|hil:*) ;; *) die "environment.qemu.target must be esp32, esp32s3 or esp32c3 (the chips Espressif's QEMU emulates)" ;; esac
     if [ "$FW" = wokwi ] && ! printf '%s' "$WOKWI_CLI_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then die "environment.wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest)"; fi
     [ "$FW" = hil ] && [ -z "$HIL_CHIP" ] && die "environment.hil.chip is required when environment.type is hil: the chip the firmware is built for, so no board of another chip is claimed"
-  else
+  elif [ "$ENV_TYPE" = compose ]; then
     [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
+    # a toolchain file of an earlier task's projects is not this one's
+    [ "$MIX_N" = 0 ] && rm -f "$FW_FILE"
   fi
   local project; project="$(project_for "$KEY")"
   local direct="" rc
@@ -761,7 +899,19 @@ do_up() {
   local replace=0
   if [ "$have" -lt "$want" ]; then replace=1
   elif [ "$DEVICE" = 1 ] && [ "$(env_get mode)" = device ] && [ "$(env_get ports)" != "$PORTS" ]; then replace=1; fi
-  if [ "$recorded" = "$project" ] && [ "$replace" = 1 ]; then
+  # a resumed task that now touches a firmware project its stack has no toolchain service for gets a stack with all of them
+  local fw_wanted="" fw_have=""
+  if [ "$MIX_N" -gt 0 ]; then
+    fw_wanted="$(i=0; while [ "$i" -lt "$MIX_N" ]; do printf '%s,' "${P_DIR[$i]}"; i=$((i + 1)); done)"
+    fw_have="$(recorded_projects)"
+    covers "$fw_have" "$fw_wanted" || replace=2
+  fi
+  if [ "$recorded" = "$project" ] && [ "$replace" = 2 ]; then
+    log "recorded stack has the firmware projects [$fw_have], this run needs [${fw_wanted%,}]: replacing $project"
+    do_down_quiet "$project"
+    rm -f "$ENV_JSON"
+    recorded=""
+  elif [ "$recorded" = "$project" ] && [ "$replace" = 1 ]; then
     log "recorded stack is $(env_get mode) with ports $(env_get ports), this run needs $(want_mode) with ports $PORTS: replacing $project"
     do_down_quiet "$project"
     rm -f "$ENV_JSON"
@@ -770,6 +920,13 @@ do_up() {
   if [ "$recorded" = "$project" ] && ( UP_RUNNING=0; do_verify ) >/dev/null 2>&1; then
     STEP="mobile lane"
     if [ "$FW" = hil ]; then STEP=board; hil_claim; record_board; fi
+    if [ "$MIX_N" -gt 0 ]; then
+      local j=0
+      while [ "$j" -lt "$MIX_N" ]; do
+        if [ "${P_TYPE[$j]}" = hil ]; then ( use_project "$j"; STEP=board; hil_claim; record_board ) || exit $?; fi
+        j=$((j + 1))
+      done
+    fi
     mark_live "$project"
     case "$(env_get mode)" in
       device|canonical) [ "$(env_get ports)" = direct ] || { mkdir -p "$PORTS_DIR/ports.lock"; echo "${DF_OWNER_PID:-$PPID}" > "$PORTS_DIR/ports.lock/owner"; } ;;
@@ -804,6 +961,16 @@ do_up() {
   local web=""
   # a board before anything starts: with none free the start is refused (75) and nothing is left to take down
   if [ "$FW" = hil ]; then STEP=board; hil_claim; log "claimed board $(printf '%s' "$BOARD_JSON" | node -e 'const b=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(b.id+" ("+b.chip+", "+b.port+")")')"; fi
+  # a hil project of a mixed repository claims its board the same way (validate allows one); BOARD_JSON is kept for record_board
+  local mixed_board="" k=0
+  while [ "$k" -lt "$MIX_N" ]; do
+    if [ "${P_TYPE[$k]}" = hil ]; then
+      STEP=board; mixed_board="$( use_project "$k"; hil_claim >/dev/null; printf '%s' "$BOARD_JSON" )" || exit $?
+      BOARD_JSON="$mixed_board"
+      log "claimed board for ${P_DIR[$k]}: $(printf '%s' "$BOARD_JSON" | node -e 'const b=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(b.id+" ("+b.chip+", "+b.port+")")')"
+    fi
+    k=$((k + 1))
+  done
   if [ -n "$FW" ]; then
     write_fw_compose
     # the command a builder runs a build or a host test with, as the skill and the guard's refusal name it
@@ -812,11 +979,19 @@ do_up() {
       ${QEMU_TARGET:+qemuTarget="$QEMU_TARGET"} ${WOKWI_CLI_VERSION:+wokwiCli="$WOKWI_CLI_VERSION"} \
       exec="docker compose -f $(printf '%q' "$COMPOSE_FILE") -p $project exec -T${SERVICE_USER:+ -u $(printf '%q' "$SERVICE_USER")} fw${FW_ENTRY:+ $FW_ENTRY}"
     [ "$FW" = hil ] && record_board
+  elif [ "$ENV_TYPE" = none ]; then
+    # a mixed repository of type none: the toolchain services are the whole project
+    write_fw_compose
+    write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$FW_FILE" override="" \
+      mode=none ports=none webBaseUrl="" type=none
+    record_firmware "$project"
+    [ -n "$mixed_board" ] && record_board
   else
     write_override "$direct"
     case "$PORTS" in canonical) web="$WEB_BASE_URL" ;; direct) web="$direct" ;; esac
     write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$COMPOSE_FILE" override="$OVERRIDE" \
       mode="$(want_mode)" ports="$PORTS" webBaseUrl="$web"
+    if [ "$MIX_N" -gt 0 ]; then write_fw_compose; record_firmware "$project"; [ -n "$mixed_board" ] && record_board; fi
   fi
   mark_live "$project"
 
@@ -836,19 +1011,36 @@ do_up() {
       docker pull "$FW_IMAGE" 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
       [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "could not pull $FW_IMAGE ($(exit_meaning "$rc")): check the name and tag, or run docker pull $FW_IMAGE"; }
     fi
-  else
+  elif [ "$ENV_TYPE" = compose ]; then
     STEP=build
     compose "$project" build 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose build failed ($(exit_meaning "$rc"))"; }
   fi
+  # each firmware project's pinned image, pulled once when this machine does not have it yet
+  local m=0 img
+  while [ "$m" -lt "$MIX_N" ]; do
+    img="${P_IMAGE[$m]}"; STEP=pull
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
+      log "pulling $img for ${P_DIR[$m]}"
+      docker pull "$img" 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
+      [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "could not pull $img for the firmware project ${P_DIR[$m]} ($(exit_meaning "$rc")): check the name and tag, or run docker pull $img"; }
+    fi
+    m=$((m + 1))
+  done
   STEP=up
   compose "$project" up -d 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
   [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose up failed ($(exit_meaning "$rc"))"; }
   if [ -n "$FW" ]; then
     fw_install "$project" || die "$STEP failed ($(exit_meaning "$FAIL_CODE")): see the lines above"
   fi
+  local n=0
+  while [ "$n" -lt "$MIX_N" ]; do
+    ( use_project "$n"; fw_install "$project" ) || { STEP="${P_DIR[$n]}: install"; FAIL_TAIL="$RUN_DIR/fw-install.out"; die "the emulator or simulator of the firmware project ${P_DIR[$n]} could not be installed: see the lines above"; }
+    n=$((n + 1))
+  done
   STEP=setup
-  run_setup "$project" || die "setup $SETUP_FAILED"
+  # environment.setup is the compose stack's: type none has no service to run it in
+  [ "$ENV_TYPE" = none ] || run_setup "$project" || die "setup $SETUP_FAILED"
   FAIL_CODE=""; FAIL_TAIL=""
   # setup steps may refresh lockfiles: seal them so QA does not read them as the ticket's edits
   node "$SELF_DIR/env-build-files.mjs" seal --worktree "$WORKTREE" >&2 || true
@@ -924,6 +1116,7 @@ do_down() {
   do_down_quiet "$project"
   rm -f "$ENV_JSON"
   [ -n "$FW" ] && rm -f "$COMPOSE_FILE"
+  [ -n "$FW_DECLARED" ] && rm -f "$FW_FILE"
   log "down: $project"
 }
 
@@ -978,5 +1171,5 @@ case "$cmd" in
   verify) do_verify ;;
   down) do_down ;;
   sweep) do_sweep ;;
-  *) echo "usage: e2e-env.sh up|verify|down|sweep [--worktree DIR] [--key KEY] [--ports canonical|direct|none] [--device] [--remote ENV [--account NAME]]" >&2; exit 3 ;;
+  *) echo "usage: e2e-env.sh up|verify|down|sweep [--worktree DIR] [--key KEY] [--ports canonical|direct|none] [--device] [--firmware DIR[,DIR]] [--remote ENV [--account NAME]]" >&2; exit 3 ;;
 esac

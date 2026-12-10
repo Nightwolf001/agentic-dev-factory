@@ -1,0 +1,20 @@
+# QA profiles of a device repository: a NestJS server tested on the host, a TypeScript package shared with the firmware, and two
+# firmware projects (environment.firmware), each run in its own toolchain service. A task that changes the server and a firmware
+# project writes both kinds of case into its one run.
+service:
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/*.spec.ts"
+firmware:
+  runner: pytest-embedded
+  firmwareGlobs:
+    - "firmware/**"
+    - "**/sdkconfig*"
+    - "**/platformio.ini"
+    - "**/partitions.csv"
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/test/**"
+    - "**/pytest_*.py"

@@ -43,7 +43,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fwCaseLines, listCaseFiles, casesDirFor, serialVerdict } from '../bin/qa.mjs';
 import { heldBoard } from './boards.mjs';
-import { get, load } from './config.mjs';
+import { firmwareProject, get, load, projectConfig } from './config.mjs';
 import { SECURE_WHY, enablesSecurity } from './firmware-guard.mjs';
 import { pendingCapture } from './debug-lib.mjs';
 import { benchProblem, hilDir, infraErrors, readCases, readVerdicts, stageVerdict } from './flash-verdict.mjs';
@@ -115,6 +115,13 @@ function remember(root, head, slug, result) {
 	walk.cases[slug] = { ...result, at: new Date().toISOString() };
 	writeJson(file, walk);
 }
+
+// The settings of the firmware project --app names in a mixed repository (environment.firmware), whose heap limit is its own; the
+// repository's settings for any other app folder
+const projectSettings = (cfg, app) => {
+	const p = app ? firmwareProject(cfg, app) : null;
+	return p ? projectConfig(cfg, p) : cfg;
+};
 
 // Flashes and runs one pytest-embedded test on the held board. run: injectable spawnSync for tests.
 export function walk({
@@ -215,7 +222,7 @@ export function walk({
 		}
 		port = again;
 	}
-	const heapMinFree = get('qa.firmware.heapMinFreeBytes', { config: cfg }) ?? null;
+	const heapMinFree = get('qa.firmware.heapMinFreeBytes', { config: projectSettings(cfg, app) }) ?? null;
 	const lines = { expect, fail, heapOff, heapMinFree: Number.isInteger(heapMinFree) ? heapMinFree : null };
 	let { text, exitCode } = capture(port);
 	let c = classifyCapture(text, { exitCode, ...lines });

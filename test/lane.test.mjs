@@ -322,3 +322,81 @@ test("the CLI records lanes, reads the repository's firmwareGlobs and drops firm
 	assert.deepEqual(resolve('Fix `device/main/app.c`').lanes, ['sim']);
 	assert.deepEqual(resolve('Raise the stack size in sdkconfig.defaults').lanes, ['web'], 'the repository list replaces the default one');
 });
+
+// A mixed repository (environment.firmware): a server on the host, firmware projects each with its own toolchain
+const mixed = {
+	...shipped,
+	environment: {
+		...shipped.environment,
+		type: 'none',
+		idf: { version: 'v5.4.1', image: null },
+		firmware: [
+			{ dir: 'firmware/main-dfr1154', type: 'idf', paths: ['shared/screen_link/**'] },
+			{ dir: 'firmware/screen-cyd', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+			{ dir: 'devices/bench', type: 'hil', hil: { chip: 'esp32s3' } },
+		],
+	},
+};
+
+test('environment.firmware: a server-only task keeps its normal lane and touches no firmware project', () => {
+	const r = classifyLane({ files: ['server/src/app.service.ts', 'server/test/app.e2e-spec.ts'], cfg: mixed });
+	assert.deepEqual(r.lanes, ['web']);
+	assert.deepEqual(r.firmwareProjects, []);
+	assert.deepEqual(r.firmwareOutside, []);
+});
+
+test('environment.firmware: a firmware-only task is sim and names its one project', () => {
+	const r = classifyLane({ files: ['firmware/main-dfr1154/main/app.c'], cfg: mixed });
+	assert.deepEqual(r.lanes, ['sim']);
+	assert.deepEqual(r.firmwareProjects, ['firmware/main-dfr1154']);
+	assert.match(r.reason, /in firmware\/main-dfr1154/);
+	// a project's own paths (a header shared with the server) are that project's
+	assert.deepEqual(classifyLane({ files: ['shared/screen_link/frame.h'], cfg: mixed }).firmwareProjects, ['firmware/main-dfr1154']);
+});
+
+test('environment.firmware: a mixed task gets both walks; two projects with different toolchains are both named', () => {
+	const r = classifyLane({
+		files: ['firmware/screen-cyd/src/main.cpp', 'firmware/main-dfr1154/main/link.c', 'server/src/link.controller.ts'],
+		cfg: mixed,
+	});
+	assert.deepEqual(r.lanes, ['sim', 'web']);
+	assert.deepEqual(r.firmwareProjects, ['firmware/main-dfr1154', 'firmware/screen-cyd']);
+	// on a fresh run the paths the text names decide
+	const named = classifyLane({ textFiles: ['firmware/screen-cyd/src/ui.cpp'], cfg: mixed });
+	assert.deepEqual(named.firmwareProjects, ['firmware/screen-cyd']);
+	// a fw case names its project in its front matter
+	const fromCase = classifyLane({ cases: [{ name: 'boot.fw.md', text: '---\nproject: firmware/screen-cyd\n---\n# Boot\n' }], cfg: mixed });
+	assert.deepEqual(fromCase.lanes, ['sim']);
+	assert.deepEqual(fromCase.firmwareProjects, ['firmware/screen-cyd']);
+});
+
+test('environment.firmware: a hil project is the hil lane; a firmware file outside every project is named, documentation is not', () => {
+	assert.deepEqual(classifyLane({ files: ['devices/bench/main/main.c'], cfg: mixed }).lanes, ['hil']);
+	const out = classifyLane({ files: ['firmware/old-board/sdkconfig', 'firmware/README.md'], cfg: mixed });
+	assert.deepEqual(out.lanes, ['sim']);
+	assert.deepEqual(out.firmwareProjects, []);
+	assert.deepEqual(out.firmwareOutside, ['firmware/old-board/sdkconfig']);
+	// a repository without environment.firmware records nothing new
+	assert.equal(classifyLane({ files: ['firmware/x/main.c'], cfg: shipped }).firmwareProjects, undefined);
+});
+
+test('environment.firmware: --record writes firmwareProjects and firmwareOutside into run.json', () => {
+	const w = fs.mkdtempSync(path.join(os.tmpdir(), 'df-lane-mixed-'));
+	fs.mkdirSync(path.join(w, '.dev-factory'), { recursive: true });
+	fs.mkdirSync(path.join(w, 'firmware', 'screen-cyd', 'src'), { recursive: true });
+	fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key: 'DEV-7', role: 'builder' }));
+	const text = path.join(w, '.dev-factory', 'task.md');
+	fs.writeFileSync(text, 'Fix the touch offset in `firmware/screen-cyd/src/touch.cpp`\n');
+	const conf = path.join(w, '.dev-factory', 'config.json');
+	fs.writeFileSync(conf, JSON.stringify({ environment: mixed.environment }));
+	const r = spawnSync(process.execPath, [SCRIPT, 'resolve', '--worktree', w, '--text-file', text, '--record'], {
+		env: { ...process.env, DF_CONFIG: conf },
+		encoding: 'utf8',
+	});
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout).lanes, ['sim']);
+	const after = JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8'));
+	assert.deepEqual(after.firmwareProjects, ['firmware/screen-cyd']);
+	assert.deepEqual(after.firmwareOutside, []);
+	assert.equal(after.key, 'DEV-7');
+});

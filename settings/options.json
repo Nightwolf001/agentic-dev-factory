@@ -740,6 +740,12 @@
 			"type": "string",
 			"scopeHint": "user"
 		},
+		"environment.firmware": {
+			"group": "Environment",
+			"title": "Firmware projects of a mixed repository",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"environments": {
 			"group": "Environment",
 			"title": "Telemetry environments",

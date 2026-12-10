@@ -1836,3 +1836,160 @@ test(
 		assert.ok(!fs.existsSync(path.join(bad.state, 'boards', 'cyd-1.lock')));
 	},
 );
+
+// ---- A mixed repository: environment.firmware beside type none or compose ----
+// A fake docker for a mixed stack: each image present unless named in `missing`, the services running after `up -d`, each idf
+// service answering with the pinned release and each pio service with its version; `config --services` is the compose stack's api.
+const MIXED_PROJECTS = [
+	{ dir: 'firmware/main-dfr1154', type: 'idf', paths: ['shared/screen_link/**'] },
+	{ dir: 'firmware/screen-cyd', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+];
+function mixedFixture(environment, { projects = MIXED_PROJECTS, missing = [], version = 'ESP-IDF v5.4.1', runJson = {} } = {}) {
+	const f = fixture({ environment: { idf: { version: 'v5.4.1' }, ...environment, firmware: projects } });
+	for (const p of projects) fs.mkdirSync(path.join(f.worktree, p.dir), { recursive: true });
+	fs.writeFileSync(path.join(f.worktree, '.dev-factory/run.json'), JSON.stringify(runJson));
+	const flag = (name) => path.join(f.base, name);
+	fs.writeFileSync(
+		path.join(f.base, 'bin/docker'),
+		`#!/bin/bash
+echo "$@" >> "${f.base}/docker.log"
+case "$*" in
+  "image inspect "*) case " ${missing.join(' ')} " in *" $3 "*) [ -f "${flag('pulled')}" ] ;; *) exit 0 ;; esac ;;
+  "pull "*) touch "${flag('pulled')}" ;;
+  *"config --services"*) echo api ;;
+  *"config -q"*) exit 0 ;;
+  *" build"*) exit 0 ;;
+  *" up -d"*) touch "${flag('running')}" ;;
+  *" down "*) rm -f "${flag('running')}" ;;
+  *"ps -a --format json"*) [ -f "${flag('running')}" ] && echo '{"Service":"fw-firmware-main-dfr1154","State":"running"}' && echo '{"Service":"fw-firmware-screen-cyd","State":"running"}'; exit 0 ;;
+  *"exec -T fw-firmware-main-dfr1154 /opt/esp/entrypoint.sh idf.py --version"*) echo ${JSON.stringify(version)} ;;
+  *"exec -T fw-firmware-screen-cyd pio --version"*) echo "PlatformIO Core, version 6.1.16" ;;
+  *" exec "*) exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+		{ mode: 0o755 },
+	);
+	return f;
+}
+
+test('mixed, type none: a task that touches no firmware project records only that, as before', () => {
+	const f = mixedFixture({ type: 'none' });
+	const r = f.run('up', '--key', 'DEV-1');
+	assert.equal(r.status, 0, r.stderr);
+	assert.equal(f.log(), '', 'docker is never asked');
+	assert.equal(envJson(f).mode, 'none');
+	assert.equal(envJson(f).project, '');
+	assert.equal(f.run('verify').status, 0);
+	assert.equal(f.run('down').status, 0);
+});
+
+test('mixed, type none: up writes one toolchain service per touched project, records each exec, and verify and down handle them', () => {
+	const f = mixedFixture({ type: 'none' }, { runJson: { key: 'DEV-2', firmwareProjects: ['firmware/main-dfr1154', 'firmware/screen-cyd'] } });
+	const r = f.run('up', '--key', 'DEV-2', '--ports', 'direct');
+	assert.equal(r.status, 0, r.stderr);
+	const yml = fs.readFileSync(fwFile(f), 'utf8');
+	assert.match(yml, /^ {2}fw-firmware-main-dfr1154:$/m);
+	assert.match(yml, /^ {2}fw-firmware-screen-cyd:$/m);
+	assert.doesNotMatch(yml, /^ {2}fw:$/m);
+	assert.match(yml, /image: "espressif\/idf:v5\.4\.1"/);
+	assert.match(yml, /image: "example\/platformio:6\.1\.16"/);
+	assert.equal((yml.match(/IDF_GIT_SAFE_DIR/g) ?? []).length, 1, 'only the idf service runs through the idf entrypoint');
+	assert.equal((yml.match(/target: \/project$/gm) ?? []).length, 2, 'each mounts the whole worktree');
+	const log = f.log();
+	assert.match(log, /compose -f \S+compose\.fw\.yml -p df-dev-2 up -d/);
+	assert.doesNotMatch(log, / build/);
+	assert.match(log, /exec -T fw-firmware-main-dfr1154 \/opt\/esp\/entrypoint\.sh idf\.py --version/);
+	assert.match(log, /exec -T fw-firmware-screen-cyd pio --version/);
+	const env = envJson(f);
+	assert.equal(env.project, 'df-dev-2');
+	assert.equal(env.mode, 'none');
+	assert.equal(env.ports, 'none', 'type none publishes nothing, whatever --ports says');
+	assert.equal(env.exec, undefined, 'no single exec: each project has its own');
+	assert.match(
+		env.firmware['firmware/main-dfr1154'].exec,
+		/^docker compose -f \S+compose\.fw\.yml -p df-dev-2 exec -T fw-firmware-main-dfr1154 \/opt\/esp\/entrypoint\.sh$/,
+	);
+	assert.match(env.firmware['firmware/screen-cyd'].exec, / exec -T fw-firmware-screen-cyd$/);
+	assert.equal(env.firmware['firmware/screen-cyd'].toolchain, 'pio');
+	assert.equal(env.firmware['firmware/screen-cyd'].image, 'example/platformio:6.1.16');
+	assert.ok(fs.existsSync(path.join(f.state, 'live/df-dev-2')));
+
+	assert.equal(f.run('verify').status, 0);
+	// a resumed task with the same projects reuses the stack
+	const again = f.run('up', '--key', 'DEV-2');
+	assert.equal(again.status, 0, again.stderr);
+	assert.match(again.stderr, /ready \(reused/);
+
+	const d = f.run('down');
+	assert.equal(d.status, 0, d.stderr);
+	assert.match(f.log(), /compose -f \S+compose\.fw\.yml -p df-dev-2 down -v --remove-orphans/);
+	assert.ok(!fs.existsSync(fwFile(f)));
+	assert.ok(!fs.existsSync(path.join(f.state, 'live/df-dev-2')));
+});
+
+test('mixed: --firmware picks the projects; one not declared or not in the checkout starts nothing', () => {
+	const f = mixedFixture({ type: 'none' }, { runJson: { firmwareProjects: ['firmware/main-dfr1154'] } });
+	const r = f.run('up', '--key', 'DEV-3', '--firmware', 'firmware/screen-cyd');
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(Object.keys(envJson(f).firmware), ['firmware/screen-cyd']);
+	assert.doesNotMatch(fs.readFileSync(fwFile(f), 'utf8'), /fw-firmware-main-dfr1154/);
+
+	const bad = mixedFixture({ type: 'none' });
+	const b = bad.run('up', '--key', 'DEV-4', '--firmware', 'server');
+	assert.equal(b.status, 1);
+	assert.match(b.stderr, /not a firmware project of environment\.firmware: server/);
+	assert.equal(bad.log(), '');
+
+	const gone = mixedFixture({ type: 'none' });
+	fs.rmSync(path.join(gone.worktree, 'firmware/screen-cyd'), { recursive: true });
+	const g = gone.run('up', '--key', 'DEV-5', '--firmware', 'firmware/screen-cyd');
+	assert.equal(g.status, 1);
+	assert.match(g.stderr, /firmware\/screen-cyd of environment\.firmware is not a folder of this checkout/);
+});
+
+test('mixed: a missing project image is pulled; a resumed task that now touches another project gets a stack with both', () => {
+	const f = mixedFixture({ type: 'none' }, { missing: ['example/platformio:6.1.16'] });
+	assert.equal(f.run('up', '--key', 'DEV-6', '--firmware', 'firmware/screen-cyd').status, 0);
+	assert.match(f.log(), /^pull example\/platformio:6\.1\.16$/m);
+	const r = f.run('up', '--key', 'DEV-6', '--firmware', 'firmware/screen-cyd,firmware/main-dfr1154');
+	assert.equal(r.status, 0, r.stderr);
+	assert.match(r.stderr, /recorded stack has the firmware projects \[firmware\/screen-cyd\], this run needs/);
+	assert.deepEqual(Object.keys(envJson(f).firmware).sort(), ['firmware/main-dfr1154', 'firmware/screen-cyd']);
+});
+
+test('mixed: verify checks each project against its own pin and names the project', () => {
+	const f = mixedFixture({ type: 'none' }, { version: 'ESP-IDF v5.3.2' });
+	const r = f.run('up', '--key', 'DEV-7', '--firmware', 'firmware/main-dfr1154');
+	assert.equal(r.status, 1);
+	assert.match(
+		r.stderr,
+		/the toolchain in fw-firmware-main-dfr1154 is ESP-IDF v5\.3\.2, but environment\.idf\.version pins v5\.4\.1 for firmware\/main-dfr1154/,
+	);
+	assert.match(f.log(), / down -v/, 'a failed start is taken down');
+});
+
+test('mixed, type compose: the compose stack and the touched projects start as one project; a server-only task gets the stack alone', () => {
+	const compose = { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'api' };
+	const f = mixedFixture(compose, { runJson: { firmwareProjects: ['firmware/screen-cyd'] } });
+	const r = f.run('up', '--key', 'DEV-8');
+	assert.equal(r.status, 0, r.stderr);
+	const log = f.log();
+	assert.match(log, /compose -f \S+docker-compose\.yml -f \S+compose\.override\.yml -f \S+compose\.fw\.yml -p df-dev-8 up -d/);
+	assert.match(log, /-p df-dev-8 build/, 'the compose stack is built as before');
+	assert.match(log, /exec -T fw-firmware-screen-cyd pio --version/);
+	assert.ok(fs.existsSync(path.join(f.worktree, '.dev-factory/compose.override.yml')), "the stack's override stays");
+	const env = envJson(f);
+	assert.equal(env.composeFile, path.join(loggedPath(f.worktree), '.devcontainer/docker-compose.yml'));
+	assert.match(env.firmwareComposeFile, /compose\.fw\.yml$/);
+	assert.deepEqual(Object.keys(env.firmware), ['firmware/screen-cyd']);
+	assert.equal(f.run('verify').status, 0);
+	assert.equal(f.run('down').status, 0);
+	assert.match(f.log(), /-f \S+compose\.fw\.yml -p df-dev-8 down -v/);
+	assert.ok(!fs.existsSync(fwFile(f)));
+
+	const server = mixedFixture(compose);
+	assert.equal(server.run('up', '--key', 'DEV-9').status, 0);
+	assert.doesNotMatch(server.log(), /compose\.fw\.yml|fw-firmware/, 'a task with no firmware starts the stack alone');
+	assert.equal(envJson(server).firmware, undefined);
+});

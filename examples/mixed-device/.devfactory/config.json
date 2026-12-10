@@ -1,0 +1,38 @@
+{
+	"tasks": {
+		"source": "github",
+		"bugTypes": ["bug"]
+	},
+	"sources": {
+		"github": { "repo": "your-org/your-device" }
+	},
+	"git": { "baseBranch": "main" },
+	"caps": { "maxConcurrent": 2 },
+	"environment": {
+		"type": "none",
+		"idf": { "version": "v5.4.1", "image": null },
+		"firmware": [
+			{
+				"dir": "firmware/main-dfr1154",
+				"type": "idf",
+				"paths": ["shared/screen_link/**"],
+				"qa": { "sizeBudget": { "flashBytes": 16384, "dramBytes": 2048, "iramBytes": 1024 }, "heapMinFreeBytes": 60000 }
+			},
+			{
+				"dir": "firmware/screen-cyd",
+				"type": "pio",
+				"pio": { "image": "your-registry/platformio:6.1.16" },
+				"qa": { "heapMinFreeBytes": 30000 }
+			}
+		]
+	},
+	"review": {
+		"readFirst": ["AGENTS.md"],
+		"specialistAxes": {
+			"firmware": ["**/sdkconfig*", "**/partitions*.csv", "**/platformio.ini", "**/idf_component.yml", "shared/screen_link/**"]
+		}
+	},
+	"coverage": {
+		"testGlobs": ["server/**/*.spec.ts", "shared/**/*.test.ts", "firmware/**/test/**/*.c", "firmware/**/pytest_*.py"]
+	}
+}

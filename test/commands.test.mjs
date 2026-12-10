@@ -793,7 +793,10 @@ test('the tick takes the lane from lane.mjs and records it', () => {
 	assert.match(tick, /scripts\/lane\.mjs" resolve --worktree <worktree> --text-file <file> --labels-file <labels file> --record/);
 	assert.match(tick, /the task is mobile when `lanes` includes `device`/);
 	assert.match(tick, /A `sim` walk runs the `\.fw\.md` cases in the environment's `fw` container, so it adds no `--device`, takes no device lock/);
-	assert.match(tick, /When `lanes` includes `sim` but `environment\.type` is none of `idf`, `pio`, `qemu` and `wokwi`/);
+	assert.match(tick, /When `lanes` includes `sim` or `hil` but `environment\.type` is none of `idf`, `pio`, `qemu`, `wokwi` and `hil`/);
+	// a mixed repository goes on when a declared firmware project holds the change, and blocks a change outside every project
+	assert.match(tick, /reason `firmware change outside every firmware project of environment\.firmware: <the first three files>`/);
+	assert.match(tick, /reason `firmware change but no firmware project of environment\.firmware holds it`/);
 	// a hil walk is the flasher's: once the build is green the tick dispatches it, and the builder never walks the board
 	assert.match(tick, /A `hil` walk needs the board `up` claimed for the worktree \(`boardLock` in env\.json; with no board free `up` exits 75/);
 	assert.doesNotMatch(tick, /hil walk needs the flasher/);

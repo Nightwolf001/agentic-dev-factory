@@ -26,7 +26,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { get, layers, load, merge, requiredServers, setIn } from './config.mjs';
+import { firmwareProjects, get, layers, load, merge, projectConfig, requiredServers, setIn } from './config.mjs';
 import { branchOf } from './idf-support.mjs';
 import { isMain } from './is-main.mjs';
 import {
@@ -115,9 +115,13 @@ export function recommend(cfg, cat = catalog(), { file, env = process.env, dir, 
 
 // A server whose `suggestWhen` the settings match ({ "environment.type": ["pio"] }: a list holds the values that match), for the
 // firmware servers a project of that toolchain would want in its own sessions. A server with `minIdf` (idf.py mcp-server exists from
-// ESP-IDF 6.0) is suggested only when environment.idf.version pins that release or a later one.
+// ESP-IDF 6.0) is suggested only when environment.idf.version pins that release or a later one. A mixed repository's firmware projects
+// (environment.firmware) are matched each as its own settings read, so a PlatformIO project suggests the PlatformIO server.
 export function suits(s, cfg) {
 	if (!s?.suggestWhen || !cfg) return false;
+	return [cfg, ...firmwareProjects(cfg).map((p) => projectConfig(cfg, p))].some((c) => suitsOne(s, c));
+}
+function suitsOne(s, cfg) {
 	const match = Object.entries(s.suggestWhen).every(([key, want]) => {
 		const v = get(key, { config: cfg });
 		return Array.isArray(want) ? want.includes(v) : v === want;

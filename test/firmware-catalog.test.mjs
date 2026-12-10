@@ -71,6 +71,16 @@ test('recommend names a firmware server only for the matching toolchain, and esp
 	assert.deepEqual(rec({ type: 'idf', idf: { version: 'v6.0' } }), ['esp-idf']);
 	assert.deepEqual(rec({ type: 'qemu', idf: { version: '6.1.2' } }), ['esp-idf']);
 	assert.deepEqual(rec({ type: 'compose' }), []);
+	// a mixed repository: each firmware project suggests the server of its own toolchain
+	const mixed = rec({
+		type: 'none',
+		idf: { version: 'v5.4.1' },
+		firmware: [
+			{ dir: 'firmware/main', type: 'idf', idf: { version: 'v6.0' } },
+			{ dir: 'firmware/cyd', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+		],
+	});
+	assert.deepEqual(mixed.sort(), ['esp-idf', 'platformio']);
 	assert.equal(idfAtLeast('v5.5.3', '6.0'), false);
 	assert.equal(idfAtLeast('v10.0', '6.0'), true);
 	assert.equal(idfAtLeast(null, '6.0'), null);

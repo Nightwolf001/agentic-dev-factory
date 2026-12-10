@@ -100,5 +100,5 @@ Run `dev-factory doctor`: it checks everything and prints the fix for each failu
 ## More
 
 -   [Full reference](docs/reference.md): every setting, task sources, environments, QA, cloud and scheduling, troubleshooting.
--   [Example profiles](examples/README.md): a `.devfactory/` to copy for a web app, a mobile app, a service, a compose stack, a monorepo and ESP32 firmware, with QA cases in each format.
+-   [Example profiles](examples/README.md): a `.devfactory/` to copy for a web app, a mobile app, a service, a compose stack, a monorepo, ESP32 firmware and a device repository that mixes a server with firmware for two boards, with QA cases in each format.
 -   [CONTRIBUTING.md](CONTRIBUTING.md): changing the factory itself.

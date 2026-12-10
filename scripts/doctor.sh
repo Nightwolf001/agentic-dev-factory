@@ -103,7 +103,60 @@ elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ] || [ "$ENV_TYPE" = qemu ] ||
     if [ "$offline" != 0 ]; then warn "hardware bench: $offline board(s) offline after a failed recovery: dev-factory boards list shows why; once fixed, dev-factory boards online --id <id>"; fi
   fi
 else
-  ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"
+  FW_PROJECTS="$(node "$DIR/scripts/config.mjs" firmware-projects 2>/dev/null || true)"
+  if [ -z "$FW_PROJECTS" ]; then ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"
+  else ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, the firmware projects of environment.firmware in their toolchain containers"; fi
+fi
+
+# A mixed repository (environment.firmware, type none or compose): each firmware project builds in its own pinned toolchain image,
+# so docker has to answer (compose checked it above), each image be here already, each folder be in the checkout, and each ESP-IDF
+# project's pin be the release its toolchain has and one Espressif still supports. A wokwi project needs the token, a hil project a
+# board of its chip.
+FW_PROJECTS="${FW_PROJECTS:-}"
+[ "$ENV_TYPE" = compose ] && FW_PROJECTS="$(node "$DIR/scripts/config.mjs" firmware-projects 2>/dev/null || true)"
+if [ -n "$FW_PROJECTS" ]; then
+  fw_docker=1
+  if [ "$ENV_TYPE" != compose ]; then
+    if ! command -v docker >/dev/null 2>&1; then bad "docker not installed: the firmware projects of environment.firmware build in toolchain containers (install OrbStack or Docker Desktop)"; fw_docker=0
+    elif ! docker info >/dev/null 2>&1; then bad "docker daemon unreachable: start OrbStack or Docker Desktop (the firmware projects of environment.firmware build in toolchain containers)"; fw_docker=0
+    else
+      dctx="$(docker context show 2>/dev/null | head -1)"
+      ok "docker reachable (context ${dctx:-unknown})"
+      docker compose version >/dev/null 2>&1 && ok "docker compose present" || bad "docker compose missing: update Docker"
+    fi
+  fi
+  us="$(printf '\037')"
+  while IFS="$us" read -r p_dir p_type p_tool p_image p_problem p_chip p_board _rest; do
+    [ -n "$p_dir" ] || continue
+    if [ -d "$REPO/$p_dir" ]; then ok "firmware project $p_dir ($p_type) is a folder of the repository"
+    else bad "firmware project $p_dir of environment.firmware is not a folder of $REPO: fix its dir"; fi
+    p_present=0
+    if [ -n "$p_problem" ]; then bad "firmware project $p_dir: $p_problem"
+    elif [ "$fw_docker" = 1 ]; then
+      if docker image inspect "$p_image" >/dev/null 2>&1; then ok "firmware project $p_dir: toolchain image $p_image present"; p_present=1
+      else bad "firmware project $p_dir: toolchain image $p_image is not on this machine: docker pull $p_image"; fi
+    fi
+    if [ "$p_tool" = idf ] && [ -z "$p_problem" ]; then
+      IDF_ARGS=(--repo "$REPO" --project "$p_dir"); [ "$LENIENT" = 1 ] && IDF_ARGS+=(--lenient); [ "$p_present" = 1 ] && IDF_ARGS+=(--image-present)
+      while IFS= read -r line; do
+        case "$line" in ok*) ok "$p_dir: ${line#ok }" ;; warn*) warn "$p_dir: ${line#warn }" ;; FAIL*) bad "$p_dir: ${line#FAIL }" ;; esac
+      done < <(node "$DIR/scripts/idf-support.mjs" doctor "${IDF_ARGS[@]}" 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
+    fi
+    if [ "$p_type" = wokwi ]; then
+      if node "$DIR/scripts/wokwi-run.mjs" token >/dev/null 2>&1; then ok "WOKWI_CLI_TOKEN set (wokwi project $p_dir)"
+      else bad "WOKWI_CLI_TOKEN not set: the wokwi project $p_dir cannot run the simulator (dev-factory settings set secret:WOKWI_CLI_TOKEN, a token from the Wokwi CI dashboard)"; fi
+    fi
+    if [ "$p_type" = hil ]; then
+      matching="$(node "$DIR/scripts/boards.mjs" free --json --chip "$p_chip" --board "$p_board" --project "$(basename "$REPO")" 2>/dev/null | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).matching))}catch(e){process.stdout.write("0")}')"
+      if [ "$matching" = 0 ]; then bad "no board of the bench matches the hil project $p_dir (chip $p_chip${p_board:+, board $p_board}): a person registers one with dev-factory boards add (see the Hardware bench section of docs/reference/environments.md)"
+      else ok "hardware bench: $matching board(s) match the hil project $p_dir"; fi
+    fi
+  done < <(printf '%s\n' "$FW_PROJECTS" | node -e '
+    const sep = String.fromCharCode(31);
+    for (const l of require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean)) {
+      const p = JSON.parse(l), v = (x) => (x == null ? "" : String(x).replace(/[\x00-\x1f]/g, " "));
+      console.log([p.dir, p.type, p.toolchain, p.image, p.problem, p.hilChip, p.hilBoard].map(v).join(sep) + sep);
+    }')
 fi
 
 # the task source: what it needs on this machine
