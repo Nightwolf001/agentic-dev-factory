@@ -915,6 +915,24 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"coverage.testGlobs": {
+			"group": "Review and QA",
+			"title": "More test file globs (counted as unit tests)",
+			"type": "list",
+			"scopeHint": "project"
+		},
+		"coverage.results": {
+			"group": "Review and QA",
+			"title": "Where test results come from (lcov or junit)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"coverage.junitPath": {
+			"group": "Review and QA",
+			"title": "JUnit XML result files (paths or globs)",
+			"type": "list",
+			"scopeHint": "project"
+		},
 		"debug.maxDebugRounds": {
 			"group": "Review and QA",
 			"title": "Debugger rounds per task",

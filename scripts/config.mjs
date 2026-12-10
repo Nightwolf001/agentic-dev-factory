@@ -32,6 +32,9 @@ const FILE = path.join(PLUGIN_ROOT, 'config.json');
 export const REPO_CONFIG = 'dev-factory.config.json';
 export const SOURCES = ['local', 'github', 'notion', 'jira'];
 export const SCHEDULERS = ['auto', 'launchd', 'github-actions', 'routine', 'none'];
+// Where the coverage report's test counts come from: lcov (the counts the builder reports, beside the lcov line data) or junit
+// (read from the JUnit XML files the test runner wrote).
+export const COVERAGE_RESULTS = ['lcov', 'junit'];
 export const REPO_SKILL_PHASES = ['implement', 'qa', 'review', 'ship', 'diagnose'];
 // Named sets of hosts a kind of project needs in the scheduled pass's sandbox (sandbox.presets), so a repository keeps the sandbox on
 // instead of switching it off when its toolchain is out of reach. esp: the ESP-IDF tools and component registry, the Espressif tool
@@ -1016,10 +1019,18 @@ export function validate(config, { env = process.env } = {}) {
 	const pathLike = (v) => typeof v === 'string' && v !== '';
 	if (lcov !== undefined && !(pathLike(lcov) || (Array.isArray(lcov) && lcov.length && lcov.every(pathLike))))
 		problems.push('coverage.lcovPath must be a path or a list of paths (globs allowed)');
-	for (const k of ['coverage.unitGlobs', 'coverage.functionalGlobs']) {
+	for (const k of ['coverage.unitGlobs', 'coverage.functionalGlobs', 'coverage.testGlobs']) {
 		const v = dig(config, k);
 		if (v !== undefined && !(Array.isArray(v) && v.every((g) => typeof g === 'string' && g))) problems.push(`${k} must be a list of globs`);
 	}
+	const results = dig(config, 'coverage.results');
+	if (results !== undefined && !COVERAGE_RESULTS.includes(results)) problems.push(`coverage.results must be one of ${COVERAGE_RESULTS.join(', ')}`);
+	const junit = dig(config, 'coverage.junitPath');
+	if (junit !== undefined && !(Array.isArray(junit) && junit.every(pathLike)))
+		problems.push('coverage.junitPath must be a list of paths (globs allowed)');
+	// junit with nowhere to read the results from would report "no results" on every run, so it is refused here instead
+	else if (results === 'junit' && !junit?.length)
+		problems.push('coverage.results junit needs coverage.junitPath: the JUnit XML files the tests write');
 	const interval = dig(config, 'scheduler.intervalMinutes');
 	if (interval !== undefined && !(Number.isInteger(interval) && interval >= 1 && interval <= 1440))
 		problems.push('scheduler.intervalMinutes must be a whole number of minutes from 1 to 1440');

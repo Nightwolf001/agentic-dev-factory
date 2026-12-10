@@ -1,0 +1,13 @@
+<?xml version="1.0" ?>
+<testsuites name="PlatformIO Unit Testing" tests="4" errors="0" failures="1" skipped="0" time="3.2">
+	<testsuite name="native:test_ring_buffer" tests="2" errors="0" failures="0" skipped="0" time="1.1">
+		<testcase name="test_push_pop" file="test/test_ring_buffer/test_main.c" line="12" time="0.01" />
+		<testcase name="test_wraps_at_capacity" file="test/test_ring_buffer/test_main.c" line="20" time="0.01" />
+	</testsuite>
+	<testsuite name="native:test_parser" tests="2" errors="0" failures="1" skipped="0" time="2.1">
+		<testcase name="test_parses_&quot;OK&quot;" file="test/test_parser/test_main.c" line="8" time="0.01" />
+		<testcase name="test_rejects_&lt;empty&gt;" file="test/test_parser/test_main.c" line="15" time="0.01">
+			<failure message="Expected 0 Was 1">test/test_parser/test_main.c:17:test_rejects_&lt;empty&gt;:FAIL: Expected 0 Was 1</failure>
+		</testcase>
+	</testsuite>
+</testsuites>

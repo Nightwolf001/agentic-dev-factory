@@ -5,7 +5,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { addedLines, classifyTestFile, lcovEntryFor, lcovFiles, mergeLcov, parseLcov, ranges, report, summary } from '../scripts/coverage-lib.mjs';
+import {
+	addedLines,
+	classifyTestFile,
+	junitResults,
+	lcovEntryFor,
+	lcovFiles,
+	mergeLcov,
+	parseJunit,
+	parseLcov,
+	ranges,
+	report,
+	summary,
+} from '../scripts/coverage-lib.mjs';
 import { build, readTests, recordTests } from '../scripts/coverage.mjs';
 import { load, merge, validate } from '../scripts/config.mjs';
 
@@ -351,4 +363,159 @@ test('a report path outside the repository is refused and named', () => {
 	assert.match(r.warnings.join('\n'), /\.\.\/lcov\.info is outside the repository/);
 	assert.match(summary(r), /\.\.\/lcov\.info is outside the repository/);
 	assert.match(r.note, /no coverage data was found at \.\.\/lcov\.info/);
+});
+
+// ---- configurable test files and JUnit results ----
+
+const FIXTURES = path.join(import.meta.dirname, 'fixtures', 'junit');
+const fixture = (name) => fs.readFileSync(path.join(FIXTURES, name), 'utf8');
+
+test('the JS test globs stay the default, and coverage.testGlobs adds firmware tests as unit tests', () => {
+	const cfg = load().coverage;
+	assert.deepEqual(cfg.testGlobs, []);
+	assert.equal(cfg.results, 'lcov', 'lcov stays the default');
+	assert.deepEqual(cfg.junitPath, []);
+	const globs = { unitGlobs: cfg.unitGlobs, functionalGlobs: cfg.functionalGlobs };
+	assert.equal(classifyTestFile('src/orders.test.ts', globs), 'unit');
+	assert.equal(classifyTestFile('components/ring/test/test_ring.c', globs), null, 'not a test without testGlobs');
+	const firmware = { ...globs, testGlobs: ['**/test/**/*.c', '**/pytest_*.py'] };
+	assert.equal(classifyTestFile('components/ring/test/test_ring.c', firmware), 'unit');
+	assert.equal(classifyTestFile('test/test_parser/test_main.c', firmware), 'unit');
+	assert.equal(classifyTestFile('pytest_blink.py', firmware), 'unit');
+	assert.equal(classifyTestFile('main/app_main.c', firmware), null);
+	assert.equal(classifyTestFile('src/orders.test.ts', firmware), 'unit', 'the defaults still count');
+	assert.equal(classifyTestFile('e2e/test/flow.c', firmware), 'functional', 'functional globs are checked first');
+});
+
+test('JUnit from pytest-embedded, PlatformIO and ctest is counted case by case', () => {
+	assert.deepEqual(parseJunit(fixture('pytest-embedded.xml')), {
+		suites: 1,
+		tests: 3,
+		failures: 0,
+		errors: 0,
+		skipped: 1,
+		failing: [],
+		declared: { failures: 0, errors: 0 },
+	});
+	const pio = parseJunit(fixture('platformio.xml'));
+	assert.deepEqual(
+		{ ...pio, failing: undefined },
+		{
+			suites: 2,
+			tests: 4,
+			failures: 1,
+			errors: 0,
+			skipped: 0,
+			failing: undefined,
+			declared: { failures: 1, errors: 0 },
+		},
+	);
+	assert.deepEqual(pio.failing, ['test_rejects_<empty>'], 'entities in a name are decoded');
+	const ctest = parseJunit(fixture('ctest.xml'));
+	assert.equal(ctest.tests, 3);
+	assert.equal(ctest.errors, 1);
+	assert.deepEqual(ctest.failing, ['timer_test.timer_test']);
+	// a single <testsuite> root, a self-closing case, attributes in any order and numeric entities
+	const one = parseJunit(
+		`<testsuite tests="2"><testcase name='a&#x26;b' classname="k"/><testcase classname="k" name="c&#38;d"><failure/><error/></testcase></testsuite>`,
+	);
+	assert.deepEqual([one.tests, one.failures, one.errors, one.failing], [2, 0, 1, ['k.c&d']], 'an error outranks a failure in one case');
+});
+
+test('text that is not a whole JUnit report is not read as one', () => {
+	for (const [name, text] of [
+		['truncated', fixture('truncated.xml')],
+		['empty', fixture('empty.xml')],
+		['another root', '<coverage line-rate="1"><packages/></coverage>'],
+		['an unclosed case', '<testsuite><testcase name="a"></testsuite>'],
+		['two roots', '<testsuite><testcase name="a"/></testsuite><testsuite/>'],
+		['a case in a case', '<testsuite><testcase name="a"><testcase name="b"/></testcase></testsuite>'],
+		['plain text', 'PASSED 12 tests'],
+	])
+		assert.equal(parseJunit(text), null, name);
+	assert.equal(parseJunit(fixture('no-cases.xml')).tests, 0);
+	assert.equal(parseJunit('\uFEFF<testsuite><testcase name="a"/></testsuite>').tests, 1, 'a byte order mark is not markup');
+	// a tag-like text in CDATA or a comment is not a test case
+	assert.equal(
+		parseJunit(
+			'<testsuite><!-- <testcase name="x"/> --><testcase name="a"><system-out><![CDATA[<testcase>]]></system-out></testcase></testsuite>',
+		).tests,
+		1,
+	);
+});
+
+test('JUnit results are passing evidence only when every file is a report, a test ran and none failed or errored', () => {
+	const r = (...names) =>
+		junitResults(
+			names.map((n) => ({ file: `results/${n}`, text: fixture(n) })),
+			{ patterns: ['results/*.xml'] },
+		);
+	const ok = r('pytest-embedded.xml');
+	assert.equal(ok.passing, true);
+	assert.deepEqual(ok.totals, { suites: 1, tests: 3, failures: 0, errors: 0, skipped: 1 });
+	assert.equal(ok.note, null);
+	const failing = r('pytest-embedded.xml', 'platformio.xml');
+	assert.equal(failing.passing, false, 'a failure is not passing');
+	assert.deepEqual(failing.failing, ['test_rejects_<empty>']);
+	assert.equal(r('ctest.xml').passing, false, 'an error is not passing');
+	const cut = r('pytest-embedded.xml', 'truncated.xml');
+	assert.equal(cut.passing, false, 'a file cut short counts against the run');
+	assert.match(cut.note, /results\/truncated\.xml \(not a JUnit report\) is not evidence/);
+	assert.equal(r('empty.xml').passing, false);
+	assert.match(r('no-cases.xml').note, /no test cases/);
+	assert.equal(r('declared-failure.xml').passing, false, 'a suite that declares a failure no case shows');
+	assert.match(r('declared-failure.xml').note, /declares more failures/);
+	const skipped = junitResults([{ file: 's.xml', text: '<testsuite><testcase name="a"><skipped/></testcase></testsuite>' }]);
+	assert.equal(skipped.passing, false);
+	assert.match(skipped.note, /every test case was skipped/);
+	const none = junitResults([], { patterns: ['XUNIT_RESULT.xml'] });
+	assert.equal(none.passing, false);
+	assert.match(none.note, /no JUnit results were found at XUNIT_RESULT\.xml/);
+	const many = junitResults([
+		{
+			file: 'm.xml',
+			text: `<testsuite>${Array.from({ length: 12 }, (_, i) => `<testcase name="t${i}"><failure/></testcase>`).join('')}</testsuite>`,
+		},
+	]);
+	assert.equal(many.failing.length, 10);
+	assert.match(summary(report({ diff: '', lcovText: null, results: many })), /failed: t0, .*t9 and 2 more/);
+});
+
+test('with coverage.results junit, build reads the JUnit files beside the lcov data; with lcov it reads none', () => {
+	const root = repo();
+	fs.mkdirSync(path.join(root, 'test-results'));
+	fs.copyFileSync(path.join(FIXTURES, 'pytest-embedded.xml'), path.join(root, 'test-results/pytest.xml'));
+	fs.copyFileSync(path.join(FIXTURES, 'platformio.xml'), path.join(root, 'test-results/pio.xml'));
+	fs.mkdirSync(path.join(root, 'coverage'));
+	fs.writeFileSync(path.join(root, 'coverage/lcov.info'), 'SF:src/orders.ts\nDA:3,1\nend_of_record\n');
+	const plain = build({ root, base: 'origin/develop' });
+	assert.equal(plain.results, null, 'lcov reads no JUnit');
+	assert.equal(plain.totals.reached, 1);
+	const junit = merge(load(), { coverage: { results: 'junit', junitPath: ['test-results/*.xml'] } });
+	const r = build({ root, base: 'origin/develop', cfg: junit });
+	assert.equal(r.totals.reached, 1, 'line reach still comes from lcov');
+	assert.deepEqual(
+		r.results.files.map((f) => f.path),
+		['test-results/pio.xml', 'test-results/pytest.xml'],
+	);
+	assert.deepEqual(r.results.totals, { suites: 3, tests: 7, failures: 1, errors: 0, skipped: 1 });
+	assert.equal(r.results.passing, false);
+	const text = summary(r);
+	assert.match(text, /test results \(JUnit, read from 2 files\): 7 tests in 3 suite\(s\), 1 failed, 0 errors, 1 skipped: not passing/);
+	assert.match(text, /failed: test_rejects_<empty>/);
+	fs.rmSync(path.join(root, 'test-results/pio.xml'));
+	assert.match(summary(build({ root, base: 'origin/develop', cfg: junit })), /read from 1 file\): 3 tests .*: passing/);
+	const missing = build({ root, base: 'origin/develop', cfg: merge(load(), { coverage: { results: 'junit', junitPath: ['XUNIT_RESULT.xml'] } }) });
+	assert.equal(missing.results.passing, false);
+	assert.match(summary(missing), /no JUnit results were found at XUNIT_RESULT\.xml/);
+});
+
+test('coverage.testGlobs, coverage.results and coverage.junitPath are validated', () => {
+	const v = (coverage) => validate(merge(load(), { coverage }), { env: {} }).join('\n');
+	assert.equal(v({ testGlobs: ['**/test/**/*.c'], results: 'junit', junitPath: ['XUNIT_RESULT.xml'] }), '');
+	assert.equal(v({ results: 'lcov' }), '');
+	assert.match(v({ testGlobs: '**/*.c' }), /coverage\.testGlobs must be a list of globs/);
+	assert.match(v({ results: 'xunit' }), /coverage\.results must be one of lcov, junit/);
+	assert.match(v({ junitPath: 'a.xml' }), /coverage\.junitPath must be a list of paths/);
+	assert.match(v({ results: 'junit' }), /coverage\.results junit needs coverage\.junitPath/);
 });

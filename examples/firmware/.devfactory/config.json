@@ -23,5 +23,10 @@
 	"sandbox": {
 		"enabled": true,
 		"presets": ["esp"]
+	},
+	"coverage": {
+		"testGlobs": ["**/test/**/*.c", "**/test/**/*.cpp", "**/pytest_*.py"],
+		"results": "junit",
+		"junitPath": ["XUNIT_RESULT.xml", "test-results/*.xml"]
 	}
 }

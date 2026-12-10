@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+	<testsuite name="pytest" errors="0" failures="0" skipped="1" tests="3" time="12.4" timestamp="2026-12-10T10:00:00" hostname="runner">
+		<testcase classname="pytest_blink" name="test_blink[esp32s3]" time="4.1" />
+		<testcase time="3.9" name="test_wifi_connect[esp32s3]" classname="pytest_wifi">
+			<properties><property name="target" value="esp32s3" /></properties>
+			<system-out><![CDATA[I (312) wifi: <connected> & ready]]></system-out>
+		</testcase>
+		<testcase classname="pytest_ota" name="test_ota[esp32c6]" time="0.0">
+			<skipped type="pytest.skip" message="no esp32c6 &amp; no runner">skipped</skipped>
+		</testcase>
+	</testsuite>
+</testsuites>
