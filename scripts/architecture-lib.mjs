@@ -144,7 +144,7 @@ export function report(result) {
 		'-   The root `AGENTS.md` is an index within the limits, and names every feature doc.',
 		'-   Every component folder the audit lists has an `AGENTS.md`, and every `AGENTS.md` ends with a `## Learned rules` section.',
 		"-   `agents-standard.json` names the current standard version, and `scripts/docs-check.mjs` is the standard's current copy.",
-		'-   `node scripts/docs-check.mjs` exits 0, and `architecture.mjs audit` reports no findings.',
+		"-   `node scripts/docs-check.mjs` exits 0, and the factory's audit (`/dev-factory:adopt`) reports no findings.",
 		'-   Text is moved, not rewritten: every rule that was in a doc is still in exactly one doc.',
 		'',
 		'## Out of scope',
