@@ -223,6 +223,94 @@ test('debugger reads the ticket stack and records, nothing else', () => {
 		assert.equal(d(c), true, c);
 });
 
+// A reviewer rebuilds the firmware and a debugger has a red loop: builds and host tests in the toolchain container, as env.json's
+// exec writes them, and never on the host, never with a flash, monitor or upload target, never against a board.
+test('reviewer and debugger may build and run host tests in the firmware container, nothing that reaches a board', () => {
+	const idf = 'docker compose -f /w/APP-1/.dev-factory/compose.fw.yml -p df-app-1 exec -T fw /opt/esp/entrypoint.sh';
+	const pio = 'docker compose -f /w/APP-1/.dev-factory/compose.fw.yml -p df-app-1 exec -T fw';
+	const allowedForms = [
+		`${idf} idf.py build`,
+		`${idf} idf.py -C firmware -B build-s3 build`,
+		`${idf} idf.py size`,
+		`${idf} idf.py size-components`,
+		`${idf} idf.py size-files`,
+		`${idf} idf.py clang-check`,
+		`${idf} idf.py build 2>&1 | tail -40`,
+		`${pio} pio run`,
+		`${pio} pio run -e cyd -d firmware`,
+		`${pio} platformio run --environment=cyd`,
+		`${pio} pio test -e native`,
+		`${pio} pio test -e native -f test_parser -v`,
+		`${pio} pio test -e cyd --without-uploading`,
+		`${idf} pytest --target linux pytest_app.py`,
+		`${idf} pytest test/host --target=qemu`,
+		`${idf} python -m pytest --target wokwi`,
+		'docker compose -f /w/APP-1/.dev-factory/compose.fw.yml -p df-app-1 exec -T -w /project/test/host/build fw ctest --output-on-failure',
+		`${pio} ctest --test-dir test/host/build --output-on-failure`,
+		'docker compose -p df-app-1 exec -T fw /opt/esp/entrypoint.sh idf.py build',
+	];
+	const deniedForms = [
+		// on the host: the pinned toolchain is in the container
+		'idf.py build',
+		'pio run',
+		'pio test -e native',
+		'pytest --target linux',
+		'ctest --output-on-failure',
+		// another action beside the build, a target or a board
+		`${idf} idf.py build flash`,
+		`${idf} idf.py flash`,
+		`${idf} idf.py -p /dev/ttyUSB0 build`,
+		`${idf} idf.py monitor`,
+		`${idf} idf.py menuconfig`,
+		`${idf} idf.py set-target esp32s3 build`,
+		`${idf} idf.py fullclean`,
+		`${idf} idf.py efuse-burn`,
+		`${pio} pio run -t upload`,
+		`${pio} pio run -e cyd --target upload`,
+		`${pio} pio run -t monitor`,
+		`${pio} pio run --upload-port /dev/ttyUSB0`,
+		`${pio} pio run -t clean`,
+		`${pio} pio test -e cyd`,
+		`${pio} pio test`,
+		`${pio} pio device monitor`,
+		`${idf} pytest --target esp32s3`,
+		`${idf} pytest --target linux --target esp32`,
+		`${idf} pytest`,
+		`${idf} pytest --target linux --port /dev/ttyUSB0`,
+		`${idf} python -m pip install x`,
+		`${pio} ctest --output-on-failure -S script.cmake`,
+		`${pio} cmake --build build`,
+		// shell syntax inside or around the container command
+		`${idf} idf.py build > out.txt`,
+		`${idf} idf.py build $(echo flash)`,
+		`${idf} idf.py build; rm -rf build`,
+		`${idf} bash -c 'idf.py build'`,
+		`${pio} sh -c "pio run"`,
+	];
+	for (const role of ['reviewer', 'debugger']) {
+		const r = (c) => evaluate(c, { role, branch: 'task/APP-1-x' });
+		for (const c of allowedForms) assert.equal(r(c).deny, false, `${role}: ${c} (${r(c).reason ?? ''})`);
+		for (const c of deniedForms) assert.equal(r(c).deny, true, `${role}: ${c}`);
+	}
+	// flashing in the container is refused by the firmware guard first, with its own reason
+	assert.match(evaluate(`${idf} idf.py build flash`, { role: 'reviewer' }).reason, /flasher/);
+	assert.match(evaluate(`${pio} pio run -t upload`, { role: 'debugger' }).reason, /flasher/);
+	assert.match(evaluate(`${idf} idf.py monitor`, { role: 'debugger' }).reason, /timeout/);
+	// the peer step's claims are judged by the same list
+	assert.equal(reviewerMayRun(`${idf} idf.py build`), true);
+	assert.equal(reviewerMayRun(`${pio} pio test -e native`), true);
+	assert.equal(reviewerMayRun(`${pio} ctest --test-dir build --output-on-failure`), true);
+	assert.equal(reviewerMayRun(`${idf} idf.py flash`), false);
+	assert.equal(reviewerMayRun('idf.py build'), false);
+	const qa = `node "${PLUGIN_ROOT}/bin/qa.mjs" review run --worktree /w/APP-1 --head abc123 --`;
+	assert.equal(evaluate(`${qa} ${idf} idf.py size-components`, { role: 'reviewer', branch: 'task/APP-1-x' }).deny, false);
+	assert.equal(evaluate(`${qa} ${pio} pio run -t upload`, { role: 'reviewer', branch: 'task/APP-1-x' }).deny, true);
+	// the claim is judged on its own: compose's -p is not node's, while inline code in the claim is still refused
+	assert.equal(evaluate(`${qa} docker compose -p df-app-1 exec -T api npm test`, { role: 'reviewer', branch: 'task/APP-1-x' }).deny, false);
+	assert.equal(reviewerMayRun("node --test -e 'require(1)'"), false);
+	assert.equal(evaluate(`${qa} node --test -e 1`, { role: 'reviewer', branch: 'task/APP-1-x' }).deny, true);
+});
+
 test('debugger and reviewer may not edit files', async () => {
 	const { evaluateEdit } = await import('../scripts/guard-lib.mjs');
 	for (const role of ['debugger', 'reviewer'])
