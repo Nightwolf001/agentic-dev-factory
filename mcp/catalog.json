@@ -249,6 +249,11 @@
 			"purpose": "The Wokwi CI token a wokwi environment runs the simulator with (from the Wokwi CI dashboard). Only scripts/wokwi-run.mjs passes it on, to one run at a time, and logs the minutes each run spends.",
 			"neededWhen": { "environment.type": "wokwi" },
 			"neededBy": "environment.type wokwi"
+		},
+		"MEMFAULT_ORG_TOKEN": {
+			"purpose": "A Memfault Organization Auth Token (oat_..., from the organization's settings) that post-merge validation of firmware reads crash and reboot rates with. Only scripts/device-telemetry.mjs reads it, and only to read.",
+			"neededWhen": { "telemetry.device.source": "memfault" },
+			"neededBy": "telemetry.device.source memfault"
 		}
 	}
 }

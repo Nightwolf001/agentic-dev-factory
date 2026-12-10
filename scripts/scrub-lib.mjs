@@ -26,7 +26,8 @@ const BUILTIN = [
 	// Device ids and tokens are long hex. A git object id (exactly 40 hex) and an identifier carrying its own label
 	// (head=, sha256:, commit, fingerprint, run=) are the factory's own bookkeeping and stay allowed.
 	['long hex identifier', /(?<!\b(?:head|sha\d*|commit|fingerprint|run)[=:\s]\s*)\b(?![0-9a-fA-F]{40}\b)[0-9a-fA-F]{16,}\b/i],
-	['API key', /\b(sk|pk|xox[abp]|ghp|gho|ghs)[-_][A-Za-z0-9_-]{16,}\b/],
+	// oat_: a Memfault Organization Auth Token
+	['API key', /\b(sk|pk|xox[abp]|ghp|gho|ghs|oat)[-_][A-Za-z0-9_-]{16,}\b/],
 	['password', PASSWORD],
 ];
 

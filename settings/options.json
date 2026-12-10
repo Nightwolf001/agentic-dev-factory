@@ -915,6 +915,60 @@
 			"type": "list",
 			"scopeHint": "project"
 		},
+		"telemetry.device.source": {
+			"group": "Telemetry",
+			"title": "Device telemetry source (memfault)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"telemetry.device.project": {
+			"group": "Telemetry",
+			"title": "Device telemetry project (organization/project)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"telemetry.device.cohort": {
+			"group": "Telemetry",
+			"title": "Device telemetry cohort",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"telemetry.device.crashRateThreshold": {
+			"group": "Telemetry",
+			"title": "Crash rate rise that fails validation (relative)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"telemetry.device.crashRateFloor": {
+			"group": "Telemetry",
+			"title": "Smallest crash rate rise that fails (per 1000 device-hours)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"telemetry.device.minDevices": {
+			"group": "Telemetry",
+			"title": "Fewest devices for a device verdict",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"telemetry.device.minHours": {
+			"group": "Telemetry",
+			"title": "Fewest device-hours for a device verdict",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"telemetry.device.windowDays": {
+			"group": "Telemetry",
+			"title": "Device telemetry window (days)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"telemetry.device.maxEvents": {
+			"group": "Telemetry",
+			"title": "Most device events read per window",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"evidence.maxAttachmentMb": {
 			"group": "Review and QA",
 			"title": "Largest evidence attachment (MB)",

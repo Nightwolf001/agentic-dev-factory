@@ -80,6 +80,8 @@ export function accountScriptExclusions(dir = SCRIPTS) {
 	for (const d of dirs) for (const s of ['qa-env.sh', 'e2e-env.sh']) out.push(`bash ${d}/${s} *`, `bash "${d}/${s}" *`);
 	// the Wokwi runner reads the token from the state folder's .env.local and appends to the minutes ledger there
 	for (const d of dirs) out.push(`node ${d}/wokwi-run.mjs *`, `node "${d}/wokwi-run.mjs" *`);
+	// the device telemetry reader reads its source's token there and reaches the source's API, which the sandbox does not list
+	for (const d of dirs) out.push(`node ${d}/device-telemetry.mjs *`, `node "${d}/device-telemetry.mjs" *`);
 	return out;
 }
 
@@ -176,7 +178,10 @@ export function build({
 	out.sandbox.credentials = {
 		...out.sandbox.credentials,
 		files: [...(out.sandbox.credentials?.files ?? []), ...secrets.map((p) => ({ path: p, mode: 'deny' }))],
-		envVars: [...(out.sandbox.credentials?.envVars ?? []), ...[...names, 'WOKWI_CLI_TOKEN'].map((name) => ({ name, mode: 'deny' }))],
+		envVars: [
+			...(out.sandbox.credentials?.envVars ?? []),
+			...[...names, 'WOKWI_CLI_TOKEN', 'MEMFAULT_ORG_TOKEN'].map((name) => ({ name, mode: 'deny' })),
+		],
 	};
 	// and the session treats them as its own working directories, so a command that writes there is not a prompt (a pass has no one
 	// to answer one: it would be refused)

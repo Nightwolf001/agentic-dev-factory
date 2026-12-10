@@ -60,6 +60,8 @@ export const SANDBOX_PRESETS = {
 };
 // A Context7 library id: /org/project, or /org/project/version.
 export const CONTEXT7_ID = /^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
+// The device telemetry sources post-merge validation reads (one file each under scripts/telemetry/).
+export const DEVICE_TELEMETRY_SOURCES = ['memfault'];
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher'];
 
 // The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
@@ -1158,8 +1160,41 @@ export function validate(config, { env = process.env } = {}) {
 			problems.push(`telemetry.scrubPatterns has an invalid pattern: ${pat}`);
 		}
 	}
+	problems.push(...deviceTelemetryProblems(config));
 	problems.push(...modelProblems(config, env, ls));
 	problems.push(...usageProblems(config, env, ls));
+	return problems;
+}
+
+// telemetry.device: the source post-merge validation of firmware reads, and the limits of its verdict.
+function deviceTelemetryProblems(config) {
+	const problems = [];
+	const d = (k) => dig(config, `telemetry.device.${k}`);
+	const source = d('source');
+	if (source != null && !DEVICE_TELEMETRY_SOURCES.includes(source))
+		problems.push(`telemetry.device.source must be one of ${DEVICE_TELEMETRY_SOURCES.join(', ')}, or null for none`);
+	const project = d('project');
+	if (project != null && !(typeof project === 'string' && /^[\w-]+\/[\w-]+$/.test(project)))
+		problems.push('telemetry.device.project must be <organization>/<project>, the two slugs of the device project');
+	if (source != null && project == null)
+		problems.push('telemetry.device.source is set but telemetry.device.project is not: the device project to read');
+	const cohort = d('cohort');
+	if (cohort != null && !(typeof cohort === 'string' && /^[\w-]+$/.test(cohort)))
+		problems.push('telemetry.device.cohort must be a cohort slug, or null for every device of the project');
+	const threshold = d('crashRateThreshold');
+	if (threshold !== undefined && !(typeof threshold === 'number' && Number.isFinite(threshold) && threshold >= 0))
+		problems.push('telemetry.device.crashRateThreshold must be a number, 0 or more (0.25 fails a rise of more than 25%)');
+	const floor = d('crashRateFloor');
+	if (floor !== undefined && !(typeof floor === 'number' && Number.isFinite(floor) && floor >= 0))
+		problems.push('telemetry.device.crashRateFloor must be a number of crashes per 1000 device-hours, 0 or more');
+	for (const k of ['minDevices', 'minHours'])
+		if (d(k) !== undefined && !(Number.isInteger(d(k)) && d(k) >= 1)) problems.push(`telemetry.device.${k} must be a whole number, 1 or more`);
+	const days = d('windowDays');
+	if (days !== undefined && !(Number.isInteger(days) && days >= 1))
+		problems.push('telemetry.device.windowDays must be a whole number of days, 1 or more');
+	const max = d('maxEvents');
+	if (max !== undefined && !(Number.isInteger(max) && max >= 100 && max <= 1000000))
+		problems.push('telemetry.device.maxEvents must be a whole number from 100 to 1000000');
 	return problems;
 }
 

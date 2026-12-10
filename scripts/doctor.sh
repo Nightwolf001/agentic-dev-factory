@@ -199,6 +199,12 @@ done < <(node "$DIR/scripts/mcp.mjs" secrets --lines ${MCP_ARGS[@]+"${MCP_ARGS[@
 while IFS= read -r line; do
   case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
 done < <(node "$DIR/scripts/context7-check.mjs" doctor ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
+# a device telemetry source (telemetry.device.source): its token is set; a doctor run by hand also makes one small read to prove it,
+# a pass's doctor (--ci) never reaches the source, and a missing token only warns there (only post-merge validation needs it)
+DT_ARGS=(); [ "$LENIENT" = 1 ] && DT_ARGS+=(--lenient); [ "$CI" = 0 ] && DT_ARGS+=(--live)
+while IFS= read -r line; do
+  case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
+done < <(node "$DIR/scripts/device-telemetry.mjs" doctor ${DT_ARGS[@]+"${DT_ARGS[@]}"} 2>/dev/null)
 # the first problem goes in the FAIL line itself, so a pass alert (which quotes the first FAIL) names the bad key
 vout="$(node "$DIR/scripts/config.mjs" validate 2>&1)"; vrc=$?
 vproblems="$(printf '%s\n' "$vout" | grep -v '^note: ' | grep -v '^config: ok$' | grep -v '^$')"

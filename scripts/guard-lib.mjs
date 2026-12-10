@@ -1281,6 +1281,11 @@ const REVIEWER_EXTRA = [
 	FIRMWARE_IN_CONTAINER,
 ];
 
+const DEVICE_TELEMETRY = pluginScript(
+	'device-telemetry.mjs',
+	'(?:fetch(?:\\s+--(?:worktree|version|previous|since|until|signature)\\s+[\\w./:+-]+)+|decide\\s+--worktree\\s+[\\w./-]+)\\s*$',
+);
+
 // A debugger also reads the ticket's own stack (compose ps and logs, pm2 logs and process list, curl against
 // localhost and *.local / *.test hosts) and records through qa.mjs debug and scrub. It still never edits, installs or pushes.
 const DEBUGGER_EXTRA = [
@@ -1294,6 +1299,9 @@ const DEBUGGER_EXTRA = [
 	FIRMWARE_IN_CONTAINER,
 	// a panic backtrace or a stored core dump, decoded against the build ELF in the toolchain container
 	FIRMWARE_DECODE_IN_CONTAINER,
+	// post-merge validation of firmware: the device source's aggregates into the run's own .dev-factory/telemetry/, and the verdict on
+	// them; each option takes one plain word, so nothing else rides along
+	DEVICE_TELEMETRY,
 	/^curl\s+(-[ksfSLI]+\s+)*https?:\/\/(localhost|127\.0\.0\.1|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(local|localhost|test))(:\d+)?(\/[\w\-./?=%:,+@]*)?$/,
 ];
 // The flasher runs the board only through flasher.mjs, which takes the port from the lock folder and bounds the run in time, and records
@@ -2489,7 +2497,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')
 		const prefix = run.factoryPrefix ?? 'dev-factory/';
 		const enforcement = new RegExp(
-			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
+			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery|device-telemetry|telemetry\\/[\\w-]+)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
 		);
 		if (enforcement.test(rel))
 			return {

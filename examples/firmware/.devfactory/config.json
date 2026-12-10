@@ -45,6 +45,19 @@
 	},
 	"mcp": { "servers": { "platformio": true } },
 	"plugins": { "enabled": { "wokwi@wokwi-skills": true } },
+	"telemetry": {
+		"device": {
+			"source": "memfault",
+			"project": "your-org/your-device",
+			"cohort": "beta",
+			"crashRateThreshold": 0.25,
+			"crashRateFloor": 1,
+			"minDevices": 20,
+			"minHours": 200,
+			"windowDays": 7,
+			"maxEvents": 20000
+		}
+	},
 	"sandbox": {
 		"enabled": true,
 		"presets": ["esp", "wokwi"]
