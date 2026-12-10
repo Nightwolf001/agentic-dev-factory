@@ -194,12 +194,11 @@ while IFS= read -r line; do
   case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
 done < <(node "$DIR/scripts/mcp.mjs" secrets --lines ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
 # a Context7 key the server is started with but Context7 refuses shows as connected in claude mcp list: one library search proves
-# it. Not before a scheduled pass (--ci): a request every few minutes would spend the key's limits on checking it
-if [ "$CI" = 0 ]; then
-  while IFS= read -r line; do
-    case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
-  done < <(node "$DIR/scripts/context7-check.mjs" doctor ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
-fi
+# it. Before a scheduled pass (--ci, which passes --pass and --lenient) a good answer is reused for six hours, and a refused key is a
+# warning: the agents lose their docs, the pass still runs
+while IFS= read -r line; do
+  case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
+done < <(node "$DIR/scripts/context7-check.mjs" doctor ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
 # the first problem goes in the FAIL line itself, so a pass alert (which quotes the first FAIL) names the bad key
 vout="$(node "$DIR/scripts/config.mjs" validate 2>&1)"; vrc=$?
 vproblems="$(printf '%s\n' "$vout" | grep -v '^note: ' | grep -v '^config: ok$' | grep -v '^$')"

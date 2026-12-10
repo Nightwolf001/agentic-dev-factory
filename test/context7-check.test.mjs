@@ -1,7 +1,10 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkKey, doctorLine, searchUrl } from '../scripts/context7-check.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { CACHE_MS, checkKey, doctorLine, searchUrl } from '../scripts/context7-check.mjs';
 
 const KEY = 'ctx7sk-test-secret-value';
 // a fetch that records what it was asked and answers with `status` and `body` (or throws `error`)
@@ -66,4 +69,31 @@ test('the doctor line: nothing unless context7 is on and a key is set; a refused
 	assert.equal((await doctorLine({ env: { CONTEXT7_API_KEY: KEY }, want, fetchImpl: f, lenient: true })).level, 'warn');
 	await doctorLine({ env: { CONTEXT7_API_KEY: KEY, DF_CONTEXT7_URL: 'http://127.0.0.1:9' }, want, fetchImpl: f });
 	assert.match(f.calls.at(-1).url, /^http:\/\/127\.0\.0\.1:9\/api\/v2\/libs\/search\?/);
+});
+
+test('before a pass a good answer is remembered for six hours under a hash of the key; a refused one never', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'c7-'));
+	const env = { CONTEXT7_API_KEY: KEY, DF_STATE_DIR: dir };
+	const want = [{ id: 'context7' }];
+	let calls = 0;
+	const answer = (status, body) => async () => (calls++, { status, text: async () => body });
+	const ok = answer(200, JSON.stringify({ results: [{}] }));
+	const now = 1_000_000_000_000;
+	assert.equal((await doctorLine({ env, want, fetchImpl: ok, pass: true, now })).level, 'ok');
+	assert.equal((await doctorLine({ env, want, fetchImpl: ok, pass: true, now: now + CACHE_MS - 1 })).level, 'ok');
+	assert.equal(calls, 1, 'remembered');
+	assert.doesNotMatch(fs.readFileSync(path.join(dir, 'context7-check.json'), 'utf8'), new RegExp(KEY), 'never the key');
+	await doctorLine({ env, want, fetchImpl: ok, pass: true, now: now + CACHE_MS });
+	assert.equal(calls, 2, 'stale after six hours');
+	await doctorLine({ env, want, fetchImpl: ok, now: now + CACHE_MS + 1 });
+	assert.equal(calls, 3, 'a hand-run doctor always asks');
+	await doctorLine({ env, want, fetchImpl: ok, pass: true, now: now + CACHE_MS + 1 });
+	assert.equal(calls, 3, 'and leaves the pass its remembered answer');
+	await doctorLine({ env: { ...env, CONTEXT7_API_KEY: 'other' }, want, fetchImpl: ok, pass: true, now: now + CACHE_MS + 2 });
+	assert.equal(calls, 4, 'another key is asked about');
+	const refused = answer(401, 'Invalid API key');
+	assert.equal((await doctorLine({ env, want, fetchImpl: refused, pass: true, lenient: true, now: now + CACHE_MS + 3 })).level, 'warn');
+	assert.equal((await doctorLine({ env, want, fetchImpl: refused, pass: true, lenient: true, now: now + CACHE_MS + 4 })).level, 'warn');
+	assert.equal(calls, 6, 'a refused key is asked about on every pass');
+	fs.rmSync(dir, { recursive: true, force: true });
 });
