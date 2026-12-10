@@ -477,3 +477,24 @@ test('auto-merge refuses the partial label and a [WIP] title', () => {
 	assert.equal(decide(withPr({ title: 'Add export [APP-1]' }, { cfg: wipCfg() })).action, 'merge');
 	assert.equal(decide(base({ cfg: { ...cfg, blocked: { partialLabel: '' } }, labels: [''] })).action, 'merge');
 });
+
+const signOffCfg = () => ({ ...withCfg({ allowDecisions: true }), plan: { signOffLabel: 'needs-signoff' } });
+const SIGN_OFF = "it waits for a person's sign-off (label needs-signoff)";
+
+test("auto-merge refuses a PR waiting for a person's sign-off, on the task or the PR, whatever its size or other labels", () => {
+	// on the task, with the auto-merge label: the authorisation does not outweigh the sign-off
+	const byTask = decide(base({ cfg: signOffCfg(), labels: ['auto-merge', 'Needs-Signoff'] }));
+	assert.equal(byTask.action, 'refused');
+	assert.deepEqual(byTask.reasons, [SIGN_OFF]);
+	// on the PR only, small, and still a draft: never marked ready
+	const draft = decide(withPr({ isDraft: true, labels: [{ name: 'needs-signoff' }] }, { cfg: signOffCfg() }));
+	assert.equal(draft.action, 'refused');
+	assert.deepEqual(draft.reasons, [SIGN_OFF]);
+	assert.deepEqual(decide(withPr({ labels: ['NEEDS-SIGNOFF'] }, { cfg: signOffCfg() })).reasons, [SIGN_OFF]);
+	// a larger PR with no auto-merge label is a person's anyway: off, never ready
+	assert.equal(decide(withPr({ additions: 900, labels: [{ name: 'needs-signoff' }] }, { cfg: signOffCfg() })).action, 'off');
+	// without the label nothing changes, and a blank or missing setting refuses nothing new
+	assert.equal(decide(base({ cfg: signOffCfg(), labels: ['other'] })).action, 'merge');
+	assert.equal(decide(base({ cfg: { ...cfg, plan: { signOffLabel: '' } }, labels: [''] })).action, 'merge');
+	assert.equal(decide(base({ labels: ['needs-signoff'] })).action, 'merge');
+});

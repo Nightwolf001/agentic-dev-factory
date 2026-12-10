@@ -1,0 +1,54 @@
+# Requirements of the device. One item per requirement; ids are referenced by power_budget.yaml and the tasks.
+#   priority:     must | should | could | wont
+#   verification: host-test | qemu | wokwi | hil | person   (how a run proves it; person when only a person can)
+requirements:
+  - id: REQ-AUD-001
+    text: Push-to-talk captures 16 kHz mono audio from the microphone while button B is held, and never otherwise
+    source: planning interview
+    priority: must
+    verification: hil
+  - id: REQ-AUD-002
+    text: Voice prompts play through the speaker at a volume a parent can cap
+    source: planning interview
+    priority: must
+    verification: hil
+  - id: REQ-SAF-001
+    text: The speaker never exceeds 85 dB(A) at 10 cm at the highest volume step
+    source: hearing-safety limit for a toy used close to the ear
+    priority: must
+    verification: person
+  - id: REQ-DSP-001
+    text: The display board shows a screen within 200 ms of the main board sending it over the screen link
+    source: planning interview
+    priority: must
+    verification: wokwi
+  - id: REQ-DSP-002
+    text: The backlight dims from 0 to 100 percent in 10 steps and is off at night mode
+    source: planning interview
+    priority: should
+    verification: wokwi
+  - id: REQ-LNK-001
+    text: Every screen-link frame type survives an encode and decode round trip, and a frame with a bad CRC is dropped
+    source: ADR 0002
+    priority: must
+    verification: host-test
+  - id: REQ-LNK-002
+    text: A lost screen link is detected within 3 s and recovered without a reboot once the other end answers
+    source: icd/screen-link.md
+    priority: must
+    verification: qemu
+  - id: REQ-PWR-001
+    text: The device runs at least 10 hours on a full charge with the screen on and 15 percent of the time speaking
+    source: planning interview (a night and a morning)
+    priority: must
+    verification: person
+  - id: REQ-PWR-002
+    text: The battery level is reported to within 5 percent from the fuel gauge
+    source: planning interview
+    priority: should
+    verification: hil
+  - id: REQ-NET-001
+    text: The device takes firmware updates over Wi-Fi only from images signed with the release key
+    source: ADR 0001 and the threat model
+    priority: must
+    verification: qemu

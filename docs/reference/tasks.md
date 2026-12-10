@@ -87,6 +87,25 @@ Dependencies are a `Blocked by: KEY, KEY` line in the description in every sourc
 
 Each task carries Summary, Acceptance criteria, Out of scope, Testing decisions and `Blocked by:`, checked by `qa.mjs ticket lint` before anything is created. The tracking task for a feature never gets the factory label, so the factory builds the slices, not the whole.
 
+### Device planning
+
+`/dev-factory:plan --device "<idea>"` plans a device (firmware on one or more boards) in two stages, with a person's sign-off between them. First it writes the architecture into the repository, in `docs/device/` or the folder after `--dir`, from the template in `templates/device-plan/`:
+
+| File                                 | What it holds                                                                                             |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `requirements.yaml`                  | id, text, source, priority (`must`, `should`, `could`, `wont`) and verification of each requirement       |
+| `adr/NNNN-title.md`                  | One decision each, in MADR form (front matter with status and date; context, options, outcome)            |
+| `architecture.md`                    | A Mermaid C4 container diagram; its container ids are the boards                                          |
+| `power_budget.yaml`                  | Supply, rails and consumers with typical and peak mA, duty cycle, board and requirement                   |
+| `pinmux.yaml`, `pinmux.<board>.yaml` | One board each: chip, module and its pins keyed by GPIO number (function, signal, direction, pull, notes) |
+| `icd/<link>.md`                      | An interface control document: `Interface:` id, signals table, physical layer, framing, timing, errors    |
+| `threat-model.md`                    | A STRIDE table per asset and interface, with mitigation and residual risk                                 |
+| `README.md`                          | The index and the sign-off checklist                                                                      |
+
+The verification of a requirement is how a run proves it: `host-test`, `qemu`, `wokwi`, `hil`, or `person` when only a person can. `scripts/device-plan.mjs check --dir <folder>` must pass before the PR opens. It checks the files against each other, never whether the design is right: the YAML parses (a subset: block mappings and lists, one-line values, `[a, b]` lists, comments), every ICD signal is a pin of that board's pinmux file with the same signal and direction, every consumer names a known rail, board and requirement, each rail carries its consumers' peaks (and those of the rails fed from it) within `max_ma` less `min_headroom_pct`, all the peaks fit the supply's `budget_ma` less the headroom, the battery less the headroom lasts `battery_hours_min` at the average draw, every ADR has the MADR sections, the diagram shows every board, the STRIDE table has every kind of threat and a row for every interface, and no `FILL-IN` is left. `examples/firmware/docs/device/` is a filled example: two boards (an ESP32-S3 and an ESP32) joined by a UART screen link.
+
+The plan opens as a draft PR carrying `plan.signOffLabel` (default `needs-signoff`); auto-merge refuses that label on the PR or the task, whatever the size (see [Auto-merge](stacking.md#auto-merge)). The tasks come in the same session: a sign-off task created with the sign-off label instead of `tasks.label`, so no pass builds it, and every slice created blocked by it. No slice is ready until a person reviews the plan, ticks the checklist, merges the PR and marks the sign-off task done. The PR never names the sign-off key in its title or with a closing word, so `tasks.stackOnAnyPr` cannot build a slice on a plan nobody signed off.
+
 ### Writing a task the factory can build
 
 The factory builds what the description says and nothing more, so the description is the contract. `/dev-factory:plan` writes it for you; if you write one by hand, use these sections:

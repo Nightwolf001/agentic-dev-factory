@@ -1064,6 +1064,20 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push(
 			'blocked.partialLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel and autoMerge.label',
 		);
+	// a plan PR waiting for a person's sign-off: equal to a label the factory sets or acts on, it would park every task or authorise
+	// the merge it exists to stop
+	const signOffLabel = dig(config, 'plan.signOffLabel');
+	if (signOffLabel !== undefined && (typeof signOffLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(signOffLabel)))
+		problems.push('plan.signOffLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		signOffLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label', 'blocked.partialLabel'].some(
+			(k) => signOffLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push(
+			'plan.signOffLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel, autoMerge.label and blocked.partialLabel',
+		);
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');

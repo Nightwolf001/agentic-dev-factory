@@ -1,0 +1,9 @@
+# Requirements of the device. One item per requirement; ids are referenced by power_budget.yaml and the tasks.
+#   priority:     must | should | could | wont
+#   verification: host-test | qemu | wokwi | hil | person   (how a run proves it; person when only a person can)
+requirements:
+  - id: REQ-FILL-IN-001
+    text: FILL-IN one sentence the device must do, checkable by its verification
+    source: FILL-IN where it came from (the planning interview, a standard, an ADR)
+    priority: must
+    verification: host-test

@@ -70,6 +70,7 @@ A task with no acceptance criteria is blocked as a question by default; `tasks.m
 | Change a setting               | `/dev-factory:settings`                                     |
 | Lay out the agent docs         | `/dev-factory:adopt report` (files a task) or `apply`       |
 | Firmware on a dev board        | `/dev-factory:hil-test TASK-12`, `/dev-factory:board`       |
+| Plan a device for sign-off     | `/dev-factory:plan --device "<idea>"`                       |
 | Pause or resume the schedule   | `dev-factory scheduler off` / `on`                          |
 | Unblock a parked task          | Answer the factory's comment, then remove `factory-blocked` |
 

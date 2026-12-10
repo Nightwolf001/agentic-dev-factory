@@ -42,5 +42,6 @@ This directory is the factory itself: a Claude Code plugin that plans, builds, v
 | Clean-up and takeover              | `scripts/cleanup.mjs`, `scripts/takeover.mjs` (environment only), `cleanup.ports` in `config.json`, `denyProcessControl` in `scripts/guard-lib.mjs`, `scripts/walk-lock.mjs`                        |
 | Agent docs layout                  | `skills/project-architecture/`, `scripts/architecture.mjs`, `scripts/architecture-lib.mjs`, `commands/adopt.md`                                                                                     |
 | Example profiles                   | `examples/`, `test/examples.test.mjs`                                                                                                                                                               |
+| Device planning                    | `commands/plan.md` (`--device`), `templates/device-plan/`, `scripts/device-plan.mjs`, `examples/firmware/docs/device/`, `scripts/automerge-lib.mjs`                                                 |
 
 ## Learned rules

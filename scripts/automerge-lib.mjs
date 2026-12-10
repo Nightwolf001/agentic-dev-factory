@@ -15,7 +15,8 @@
 // person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
 // `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge. A task carrying
 // `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says, and so is a work-in-progress draft (a
-// `[WIP]` title, or `blocked.partialLabel` on the task or the PR).
+// `[WIP]` title, or `blocked.partialLabel` on the task or the PR), and so is a PR waiting for a person's sign-off
+// (`plan.signOffLabel` on the task or the PR: a device plan's architecture, which only a person approves).
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -89,6 +90,11 @@ export function decide(input = {}) {
 	const prLabels = labelSet((Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name)));
 	if (/^\s*\[wip\]/i.test(String(pr.title ?? '')) || (partial !== '' && (have.has(partial) || prLabels.has(partial))))
 		refused.push('it is a work-in-progress draft');
+	// a plan that waits for a person's sign-off (a device plan's requirements, ADRs and threat model): only a person approves it, so
+	// neither the label nor a small size makes it the scheduler's to mark ready or merge
+	const signOff = norm(cfg.plan?.signOffLabel);
+	if (signOff !== '' && (have.has(signOff) || prLabels.has(signOff)))
+		refused.push(`it waits for a person's sign-off (label ${cfg.plan.signOffLabel})`);
 	// a base that is a dead branch: merged now, the PR would land where nobody reads. The tick rebases it onto the live base first.
 	// base is { name, exists, mergedPr } for a base that is not a trunk (the caller reads it), or { name, unknown } when that failed.
 	const baseFact = input.base;

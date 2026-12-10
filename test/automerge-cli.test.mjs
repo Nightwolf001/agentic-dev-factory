@@ -759,3 +759,15 @@ test('a work-in-progress PR (a [WIP] title or the partial label on the PR) is re
 	const plain = harness({ pr: view({ title: 'Add export [APP-1]', labels: [{ name: 'size/s' }] }), config });
 	assert.equal((await run(plain.args(), plain.deps)).code, EXIT.DONE);
 });
+
+test('a device plan carrying the sign-off label on the PR is refused, even small and labelled for auto-merge, and nothing is written', async () => {
+	const config = withCfg({ plan: { signOffLabel: 'needs-signoff' } });
+	const h = harness({
+		pr: view({ title: 'Docs: device plan for a companion', labels: [{ name: 'Needs-Signoff' }, { name: 'auto-merge' }] }),
+		config,
+	});
+	const r = await run(h.args(), h.deps);
+	assert.equal(r.code, EXIT.REFUSED);
+	assert.ok(r.result.reasons.includes("it waits for a person's sign-off (label needs-signoff)"), r.result.reasons.join('|'));
+	assert.deepEqual(h.writes(), []);
+});

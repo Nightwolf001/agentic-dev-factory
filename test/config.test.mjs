@@ -604,6 +604,33 @@ test('blocked.publishPartial is off by default and blocked.partialLabel is a dis
 	}
 });
 
+test('plan.signOffLabel is needs-signoff by default and a label name distinct from every label the factory acts on', () => {
+	assert.equal(load().plan.signOffLabel, 'needs-signoff');
+	assert.deepEqual(withSetting('plan.signOffLabel', 'arch-review'), []);
+	for (const bad of ['has space', '', 3, null])
+		assert.ok(
+			withSetting('plan.signOffLabel', bad).some((p) => /plan\.signOffLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of [
+		'tasks.label',
+		'tasks.blockedLabel',
+		'tasks.questionLabel',
+		'tasks.confirmLabel',
+		'autoMerge.label',
+		'blocked.partialLabel',
+	]) {
+		const same = other
+			.split('.')
+			.reduce((o, k) => o[k], load())
+			.toUpperCase();
+		assert.ok(
+			withSetting('plan.signOffLabel', same).some((p) => /plan\.signOffLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
 test('mobile.lane is hints by default and takes only hints or classify', () => {
 	assert.equal(load().mobile.lane, 'hints');
 	for (const ok of ['hints', 'classify']) assert.deepEqual(withSetting('mobile.lane', ok), []);

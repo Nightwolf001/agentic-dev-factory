@@ -113,6 +113,12 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"plan.signOffLabel": {
+			"group": "Tasks",
+			"title": "Label for a plan PR that waits for sign-off",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"sources.local.dir": {
 			"group": "Sources",
 			"title": "Local tasks folder",

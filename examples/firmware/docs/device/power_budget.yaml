@@ -1,0 +1,81 @@
+# Power budget, first order: currents in mA at each rail, summed without conversion losses except supply.efficiency_pct.
+# The check: every rail carries its consumers' peaks (and those of the rails fed from it) within max_ma less the headroom; all the
+# peaks together fit supply.budget_ma less the headroom; and with a battery, the average draw lasts battery_hours_min.
+supply:
+  source: battery
+  battery_mah: 2000 # one 18650-size Li-ion cell
+  battery_hours_min: 10 # REQ-PWR-001
+  budget_ma: 2000 # the cell's rated 1C discharge
+  usb_ma: 500 # charging and running from a USB 2.0 port
+  efficiency_pct: 90 # the buck-boost at these loads
+  min_headroom_pct: 20
+rails:
+  - id: vbat
+    volts: 3.7
+    regulator: the cell through the protection circuit
+    max_ma: 2000
+  - id: 3v3
+    volts: 3.3
+    regulator: buck-boost
+    from: vbat
+    max_ma: 1000
+  - id: 3v3_disp
+    volts: 3.3
+    regulator: load switch, enabled by the main board (GPIO 13)
+    from: 3v3
+    max_ma: 500
+consumers:
+  - id: main_mcu
+    board: main
+    rail: 3v3
+    typical_ma: 60
+    peak_ma: 340
+    duty_pct: 100
+    requirement: REQ-NET-001
+    notes: Wi-Fi modem sleep typical, transmit peak (datasheet)
+  - id: microphone
+    board: main
+    rail: 3v3
+    typical_ma: 1
+    peak_ma: 1
+    duty_pct: 100
+    requirement: REQ-AUD-001
+    notes: I2S MEMS microphone
+  - id: fuel_gauge
+    board: main
+    rail: 3v3
+    typical_ma: 0.05
+    peak_ma: 0.1
+    duty_pct: 100
+    requirement: REQ-PWR-002
+  - id: speaker_amp
+    board: main
+    rail: vbat
+    typical_ma: 30
+    peak_ma: 450
+    duty_pct: 15
+    requirement: REQ-AUD-002
+    notes: I2S class-D amplifier into 4 ohm, speaking 15 percent of the time (REQ-PWR-001)
+  - id: display_mcu
+    board: display
+    rail: 3v3_disp
+    typical_ma: 40
+    peak_ma: 240
+    duty_pct: 100
+    requirement: REQ-DSP-001
+    notes: Wi-Fi and Bluetooth off; peak at boot calibration
+  - id: tft_panel
+    board: display
+    rail: 3v3_disp
+    typical_ma: 8
+    peak_ma: 10
+    duty_pct: 100
+    requirement: REQ-DSP-001
+  - id: backlight
+    board: display
+    rail: 3v3_disp
+    typical_ma: 25
+    peak_ma: 60
+    duty_pct: 100
+    requirement: REQ-DSP-002
+    notes: typical at the default 40 percent

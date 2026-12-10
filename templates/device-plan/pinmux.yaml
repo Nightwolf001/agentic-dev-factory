@@ -1,0 +1,14 @@
+# One board's pins, keyed by GPIO number. A further board gets its own pinmux.<board>.yaml with the same shape.
+#   direction: in | out | inout | analog
+#   pull:      none | up | down | external-up | external-down
+#   signal:    the net name the ICDs use for the pin (optional, unique on the board)
+board: main
+chip: FILL-IN esp32s3 | esp32 | esp32c3 | esp32c6
+module: FILL-IN the module and its flash/PSRAM variant
+pins:
+  17:
+    function: FILL-IN peripheral function (UART1_TX, I2S_BCLK, GPIO)
+    signal: FILL-IN-net-name
+    direction: out
+    pull: none
+    notes: FILL-IN why this pin

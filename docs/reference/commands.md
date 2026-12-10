@@ -8,6 +8,7 @@ Part of the [dev-factory reference](../reference.md).
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
 | Set it up                                  | `/dev-factory:setup`                                                                                      |
 | Plan work of any size                      | `/dev-factory:plan "<idea>"`                                                                              |
+| Plan a device's architecture for sign-off  | `/dev-factory:plan --device "<idea>" [--dir <folder>]`, see [Device planning](tasks.md#device-planning)   |
 | Build one task, watching                   | `/dev-factory:build TASK-12 [--base <branch>]`                                                            |
 | Make a small change, no task               | `/dev-factory:quick "<change>"`                                                                           |
 | Fix review feedback on an open PR          | `/dev-factory:quick --pr 1234 ["<extra instruction>"]`                                                    |
