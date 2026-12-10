@@ -1486,3 +1486,9 @@ test('models.builderContextWindow ships as 400000 and takes null or a token coun
 			String(bad),
 		);
 });
+
+test('sandbox.presets takes only known preset names', () => {
+	assert.deepEqual(validate(merge(load(), { sandbox: { presets: ['esp'] } })), []);
+	assert.ok(validate(merge(load(), { sandbox: { presets: ['espressif-typo'] } })).some((x) => /sandbox\.presets/.test(x)));
+	assert.ok(validate(merge(load(), { sandbox: { presets: 'esp' } })).some((x) => /sandbox\.presets/.test(x)));
+});

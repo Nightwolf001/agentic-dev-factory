@@ -33,6 +33,25 @@ export const REPO_CONFIG = 'dev-factory.config.json';
 export const SOURCES = ['local', 'github', 'notion', 'jira'];
 export const SCHEDULERS = ['auto', 'launchd', 'github-actions', 'routine', 'none'];
 export const REPO_SKILL_PHASES = ['implement', 'qa', 'review', 'ship', 'diagnose'];
+// Named sets of hosts a kind of project needs in the scheduled pass's sandbox (sandbox.presets), so a repository keeps the sandbox on
+// instead of switching it off when its toolchain is out of reach. esp: the ESP-IDF tools and component registry, the Espressif tool
+// releases on GitHub, the Python packages idf_tools installs, and the PlatformIO registry.
+export const SANDBOX_PRESETS = {
+	esp: [
+		'dl.espressif.com',
+		'components.espressif.com',
+		'components-file.espressif.com',
+		'github.com',
+		'objects.githubusercontent.com',
+		'release-assets.githubusercontent.com',
+		'pypi.org',
+		'files.pythonhosted.org',
+		'registry.platformio.org',
+		'api.registry.platformio.org',
+		'dl.registry.platformio.org',
+		'dl.platformio.org',
+	],
+};
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
 
 // The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
@@ -622,6 +641,9 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('plugins.keepInPasses must be a list of plugin ids (name@marketplace)');
 	const sandbox = dig(config, 'sandbox.enabled');
 	if (sandbox != null && typeof sandbox !== 'boolean') problems.push('sandbox.enabled must be true, false or null');
+	const presets = dig(config, 'sandbox.presets');
+	if (presets !== undefined && !(Array.isArray(presets) && presets.every((p) => Object.hasOwn(SANDBOX_PRESETS, p))))
+		problems.push(`sandbox.presets must be a list of preset names (${Object.keys(SANDBOX_PRESETS).join(', ')})`);
 	const wt = dig(config, 'git.worktreeRoot');
 	if (wt !== undefined && (typeof wt !== 'string' || !wt)) problems.push('git.worktreeRoot must be a folder path');
 	const factoryRepo = dig(config, 'improvement.factoryRepo');

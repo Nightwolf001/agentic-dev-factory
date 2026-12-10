@@ -27,6 +27,7 @@ import {
 	unquote as shellUnquote,
 	triesTakeover,
 } from './guard-paths.mjs';
+import { denyFirmware } from './firmware-guard.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { PROJECT_DIR, PROJECT_FILES } from './project-dir.mjs';
 
@@ -238,6 +239,7 @@ const WRAPPERS = {
 	nice: ['-n'],
 	xargs: ['-n', '-I', '-L', '-P', '-s', '-d', '-E', '-a', '-R', '-S'],
 	timeout: ['-s', '-k'],
+	gtimeout: ['-s', '-k'],
 	stdbuf: ['-i', '-o', '-e'],
 };
 
@@ -265,7 +267,7 @@ function invocation(seg) {
 		if (!Object.hasOwn(WRAPPERS, head)) break;
 		t = t.slice(1);
 		while (t.length && (t[0].startsWith('-') || /^\w+=/.test(t[0]))) t = WRAPPERS[head].includes(t[0]) ? t.slice(2) : t.slice(1);
-		if (head === 'timeout' && /^\d/.test(t[0] ?? '')) t = t.slice(1);
+		if ((head === 'timeout' || head === 'gtimeout') && /^\d/.test(t[0] ?? '')) t = t.slice(1);
 	}
 	// raw: the same words as written, quotes kept, for the path checks (a glob or a brace list in quotes is text)
 	return { cmd: base(t[0] ?? ''), args: t.slice(1), tokens, raw, head: t[0] ?? '' };
@@ -1930,6 +1932,9 @@ function judge(command, ctx) {
 			ctx.accountVars,
 		);
 		if (common) return deny(common);
+		// eFuse burns, signing keys, flashing outside a board lock and a monitor with no timeout: every role, read-only ones included
+		const firmware = denyFirmware(inv, ctx, st.cwd);
+		if (firmware) return deny(firmware);
 		if (FACTORY_ROLES.has(ctx.role)) {
 			const attach = denyAttach(inv);
 			if (attach) return deny(attach);

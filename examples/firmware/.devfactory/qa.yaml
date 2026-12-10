@@ -1,0 +1,9 @@
+# QA profile of ESP32 firmware with no screen of its own. A case is a job the firmware does and what its serial log shows
+# (`<slug>.worker.md`).
+service:
+  runner: probe
+  noBehaviourGlobs:
+    - "**/*.md"
+    - "docs/**"
+    - "**/test/**"
+    - "**/pytest_*.py"

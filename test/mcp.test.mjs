@@ -105,6 +105,11 @@ test('the scheduled settings open only the hosts of enabled servers and of the c
 	assert.ok(jira.sandbox.network.allowedDomains.includes('example.atlassian.net'));
 	const extra = build({ cfg: merge(load(), { sandbox: { extraDomains: ['registry.example.com'] } }), mcpFile: file, want: [] });
 	assert.ok(extra.sandbox.network.allowedDomains.includes('registry.example.com'));
+	// a named preset adds its whole set of hosts: the firmware toolchains' registries reach the pass's sandbox
+	const esp = build({ cfg: merge(load(), { sandbox: { presets: ['esp'] } }), mcpFile: file, want: [] });
+	for (const d of ['dl.espressif.com', 'components.espressif.com', 'registry.platformio.org', 'api.registry.platformio.org', 'dl.platformio.org'])
+		assert.ok(esp.sandbox.network.allowedDomains.includes(d), d);
+	assert.ok(!extra.sandbox.network.allowedDomains.includes('dl.espressif.com'), 'no preset, no Espressif hosts');
 });
 
 test('the read-only telemetry guard covers a server started by the plugin and one from the repository .mcp.json', () => {
