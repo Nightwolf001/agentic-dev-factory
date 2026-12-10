@@ -38,7 +38,10 @@
 			"Read(~/.dev-factory/.env.local)",
 			"Read(~/.dev-factory/*/.env.local)",
 			"Read(~/.maestro/**)",
-			"Read(**/*.pem)"
+			"Read(**/*.pem)",
+			"Read(**/*flash_encryption_key*.bin)",
+			"Read(**/*nvs_key*.bin)",
+			"Read(**/*hmac_key*.bin)"
 		],
 		"allow": ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Agent", "Skill"]
 	},

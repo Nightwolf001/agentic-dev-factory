@@ -56,6 +56,24 @@ test('plan sizes the work from a quick change to an initiative and keeps blocker
 	for (const word of ['Quick change', 'Single task', 'Feature', 'Initiative', 'Blocked by:']) assert.match(plan, new RegExp(word), word);
 });
 
+test('plan --device writes the template, checks it, and opens it for sign-off with every slice blocked by the sign-off task', () => {
+	const plan = read('plan.md');
+	for (const needle of [
+		'--device',
+		'scripts/device-plan.mjs" copy --to <worktree>/<folder>',
+		'scripts/device-plan.mjs" check --dir <worktree>/<folder>',
+		'config.mjs" get plan.signOffLabel',
+		'--labels <signOffLabel>',
+		'--blocked-by <SIGNOFF-KEY>',
+		'--label <signOffLabel>',
+		'gh pr create --draft --title "Docs: device plan for <name>"',
+	])
+		assert.ok(plan.includes(needle), needle);
+	assert.match(plan, /Never add `autoMerge\.label`, and never mark it ready/);
+	assert.match(plan, /Never put the sign-off key in the title or after closes, fixes or resolves/);
+	assert.match(read('tick.md'), /`plan\.signOffLabel`[^\n]*refused by the script[^\n]*never remove that label/);
+});
+
 test('every run that starts an environment ends with the clean-up script, whatever the outcome', () => {
 	for (const f of ['tick.md', 'build.md', 'quick.md']) assert.match(read(f), /scripts\/cleanup\.mjs" --worktree <worktree>/, f);
 });

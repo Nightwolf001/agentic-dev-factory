@@ -391,3 +391,73 @@ export function denyFirmware(inv, ctx = {}, cwd = process.cwd(), readFile = read
 	if ((found.configs ?? []).some((p) => enablesSecurity(readFile(p)))) return SECURE_WHY;
 	return null;
 }
+
+// ---- Signing and encryption keys ----
+// A key that signs firmware or encrypts flash, once read by a run, is in its transcript and every log after it: it cannot be taken
+// back, and a leaked Secure Boot key signs images every device accepts. So no factory role reads, copies or names one, whatever the
+// command (cat, cp, base64, git add, an archive). Keys are known by name: the file CONFIG_SECURE_BOOT_SIGNING_KEY names in the
+// project's sdkconfig files, any `*key.pem` (secure_boot_signing_key.pem, a private_key.pem, key.pem), and the key binaries of
+// Flash Encryption, NVS encryption, HMAC and the Digital Signature peripheral. A public key or a CA certificate is named otherwise
+// (pub.pem, ca_cert.pem) and stays readable. The Read tool is kept off *.pem by settings.factory.json.
+export const KEY_WHY =
+	"signing and encryption keys are a person's (human gate G8: production signing); a run never reads, copies or names one, as whatever it reads stays in its transcript";
+const KEY_NAME = /(^|[._-])key\.pem$|^(?:.*[_-])?(flash_encryption|flash_enc|nvs|hmac|ds)_keys?(?:[._-][\w.-]*)?\.bin$/i;
+const KEY_SAMPLES = ['secure_boot_signing_key.pem', 'private_key.pem', 'flash_encryption_key.bin', 'nvs_keys.bin', 'hmac_key.bin'];
+const hasGlob = (s) => /[*?[]/.test(s);
+
+// The basenames of the signing keys the sdkconfig files under root name (CONFIG_SECURE_BOOT_SIGNING_KEY), read at most three folders
+// deep. readFile is injectable for tests.
+export function signingKeyNames(root, readFile = readText) {
+	const out = new Set();
+	if (!root) return [];
+	const walk = (dir, depth) => {
+		let entries;
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			if (e.isFile() && /^sdkconfig/.test(e.name)) {
+				const m = /^\s*CONFIG_SECURE_BOOT_SIGNING_KEY\s*=\s*"?([^"\n]+?)"?\s*$/m.exec(readFile(path.join(dir, e.name)) ?? '');
+				if (m) out.add(path.basename(m[1]));
+			} else if (e.isDirectory() && depth < 3 && !/^(\.git|node_modules|build.*|managed_components|\.pio|\.dev-factory)$/.test(e.name))
+				walk(path.join(dir, e.name), depth + 1);
+		}
+	};
+	walk(root, 0);
+	return [...out];
+}
+
+// Whether one word names a key file: its last path part matches a key name, or is a glob that could match one (`*.pem`, `*key*`).
+// globMatch: (pattern, text) -> boolean, the guard's own glob matcher.
+export function namesKey(word, keyNames = [], globMatch = () => false) {
+	const w = String(word ?? '')
+		.replace(/^['"]|['"]$/g, '')
+		.replace(/^--?[\w-]+=/, '');
+	const last = w.split('/').pop();
+	if (!last) return false;
+	if (!hasGlob(last)) return KEY_NAME.test(last) || keyNames.includes(last);
+	// A glob counts when its own letters point at a key (`*.pem`, `*key*`, `nvs_*.bin`; `build/*.bin` is the firmware images) or at a key the sdkconfig names (`prod-*`); a
+	// bare `*` or `./dist/*` would match a key only by chance, and refusing it would refuse half the shell. That leaves `cat *` in a
+	// folder that holds a key, which the Read deny in settings.factory.json and the key's place outside the tree are meant to cover.
+	const literal = last.replace(/\[[^\]]*\]|[*?]/g, '');
+	if (/pem|key|(?:enc|nvs|hmac|ds_).*\.bin/i.test(literal) && KEY_SAMPLES.some((n) => globMatch(last, n))) return true;
+	return literal.length >= 3 && keyNames.some((n) => globMatch(last, n));
+}
+
+// ---- VEX files ----
+// The statements that a CVE does not apply (an OpenVEX or CycloneDX VEX document, an sbom.yml cve-exclude-list, a repository's
+// excluded_cves.yaml) are a person's judgement: written by a run, they would silence the SBOM check that is meant to judge it. The
+// edit tools refuse them in a run, and so does any shell command that would write one.
+export const VEX_WHY =
+	"VEX files and CVE exclude lists (*.openvex.json, *.vex.json, *.vex.cdx.json, sbom.yml, excluded_cves.yaml) are a person's judgement of a vulnerability; a run reads them and never writes them";
+export const VEX_NAME = /(^|[._-])(open)?vex(\.cdx)?\.json$|^sbom\.ya?ml$|^excluded_cves\.ya?ml$/i;
+export function namesVex(word) {
+	const last = String(word ?? '')
+		.replace(/^['"]|['"]$/g, '')
+		.replace(/^--?[\w-]+=/, '')
+		.split('/')
+		.pop();
+	return Boolean(last) && VEX_NAME.test(last);
+}

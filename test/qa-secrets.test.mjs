@@ -87,7 +87,10 @@ test('the pass sandbox denies the secrets files and the account variables, and r
 	assert.ok(files.some((f) => f.path === '/Users/dev/.dev-factory/.env.local'));
 	assert.deepEqual(
 		out.sandbox.credentials.envVars.map((v) => [v.name, v.mode]).sort(),
-		['QA_CI_PASSWORD', 'QA_CI_USER', 'QA_LOCAL_ADMIN_PASSWORD', 'QA_LOCAL_ADMIN_USER', 'WOKWI_CLI_TOKEN'].map((n) => [n, 'deny']),
+		['MEMFAULT_ORG_TOKEN', 'QA_CI_PASSWORD', 'QA_CI_USER', 'QA_LOCAL_ADMIN_PASSWORD', 'QA_LOCAL_ADMIN_USER', 'WOKWI_CLI_TOKEN'].map((n) => [
+			n,
+			'deny',
+		]),
 	);
 	const ex = out.sandbox.excludedCommands;
 	assert.ok(ex.includes(`bash ${SCRIPTS}/qa-env.sh *`));

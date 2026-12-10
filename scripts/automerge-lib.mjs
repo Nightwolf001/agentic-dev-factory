@@ -15,7 +15,13 @@
 // person" section in the body, or `decisions`, the count in the run's run.json, above 0) is refused unless
 // `autoMerge.allowDecisions` is true, and then it produces a note: nobody read the decision before the merge. A task carrying
 // `tasks.confirmLabel` (criteria an agent assumed) is refused whatever that setting says, and so is a work-in-progress draft (a
-// `[WIP]` title, or `blocked.partialLabel` on the task or the PR).
+// `[WIP]` title, or `blocked.partialLabel` on the task or the PR), and so is a PR waiting for a person's sign-off
+// (`plan.signOffLabel` on the task or the PR: a device plan's architecture, which only a person approves).
+//
+// Firmware release gates: a PR that changes CONFIG_BOOTLOADER_APP_SECURE_VERSION in any sdkconfig* (`secureVersion`, read from the
+// PR's diff: { changed, files } or { unknown }) is refused unless `release.secureVersionLabel` is on the task or the PR, because the
+// bump burns an eFuse bit on every device that installs it; an unknown answer waits. A release PR (`release.label` on the task or the
+// PR) is refused unless `release`, the release check recorded at its head (qa.mjs release status: { passed, reasons }), passed.
 
 export const EXIT = { DONE: 0, WAIT: 10, REFUSED: 11, OFF: 12, UNKNOWN: 21 };
 
@@ -89,6 +95,26 @@ export function decide(input = {}) {
 	const prLabels = labelSet((Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name)));
 	if (/^\s*\[wip\]/i.test(String(pr.title ?? '')) || (partial !== '' && (have.has(partial) || prLabels.has(partial))))
 		refused.push('it is a work-in-progress draft');
+	// a plan that waits for a person's sign-off (a device plan's requirements, ADRs and threat model): only a person approves it, so
+	// neither the label nor a small size makes it the scheduler's to mark ready or merge
+	const signOff = norm(cfg.plan?.signOffLabel);
+	if (signOff !== '' && (have.has(signOff) || prLabels.has(signOff)))
+		refused.push(`it waits for a person's sign-off (label ${cfg.plan.signOffLabel})`);
+	// a secure-version bump burns an eFuse bit on every device that installs it: only a person's label lets it through, and the
+	// factory never adds that label
+	const approval = norm(cfg.release?.secureVersionLabel);
+	const approved = approval !== '' && (have.has(approval) || prLabels.has(approval));
+	const sv = input.secureVersion;
+	if (sv?.changed === true && !approved)
+		refused.push(
+			`it changes the app's secure version (${(sv.files ?? []).map((f) => f.file).join(', ') || 'CONFIG_BOOTLOADER_APP_SECURE_VERSION'}), which burns an eFuse bit on every device, without the label ${cfg.release?.secureVersionLabel || 'release.secureVersionLabel'} a person adds`,
+		);
+	// a release PR: its sdkconfig security lint and SBOM check must have passed at this head
+	const releaseLabel = norm(cfg.release?.label);
+	if (releaseLabel !== '' && (have.has(releaseLabel) || prLabels.has(releaseLabel)) && input.release?.passed !== true) {
+		const why = (input.release?.reasons ?? []).slice(0, 3).join('; ');
+		refused.push(`it is a release (label ${cfg.release.label}) and its release check has not passed at this commit${why ? `: ${why}` : ''}`);
+	}
 	// a base that is a dead branch: merged now, the PR would land where nobody reads. The tick rebases it onto the live base first.
 	// base is { name, exists, mergedPr } for a base that is not a trunk (the caller reads it), or { name, unknown } when that failed.
 	const baseFact = input.base;
@@ -120,6 +146,7 @@ export function decide(input = {}) {
 		else if (state !== 'MERGED') waiting.push(`its blocker PR #${m} state is unknown`);
 	}
 	if (baseFact?.unknown) waiting.push(`base branch ${baseFact.name} state unknown`);
+	if (sv?.unknown && !approved) waiting.push(`whether it changes the secure version is unknown (${sv.unknown})`);
 	if (!pr.isDraft && pr.mergeStateStatus !== 'CLEAN') waiting.push(`the merge state is ${pr.mergeStateStatus || 'unknown'}, not CLEAN`);
 	if (waiting.length > 0) return result('wait', via, waiting);
 

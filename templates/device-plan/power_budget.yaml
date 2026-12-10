@@ -1,0 +1,25 @@
+# Power budget, first order: currents in mA at each rail, summed without conversion losses except supply.efficiency_pct.
+# The check: every rail carries its consumers' peaks (and those of the rails fed from it) within max_ma less the headroom; all the
+# peaks together fit supply.budget_ma less the headroom; and with a battery, the average draw lasts battery_hours_min.
+supply:
+  source: battery # battery | usb
+  battery_mah: 0 # FILL-IN the capacity; remove for a USB-only device
+  battery_hours_min: 0 # FILL-IN from the battery-life requirement
+  budget_ma: 0 # FILL-IN the peak the source can give (a battery's rated discharge, 500 for USB 2.0)
+  usb_ma: 500
+  efficiency_pct: 90
+  min_headroom_pct: 20
+rails:
+  - id: 3v3
+    volts: 3.3
+    regulator: FILL-IN part type (LDO, buck, buck-boost)
+    max_ma: 0 # FILL-IN
+consumers:
+  - id: main_mcu
+    board: main
+    rail: 3v3
+    typical_ma: 0 # FILL-IN from the datasheet or a measurement
+    peak_ma: 0
+    duty_pct: 100
+    requirement: REQ-FILL-IN-001
+    notes: FILL-IN where the figures come from

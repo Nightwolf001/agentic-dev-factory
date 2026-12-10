@@ -27,7 +27,7 @@ import {
 	unquote as shellUnquote,
 	triesTakeover,
 } from './guard-paths.mjs';
-import { SERIAL_WHY, denyBenchPower, denyFirmware, opensSerial } from './firmware-guard.mjs';
+import { KEY_WHY, SERIAL_WHY, VEX_WHY, denyBenchPower, denyFirmware, namesKey, namesVex, opensSerial } from './firmware-guard.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { PROJECT_DIR, PROJECT_FILES } from './project-dir.mjs';
 
@@ -823,6 +823,20 @@ function denyGh(args, ctx = {}, seg = '', where = { nested: true }) {
 					return why;
 			}
 	}
+	// the label that approves a firmware secure-version bump is a person's to add: the bump burns an eFuse bit on every device
+	if (FACTORY_ROLES.has(ctx.role) && p[0] === 'pr' && ['create', 'edit'].includes(p[1])) {
+		const approval = (ctx.approvalLabels ?? ['secure-version-approved']).map((l) => String(l).toLowerCase()).filter(Boolean);
+		const given = [];
+		for (let i = 0; i < args.length; i++) {
+			const a = args[i];
+			if (['--add-label', '--label', '-l'].includes(a)) given.push(args[i + 1] ?? '');
+			else if (/^--(add-)?label=/.test(a)) given.push(a.slice(a.indexOf('=') + 1));
+			else if (/^-l./.test(a)) given.push(a.slice(2));
+		}
+		const names = given.flatMap((g) => shellUnquote(String(g)).split(',')).map((g) => g.trim().toLowerCase());
+		if (names.some((n) => approval.includes(n) || /[$`*?[]/.test(n)))
+			return `the label ${approval[0] ?? 'release.secureVersionLabel'} approves a secure-version bump, which burns an eFuse bit on every device; only a person adds it`;
+	}
 	if (FACTORY_ROLES.has(ctx.role) && p[0] === 'issue' && ISSUE_WRITES.includes(p[1]))
 		return 'issues are the task tracker: only the scheduler writes to it, a factory agent does not (gh issue ' + p[1] + ')';
 	if (ctx.noAttribution && p[0] === 'pr' && ['create', 'edit', 'comment'].includes(p[1]) && AGENT_MARK.test(seg))
@@ -1132,6 +1146,32 @@ function firmwareReadOnly(words) {
 		}
 		return targets.length > 0 && targets.every((t) => PYTEST_HOST_TARGETS.has(t));
 	}
+	// esp-idf-sbom: the release check's SBOM, made into the run's scratch folder from the build's project_description.json, and its
+	// CVE check, which prints. No local NVD mirror (--local-db writes one), no `vex update` (it writes VEX statements).
+	const sbomPy = /^python3?$/.test(cmd) && args[0] === '-m' && args[1] === 'esp_idf_sbom';
+	if (cmd === 'esp-idf-sbom' || sbomPy) {
+		const [sub, ...rest] = sbomPy ? args.slice(2) : args;
+		if (sub === 'check') {
+			const p = fwWords(rest, new Set(['--format', '--vex']), new Set(['--no-hint', '--check-all-packages', '--extended-scan']));
+			return (
+				Boolean(p) &&
+				p.rest.length === 1 &&
+				p.opts.every(([o, v]) => o !== '--format' || ['json', 'csv', 'markdown'].includes(v)) &&
+				!p.rest[0].startsWith('-')
+			);
+		}
+		if (sub === 'create') {
+			const p = fwWords(rest, new Set(['-o', '--output-file', '--format']), new Set(['--no-hint']));
+			if (!p || p.rest.length !== 1 || !/(^|\/)project_description\.json$/.test(p.rest[0])) return false;
+			const out = p.opts.filter(([o]) => o === '-o' || o === '--output-file');
+			return (
+				out.length === 1 &&
+				KICAD_OUTPUT.test(out[0][1]) &&
+				p.opts.every(([o, v]) => o !== '--format' || /^(spdx-tag-value|spdx-json|cyclonedx-json)(@[\d.]+)?$/.test(v))
+			);
+		}
+		return false;
+	}
 	if (cmd === 'ctest') {
 		const p = fwWords(
 			args,
@@ -1206,14 +1246,92 @@ const FIRMWARE_DECODE_IN_CONTAINER = {
 	},
 };
 
+// The pin-map linter only reads (pinmux files, platformio.ini, pin headers, a netlist) and prints: the firmware and hardware review
+// checklists run it. Its options take one plain word each; nothing else may follow.
+const PIN_LINT = pluginScript(
+	'pin-lint.mjs',
+	'(?:--(?:worktree|pinmux|ini|header|netlist|sdkconfig|chip|psram)\\s+[\\w./~@:+-]+\\s*|--(?:wifi|usb)(?:\\s+|$))+$',
+);
+
+// KiCad's own checks for the hardware review step, on the host where kicad-cli is: ERC on a schematic, DRC on a board, and the netlist
+// export pin-lint reads. kicad-cli writes its report beside the input when no --output is given, so an --output into the run's
+// scratch folder (.dev-factory/fw/, relative to the worktree the reviewer has moved into) is required, and an option the list does
+// not know (one that saves the board, say) keeps the command off it.
+const KICAD_OUTPUT = /^(?:\.\/)?\.dev-factory\/fw\/(?!\.\.?$)[\w.-]+$/;
+const KICAD_FORMS = {
+	'sch erc': {
+		input: /\.kicad_sch$/,
+		formats: ['json', 'report'],
+		flags: ['--severity-all', '--severity-error', '--severity-warning', '--severity-exclusions', '--exit-code-violations'],
+	},
+	'pcb drc': {
+		input: /\.kicad_pcb$/,
+		formats: ['json', 'report'],
+		flags: [
+			'--severity-all',
+			'--severity-error',
+			'--severity-warning',
+			'--severity-exclusions',
+			'--exit-code-violations',
+			'--all-track-errors',
+			'--schematic-parity',
+		],
+	},
+	'sch export netlist': { input: /\.kicad_sch$/, formats: ['kicadsexpr'], flags: [] },
+};
+function kicadReadOnly(words) {
+	if (words[0] !== 'kicad-cli') return false;
+	if (words.length === 2 && (words[1] === 'version' || words[1] === '--version')) return true;
+	const form = Object.keys(KICAD_FORMS).find((f) => words.slice(1, 1 + f.split(' ').length).join(' ') === f);
+	if (!form) return false;
+	const spec = KICAD_FORMS[form];
+	const p = fwWords(words.slice(1 + form.split(' ').length), new Set(['-o', '--output', '--format', '-f', '--units']), new Set(spec.flags));
+	if (!p || p.rest.length !== 1 || !spec.input.test(p.rest[0]) || p.rest[0].includes('.dev-factory/')) return false;
+	const outputs = p.opts.filter(([o]) => o === '-o' || o === '--output');
+	if (outputs.length !== 1 || !KICAD_OUTPUT.test(outputs[0][1])) return false;
+	return p.opts.every(
+		([o, v]) =>
+			o === '-o' ||
+			o === '--output' ||
+			spec.flags.includes(o) ||
+			((o === '--format' || o === '-f') && spec.formats.includes(v)) ||
+			(o === '--units' && form !== 'sch export netlist' && ['mm', 'in', 'mils'].includes(v)),
+	);
+}
+const KICAD_ON_HOST = {
+	test(seg) {
+		const words = seg
+			.trim()
+			.replace(/\s+2>&1$/, '')
+			.split(/\s+/);
+		return words.every((w) => FW_WORD.test(w)) && kicadReadOnly(words);
+	},
+};
+
 // A reviewer also runs the repository's tests, so a review rests on a run and not only on the builder's word.
+// The release check of a firmware release PR: the sdkconfig security lint, which only reads and prints, and the release check the
+// builder recorded at a head.
+const RELEASE_LINT = pluginScript('release-lint.mjs', 'check(?:\\s+--(?:worktree|sdkconfig|sbom|base)\\s+[\\w./~@:+-]+)*\\s*$');
+const RELEASE_STATUS = qaBin('release\\s+status(?:\\s+--(?:worktree|head)\\s+[\\w./-]+)*\\s*$');
+
 const REVIEWER_EXTRA = [
+	// the pin-map linter, kicad-cli's checks into the scratch folder, and that folder made when it is not there yet
+	PIN_LINT,
+	RELEASE_LINT,
+	RELEASE_STATUS,
+	KICAD_ON_HOST,
+	/^mkdir\s+-p\s+(?:\.\/)?\.dev-factory\/fw\/?$/,
 	// the repository's own test runners and type check, on this machine or in the ticket's devcontainer. Jest never writes snapshots here (--ci is added by the agent file; -u is refused).
 	/^(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))(npx\s+(jest|vitest(\s+run)?|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|jest|vitest))(\s|$)/,
 	/^docker\s+compose\s+(-f\s+\S+\s+)*(-p\s+\S+\s+)?exec\s+-T\s+(-u\s+\S+\s+)?(-w\s+\S+\s+)?[A-Za-z][\w.-]*\s+(npx\s+(vitest|jest|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|vitest|jest))\b(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))/,
 	// firmware: a rebuild, a size report, a static check or the host tests, in the toolchain container
 	FIRMWARE_IN_CONTAINER,
 ];
+
+const DEVICE_TELEMETRY = pluginScript(
+	'device-telemetry.mjs',
+	'(?:fetch(?:\\s+--(?:worktree|version|previous|since|until|signature)\\s+[\\w./:+-]+)+|decide\\s+--worktree\\s+[\\w./-]+)\\s*$',
+);
 
 // A debugger also reads the ticket's own stack (compose ps and logs, pm2 logs and process list, curl against
 // localhost and *.local / *.test hosts) and records through qa.mjs debug and scrub. It still never edits, installs or pushes.
@@ -1228,6 +1346,9 @@ const DEBUGGER_EXTRA = [
 	FIRMWARE_IN_CONTAINER,
 	// a panic backtrace or a stored core dump, decoded against the build ELF in the toolchain container
 	FIRMWARE_DECODE_IN_CONTAINER,
+	// post-merge validation of firmware: the device source's aggregates into the run's own .dev-factory/telemetry/, and the verdict on
+	// them; each option takes one plain word, so nothing else rides along
+	DEVICE_TELEMETRY,
 	/^curl\s+(-[ksfSLI]+\s+)*https?:\/\/(localhost|127\.0\.0\.1|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(local|localhost|test))(:\d+)?(\/[\w\-./?=%:,+@]*)?$/,
 ];
 // The flasher runs the board only through flasher.mjs, which takes the port from the lock folder and bounds the run in time, and records
@@ -2138,6 +2259,13 @@ function judge(command, ctx) {
 		// a serial port or a chip: the flasher's alone, while it holds the board's lock
 		if (!(ctx.role === 'flasher' && ctx.boardLock) && opensSerial(inv, seg)) return deny(SERIAL_WHY);
 		if (FACTORY_ROLES.has(ctx.role)) {
+			// a signing or encryption key: no run reads, copies or names one (the words of a commit or PR message are prose)
+			const words = prose ? stripMessages(cmd, tokens) : tokens;
+			if (words.some((w) => candidates(w, st.vars).some((c) => namesKey(c, ctx.signingKeys ?? [], globMatch)))) return deny(KEY_WHY);
+			// a VEX file or CVE exclude list: a person's judgement, which a run never writes
+			// (a file given to --vex is read by esp-idf-sbom check, so it does not count as a target)
+			const vexTarget = words.some((w, i) => namesVex(w) && words[i - 1] !== '--vex' && !/^--vex=/.test(w));
+			if (vexTarget && (WRITE_LIKE.test(unquoted(seg)) || VEX_WRITE.test(seg))) return deny(VEX_WHY);
 			const wokwi = denyWokwiDirect(inv, seg);
 			if (wokwi) return deny(wokwi);
 			// a hub port's power and a board's boot pins: the recovery ladder's, for the held board alone
@@ -2299,6 +2427,9 @@ const WRITE_LIKE = new RegExp(
 		/(^|\s)(-t|--target-directory)(\s|=)/.source,
 	].join('|'),
 );
+// the ways a tool writes a file it is given besides a redirect: an output option (esp-idf-sbom -o, --output-file, --vex-output) and
+// esp-idf-sbom's own `vex update`, which writes VEX statements; git's restore and checkout of a file put an older one back
+const VEX_WRITE = /\s(-o|--output|--output-file|--vex-output)(\s|=)|\bvex\s+update\b|\bgit\s+(restore|checkout|rm)\b/;
 
 const FORBIDDEN = new RegExp(['co[-_ ]?' + 'work', 'co[-_ ]?' + 'lab', 'night[-_ ]?' + 'shift', 'day[-_ ]?' + 'shift'].join('|'), 'i');
 
@@ -2403,6 +2534,11 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		if (!(builds && inOwnProjectCases(rel, run?.key) && (relReal === rel || inOwnProjectCases(relReal, run?.key))))
 			return { deny: true, reason: `dev-factory guard: ${PROJECT_DIR}/ holds the owner's settings; a factory run does not edit it (${rel})` };
 	}
+	// a signing or encryption key, and a VEX file or CVE exclude list (a person's judgement of a vulnerability), on the path as written
+	// and as it resolves; the improver works on the factory's own files, where such a name is a test fixture
+	if (run && (namesKey(rel) || namesKey(relReal))) return { deny: true, reason: `dev-factory guard: ${KEY_WHY} (${rel})` };
+	if (run && run.role !== 'improver' && (namesVex(rel) || namesVex(relReal)))
+		return { deny: true, reason: `dev-factory guard: ${VEX_WHY} (${rel})` };
 	if (SENTINEL.test(rel) && relReal === rel) return { deny: false };
 	if (run?.role === 'reviewer' || run?.role === 'debugger' || run?.role === 'flasher')
 		return { deny: true, reason: `dev-factory guard: ${run.role}s do not edit files` };
@@ -2436,7 +2572,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')
 		const prefix = run.factoryPrefix ?? 'dev-factory/';
 		const enforcement = new RegExp(
-			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
+			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery|device-telemetry|release-lint|telemetry\\/[\\w-]+)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
 		);
 		if (enforcement.test(rel))
 			return {

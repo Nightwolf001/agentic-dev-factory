@@ -10,7 +10,8 @@ import { evaluate } from './guard-lib.mjs';
 import { scrubFindings } from './scrub-lib.mjs';
 
 export const TRIGGERS = ['triage', 'unstick', 'validate'];
-export const EVIDENCE_KINDS = ['sentry', 'axiom', 'log', 'test'];
+// device: the aggregates device-telemetry.mjs read from a device source (crash and reboot rates of a fleet)
+export const EVIDENCE_KINDS = ['sentry', 'axiom', 'device', 'log', 'test'];
 export const MIN_ROOT_CAUSE_CHARS = 40;
 export const DEFAULT_MAX_CAPTURE_REQUESTS = 2;
 

@@ -1,0 +1,48 @@
+# The display board's pins, keyed by GPIO number.
+board: display
+chip: esp32
+module: ESP32-WROOM-32E-N4 # GPIO 6-11 are the flash
+pins:
+  16:
+    function: UART2_RX
+    signal: link_m2d
+    direction: in
+    pull: up
+    notes: screen link, main to display (IF-LINK)
+  17:
+    function: UART2_TX
+    signal: link_d2m
+    direction: out
+    pull: none
+    notes: screen link, display to main (IF-LINK)
+  18:
+    function: SPI3_SCK
+    signal: tft_sck
+    direction: out
+    pull: none
+  23:
+    function: SPI3_MOSI
+    signal: tft_mosi
+    direction: out
+    pull: none
+  27:
+    function: GPIO
+    signal: tft_cs
+    direction: out
+    pull: up
+  26:
+    function: GPIO
+    signal: tft_dc
+    direction: out
+    pull: none
+  25:
+    function: GPIO
+    signal: tft_rst
+    direction: out
+    pull: none
+  32:
+    function: LEDC_CH0
+    signal: backlight_pwm
+    direction: out
+    pull: down
+    notes: dark through reset (REQ-DSP-002)

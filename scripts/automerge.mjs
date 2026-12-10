@@ -5,6 +5,9 @@
 //
 //   automerge.mjs run --pr N --key KEY --worktree DIR --labels-file FILE [--dry-run]
 //
+// It also reads the PR's diff (`gh pr diff`), for a change to the app's secure version, and for a release PR (release.label on the
+// task or the PR) the release check qa.mjs recorded at the head (`qa.mjs release status`).
+//
 // FILE holds the task's labels, one per line (an empty file is no labels). It is a file, not an argument, because the command runs
 // outside the sandbox and a label is text anyone with access to the tracker can write. The head the script marked ready is its own
 // record, <worktree>/.dev-factory/automerge.json, written right after a successful `gh pr ready`, never read from a comment.
@@ -17,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, changedLines, decide, mergeArgs, scope } from './automerge-lib.mjs';
 import { load } from './config.mjs';
+import { secureVersionChange } from './release-lint.mjs';
 import { isMain } from './is-main.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { isProtectedBranch, protectedFrom } from './stack-lib.mjs';
@@ -211,6 +215,43 @@ export async function run(argv, deps = {}) {
 					blocker = undefined;
 				}
 			}
+			// a secure-version bump, read from the PR's own diff: a failed read is unknown, which waits
+			let secureVersion;
+			try {
+				secureVersion = secureVersionChange(gh(['pr', 'diff', String(number), '--color', 'never']));
+			} catch (e) {
+				secureVersion = {
+					changed: null,
+					files: [],
+					unknown: String(e?.stderr || e?.message || e).split('\n')[0] || 'the diff could not be read',
+				};
+			}
+			// a release PR: the release check qa.mjs recorded at this head (only asked for when the label is there)
+			let release;
+			const want = String(cfg.release?.label ?? '')
+				.trim()
+				.toLowerCase();
+			const prLabelNames = (Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name));
+			if (
+				want &&
+				[...labels, ...prLabelNames].some(
+					(l) =>
+						String(l ?? '')
+							.trim()
+							.toLowerCase() === want,
+				)
+			) {
+				const rs = qa(['release', 'status', '--head', head, '--worktree', a.worktree]);
+				try {
+					const j = JSON.parse(rs.stdout);
+					release = {
+						passed: rs.status === 0 && j?.ok === true && String(j?.head ?? '').toLowerCase() === String(head).toLowerCase(),
+						reasons: j?.reasons ?? [],
+					};
+				} catch {
+					release = { passed: false, reasons: ['the release check could not be read'] };
+				}
+			}
 			decision = decide({
 				cfg,
 				labels,
@@ -219,6 +260,8 @@ export async function run(argv, deps = {}) {
 				review,
 				bugbot,
 				blocker,
+				secureVersion,
+				release,
 				base: baseFacts(gh, pr.baseRefName, cfg),
 				readiedHead: readiedHead(a.worktree, number),
 				decisions: recordedDecisions(a.worktree),

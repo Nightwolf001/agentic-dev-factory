@@ -60,6 +60,8 @@ export const SANDBOX_PRESETS = {
 };
 // A Context7 library id: /org/project, or /org/project/version.
 export const CONTEXT7_ID = /^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
+// The device telemetry sources post-merge validation reads (one file each under scripts/telemetry/).
+export const DEVICE_TELEMETRY_SOURCES = ['memfault'];
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher'];
 
 // The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
@@ -193,7 +195,7 @@ const SOURCE_NEEDS = {
 };
 const STATE_KEYS = ['ready', 'inProgress', 'inReview', 'reviewed', 'done'];
 
-const AXES = ['data', 'infra', 'security', 'firmware'];
+const AXES = ['data', 'infra', 'security', 'firmware', 'hardware'];
 const NUMERIC = [
 	'caps.maxBugbotRounds',
 	'caps.maxQaFixAttempts',
@@ -1064,6 +1066,52 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push(
 			'blocked.partialLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel and autoMerge.label',
 		);
+	// a plan PR waiting for a person's sign-off: equal to a label the factory sets or acts on, it would park every task or authorise
+	// the merge it exists to stop
+	const signOffLabel = dig(config, 'plan.signOffLabel');
+	if (signOffLabel !== undefined && (typeof signOffLabel !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(signOffLabel)))
+		problems.push('plan.signOffLabel must be a label name (letters, digits, . _ : -)');
+	else if (
+		signOffLabel !== undefined &&
+		['tasks.label', 'tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'autoMerge.label', 'blocked.partialLabel'].some(
+			(k) => signOffLabel.toLowerCase() === String(dig(config, k)).toLowerCase(),
+		)
+	)
+		problems.push(
+			'plan.signOffLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel, tasks.confirmLabel, autoMerge.label and blocked.partialLabel',
+		);
+	// release gates: the label that makes a PR a release (its lint and SBOM check are required), and the label only a person adds to
+	// approve a secure-version bump (it burns an eFuse bit on every device). The two must differ from each other and from every label
+	// the factory sets itself, or the factory would approve its own bump.
+	const factoryLabels = [
+		'tasks.label',
+		'tasks.blockedLabel',
+		'tasks.questionLabel',
+		'tasks.confirmLabel',
+		'autoMerge.label',
+		'blocked.partialLabel',
+		'plan.signOffLabel',
+	];
+	for (const k of ['release.label', 'release.secureVersionLabel']) {
+		const v = dig(config, k);
+		if (v === undefined) continue;
+		if (typeof v !== 'string' || !/^[A-Za-z0-9._:-]+$/.test(v)) problems.push(`${k} must be a label name (letters, digits, . _ : -)`);
+		else if (factoryLabels.some((o) => v.toLowerCase() === String(dig(config, o)).toLowerCase()))
+			problems.push(`${k} must differ from ${factoryLabels.join(', ')}`);
+	}
+	const releaseLabel = dig(config, 'release.label');
+	if (typeof releaseLabel === 'string' && releaseLabel.toLowerCase() === String(dig(config, 'release.secureVersionLabel')).toLowerCase())
+		problems.push('release.label and release.secureVersionLabel must differ');
+	const releaseConfig = dig(config, 'release.sdkconfig');
+	if (
+		releaseConfig != null &&
+		!(
+			Array.isArray(releaseConfig) &&
+			releaseConfig.length > 0 &&
+			releaseConfig.every((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes('..'))
+		)
+	)
+		problems.push('release.sdkconfig must be null or a list of sdkconfig files relative to the repository, in the order ESP-IDF merges them');
 	const ignoreAuthors = dig(config, 'tasks.ignoreCommentAuthors');
 	if (ignoreAuthors !== undefined && !(Array.isArray(ignoreAuthors) && ignoreAuthors.every((a) => typeof a === 'string' && a.trim())))
 		problems.push('tasks.ignoreCommentAuthors must be a list of comment author ids or names');
@@ -1144,8 +1192,41 @@ export function validate(config, { env = process.env } = {}) {
 			problems.push(`telemetry.scrubPatterns has an invalid pattern: ${pat}`);
 		}
 	}
+	problems.push(...deviceTelemetryProblems(config));
 	problems.push(...modelProblems(config, env, ls));
 	problems.push(...usageProblems(config, env, ls));
+	return problems;
+}
+
+// telemetry.device: the source post-merge validation of firmware reads, and the limits of its verdict.
+function deviceTelemetryProblems(config) {
+	const problems = [];
+	const d = (k) => dig(config, `telemetry.device.${k}`);
+	const source = d('source');
+	if (source != null && !DEVICE_TELEMETRY_SOURCES.includes(source))
+		problems.push(`telemetry.device.source must be one of ${DEVICE_TELEMETRY_SOURCES.join(', ')}, or null for none`);
+	const project = d('project');
+	if (project != null && !(typeof project === 'string' && /^[\w-]+\/[\w-]+$/.test(project)))
+		problems.push('telemetry.device.project must be <organization>/<project>, the two slugs of the device project');
+	if (source != null && project == null)
+		problems.push('telemetry.device.source is set but telemetry.device.project is not: the device project to read');
+	const cohort = d('cohort');
+	if (cohort != null && !(typeof cohort === 'string' && /^[\w-]+$/.test(cohort)))
+		problems.push('telemetry.device.cohort must be a cohort slug, or null for every device of the project');
+	const threshold = d('crashRateThreshold');
+	if (threshold !== undefined && !(typeof threshold === 'number' && Number.isFinite(threshold) && threshold >= 0))
+		problems.push('telemetry.device.crashRateThreshold must be a number, 0 or more (0.25 fails a rise of more than 25%)');
+	const floor = d('crashRateFloor');
+	if (floor !== undefined && !(typeof floor === 'number' && Number.isFinite(floor) && floor >= 0))
+		problems.push('telemetry.device.crashRateFloor must be a number of crashes per 1000 device-hours, 0 or more');
+	for (const k of ['minDevices', 'minHours'])
+		if (d(k) !== undefined && !(Number.isInteger(d(k)) && d(k) >= 1)) problems.push(`telemetry.device.${k} must be a whole number, 1 or more`);
+	const days = d('windowDays');
+	if (days !== undefined && !(Number.isInteger(days) && days >= 1))
+		problems.push('telemetry.device.windowDays must be a whole number of days, 1 or more');
+	const max = d('maxEvents');
+	if (max !== undefined && !(Number.isInteger(max) && max >= 100 && max <= 1000000))
+		problems.push('telemetry.device.maxEvents must be a whole number from 100 to 1000000');
 	return problems;
 }
 

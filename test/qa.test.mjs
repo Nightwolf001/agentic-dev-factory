@@ -148,7 +148,7 @@ test('verify refuses with the reason when the project settings file is not JSON'
 	assert.notEqual(r.status, 0, r.stdout);
 	assert.match(r.stderr, /verify cannot read the settings/);
 	assert.match(r.stderr, /config\.json/);
-	assert.match(r.stderr, /data, infra, security and firmware steps cannot be known/);
+	assert.match(r.stderr, /data, infra, security, firmware and hardware steps cannot be known/);
 });
 
 test('verify still passes with a valid settings file', () => {
@@ -284,7 +284,7 @@ test('profile globs parse and match', () => {
 });
 
 // ---- two-step review ----
-import { reviewRecord as recordReview, reviewStatus } from '../bin/qa.mjs';
+import { SPECIALIST_AXES, reviewRecord as recordReview, reviewStatus } from '../bin/qa.mjs';
 
 // Records as the scheduler's reviewer agent writes them: qa.mjs stamps the role from run.json.
 const reviewRecord = (o) => recordReview({ by: 'reviewer', ...o });
@@ -477,6 +477,52 @@ test('review.specialistAxes.firmware replaces the shipped globs, and an empty li
 	for (const f of ['sdkconfig', 'firmware/main/app_main.c']) assert.equal(firmwareFor([f], { firmware: [] }), false, f);
 	assert.deepEqual(triggeredAxes({ root: withDiff(['x']), specialistAxes: { firmware: [] }, base: 'no-such-ref' }), []);
 	assert.deepEqual(triggeredAxes({ root: withDiff(['x']), specialistAxes: own, base: 'no-such-ref' }), ['firmware']);
+});
+
+// ---- the hardware axis ----
+const hardwareFor = (files, specialistAxes = SHIPPED_AXES) =>
+	triggeredAxes({ root: withDiff(files), specialistAxes, base: 'origin-develop' }).includes('hardware');
+
+test('the hardware axis is triggered by KiCad files and nothing else', () => {
+	assert.deepEqual(SHIPPED_AXES.hardware, ['**/*.kicad_*']);
+	for (const f of ['board.kicad_sch', 'hw/main/main.kicad_pcb', 'hw/main/main.kicad_pro', 'hw/lib/custom.kicad_sym', 'hw/main/main.kicad_dru'])
+		assert.equal(hardwareFor([f]), true, f);
+	for (const f of [
+		'firmware/main/app_main.c',
+		'docs/device/pinmux.yaml',
+		'README.md',
+		'hw/README.md',
+		'hw/main/main.net',
+		'hw/fp-lib-table',
+		'platformio.ini',
+	])
+		assert.equal(hardwareFor([f]), false, f);
+	assert.deepEqual(triggeredAxes({ root: withDiff(['hw/main/main.kicad_pcb']), specialistAxes: SHIPPED_AXES, base: 'origin-develop' }), [
+		'hardware',
+	]);
+	assert.equal(hardwareFor(['board.kicad_sch'], { ...SHIPPED_AXES, hardware: [] }), false, '[] turns it off');
+	assert.ok(SPECIALIST_AXES.includes('hardware'));
+});
+
+test('a triggered hardware axis is recorded after standards and verify needs it clean', () => {
+	const root = withDiff(['hw/main/main.kicad_sch']);
+	const run = passedRun(root);
+	const h = head(root);
+	const opts = { root, head: h, run, requireReview: true, specialistAxes: SHIPPED_AXES, base: 'origin-develop' };
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	refused(() => verify(opts), /review step hardware is not recorded/);
+	const note = 'EN (net /EN) has no capacitor: add 1 uF from EN to GND (pin-lint en-rc)';
+	reviewRecord({
+		root,
+		axis: 'hardware',
+		head: h,
+		summary: SUMMARY,
+		findings: JSON.stringify([{ severity: 'High', file: 'hw/main/main.kicad_sch', line: 1, note }]),
+	});
+	refused(() => verify(opts), /hardware has 1 open/);
+	reviewRecord({ root, axis: 'hardware', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(verify(opts).ok, true);
 });
 
 test('a triggered firmware axis is recorded after standards and verify needs it clean', () => {

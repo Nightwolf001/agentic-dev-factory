@@ -461,3 +461,27 @@ test('create --labels replaces the factory label, and an empty list files a task
 	);
 	assert.ok(bare.key);
 });
+
+test('tasks.mjs never adds the secure-version approval label: label --add and create --labels refuse it, in any case', async () => {
+	// approving a secure-version bump burns an eFuse bit on every device: a person adds the label in the tracker, never the factory
+	const cfg = merge(load(), { tasks: { source: 'local' } });
+	const added = [];
+	const source = { addLabel: async (k, l) => added.push([k, l]), removeLabel: async () => {}, create: async () => ({ key: 'X-1' }) };
+	await assert.rejects(
+		run(['label', 'FW-1', '--add', 'Secure-Version-Approved'], { cfg, source }),
+		(e) => e.code === 3 && /only a person adds it/.test(e.message),
+	);
+	const custom = merge(cfg, { release: { secureVersionLabel: 'efuse-ok' } });
+	await assert.rejects(run(['label', 'FW-1', '--add', 'efuse-ok'], { cfg: custom, source }), /only a person adds it/);
+	assert.deepEqual(added, []);
+	// removing it, and adding any other label, are untouched
+	await run(['label', 'FW-1', '--remove', 'secure-version-approved'], { cfg, source });
+	await run(['label', 'FW-1', '--add', 'release'], { cfg, source });
+	assert.deepEqual(added, [['FW-1', 'release']]);
+	const { cli, file } = repo();
+	cli('init');
+	const body = file('b.md', '## Acceptance criteria\n- works\n');
+	const r = cli('create', '--title', 'Bump', '--file', body, '--labels', 'dev-factory,secure-version-approved');
+	assert.equal(r.status, 3, r.stderr);
+	assert.match(r.stderr, /only a person adds it/);
+});

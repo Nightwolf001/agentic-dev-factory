@@ -1,0 +1,55 @@
+# An ESP32-S3 pin map with one of each mistake the linter knows. Each pin's notes say what it should flag.
+board: main
+chip: esp32s3
+module: ESP32-S3-WROOM-1-N16R8
+psram: octal
+wifi: true
+usb: true
+pins:
+  0:
+    function: GPIO
+    signal: status_led
+    direction: out
+    pull: none
+    notes: driven as an output from reset on (strap, High)
+  35:
+    function: GPIO
+    signal: amp_en
+    direction: out
+    pull: down
+    notes: taken by octal PSRAM (octal-psram, High)
+  19:
+    function: GPIO
+    signal: button_c
+    direction: in
+    pull: up
+    notes: USB D- while the USB console is on (usb-pins, High)
+  4:
+    function: I2S0_BCLK
+    signal: i2s_bclk
+    direction: out
+    pull: none
+  4:
+    function: GPIO
+    signal: fan_pwm
+    direction: out
+    pull: none
+    notes: the same GPIO a second time (duplicate, High)
+  22:
+    function: GPIO
+    signal: relay
+    direction: out
+    pull: none
+    notes: the ESP32-S3 has no GPIO22 (gpio-missing, High)
+  12:
+    function: ADC2_CH1
+    signal: battery_sense
+    direction: analog
+    pull: none
+    notes: ADC2 in a build with Wi-Fi (adc2-wifi, Medium)
+  5:
+    function: GPIO
+    signal: button_a
+    direction: in
+    pull: up
+    notes: a free pin, nothing to flag

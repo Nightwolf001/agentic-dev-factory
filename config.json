@@ -128,6 +128,14 @@
 		"publishPartial": false,
 		"partialLabel": "factory-wip"
 	},
+	"plan": {
+		"signOffLabel": "needs-signoff"
+	},
+	"release": {
+		"label": "release",
+		"secureVersionLabel": "secure-version-approved",
+		"sdkconfig": null
+	},
 	"caps": {
 		"maxOpenPrs": 3,
 		"maxConcurrent": 1,
@@ -303,7 +311,18 @@
 		"maxRows": 200,
 		"maxWindowDays": 14,
 		"allowedRoles": ["debugger"],
-		"scrubPatterns": []
+		"scrubPatterns": [],
+		"device": {
+			"source": null,
+			"project": null,
+			"cohort": null,
+			"crashRateThreshold": 0.25,
+			"crashRateFloor": 1,
+			"minDevices": 20,
+			"minHours": 200,
+			"windowDays": 7,
+			"maxEvents": 20000
+		}
 	},
 	"debug": {
 		"maxDebugRounds": 2,
@@ -356,7 +375,8 @@
 				"**/*_pins.h",
 				"**/board*.h",
 				"**/pinmap*.h"
-			]
+			],
+			"hardware": ["**/*.kicad_*"]
 		}
 	},
 	"mcp": {

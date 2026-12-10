@@ -21,7 +21,7 @@ This directory is the factory itself: a Claude Code plugin that plans, builds, v
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The scheduled pass                 | `commands/tick.md`, `scripts/tick.sh`, `scripts/handoff.mjs`                                                                                                                                        |
 | The per-ticket phases              | `agents/factory-builder.md`, `skills/*`                                                                                                                                                             |
-| Review                             | `agents/factory-reviewer.md`, `skills/review/SKILL.md`                                                                                                                                              |
+| Review                             | `agents/factory-reviewer.md`, `skills/review/SKILL.md`, `skills/review/*.md` (specialist checklists), `scripts/pin-lint.mjs`                                                                        |
 | What an agent may run or edit      | `scripts/guard-lib.mjs`, `scripts/guard-paths.mjs`, `hooks/hooks.json`                                                                                                                              |
 | When an agent may stop             | `scripts/stop-gate.mjs`                                                                                                                                                                             |
 | Which run a hook event belongs to  | `scripts/run-context.mjs`                                                                                                                                                                           |
@@ -42,5 +42,7 @@ This directory is the factory itself: a Claude Code plugin that plans, builds, v
 | Clean-up and takeover              | `scripts/cleanup.mjs`, `scripts/takeover.mjs` (environment only), `cleanup.ports` in `config.json`, `denyProcessControl` in `scripts/guard-lib.mjs`, `scripts/walk-lock.mjs`                        |
 | Agent docs layout                  | `skills/project-architecture/`, `scripts/architecture.mjs`, `scripts/architecture-lib.mjs`, `commands/adopt.md`                                                                                     |
 | Example profiles                   | `examples/`, `test/examples.test.mjs`                                                                                                                                                               |
+| Device planning                    | `commands/plan.md` (`--device`), `templates/device-plan/`, `scripts/device-plan.mjs`, `examples/firmware/docs/device/`, `scripts/automerge-lib.mjs`                                                 |
+| Firmware release gates             | `scripts/release-lint.mjs`, `bin/qa.mjs` (`release`), `scripts/automerge-lib.mjs`, `scripts/firmware-guard.mjs` (keys, VEX), `commands/release-check.md`, `templates/release/`                      |
 
 ## Learned rules

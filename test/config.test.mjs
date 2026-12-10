@@ -101,6 +101,16 @@ test('environment overrides keep the base type', () => {
 	assert.equal(get('models.builder', { config, env: {} }), 'sonnet');
 });
 
+test('the hardware review axis is a known specialist axis, triggered only by KiCad files', () => {
+	const c = load();
+	assert.deepEqual(c.review.specialistAxes.hardware, ['**/*.kicad_*']);
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.hardware = [];
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.hardware = '*.kicad_sch';
+	assert.ok(validate(c).includes('review.specialistAxes.hardware must be a list of globs'));
+});
+
 test('the firmware review axis is a known specialist axis with shipped globs', () => {
 	const c = load();
 	assert.ok(c.review.specialistAxes.firmware.includes('**/sdkconfig*'));
@@ -599,6 +609,33 @@ test('blocked.publishPartial is off by default and blocked.partialLabel is a dis
 		const same = other.split('.').reduce((o, k) => o[k], load());
 		assert.ok(
 			withSetting('blocked.partialLabel', same).some((p) => /blocked\.partialLabel must differ from/.test(p)),
+			other,
+		);
+	}
+});
+
+test('plan.signOffLabel is needs-signoff by default and a label name distinct from every label the factory acts on', () => {
+	assert.equal(load().plan.signOffLabel, 'needs-signoff');
+	assert.deepEqual(withSetting('plan.signOffLabel', 'arch-review'), []);
+	for (const bad of ['has space', '', 3, null])
+		assert.ok(
+			withSetting('plan.signOffLabel', bad).some((p) => /plan\.signOffLabel must be a label name/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const other of [
+		'tasks.label',
+		'tasks.blockedLabel',
+		'tasks.questionLabel',
+		'tasks.confirmLabel',
+		'autoMerge.label',
+		'blocked.partialLabel',
+	]) {
+		const same = other
+			.split('.')
+			.reduce((o, k) => o[k], load())
+			.toUpperCase();
+		assert.ok(
+			withSetting('plan.signOffLabel', same).some((p) => /plan\.signOffLabel must differ from/.test(p)),
 			other,
 		);
 	}

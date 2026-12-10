@@ -1,0 +1,78 @@
+# The main board's pins, keyed by GPIO number. The display board is in pinmux.display.yaml.
+#   direction: in | out | inout | analog
+#   pull:      none | up | down | external-up | external-down
+#   signal:    the net name the ICDs use for the pin (optional, unique on the board)
+board: main
+chip: esp32s3
+module: ESP32-S3-WROOM-1-N16R8
+psram: octal # GPIO 33-37 are taken
+wifi: true
+usb: true # the USB Serial/JTAG console: GPIO 19 and 20 are taken
+pins:
+  4:
+    function: I2S0_BCLK
+    signal: i2s_bclk
+    direction: out
+    pull: none
+    notes: shared by the microphone and the amplifier
+  5:
+    function: I2S0_WS
+    signal: i2s_ws
+    direction: out
+    pull: none
+  6:
+    function: I2S0_DIN
+    signal: mic_sd
+    direction: in
+    pull: none
+  7:
+    function: I2S0_DOUT
+    signal: amp_din
+    direction: out
+    pull: none
+  8:
+    function: I2C0_SDA
+    signal: gauge_sda
+    direction: inout
+    pull: external-up
+    notes: 4.7k to 3v3 on the board
+  9:
+    function: I2C0_SCL
+    signal: gauge_scl
+    direction: inout
+    pull: external-up
+  10:
+    function: GPIO
+    signal: amp_sd
+    direction: out
+    pull: down
+    notes: amplifier shutdown, low (off) through reset
+  11:
+    function: GPIO
+    signal: button_a
+    direction: in
+    pull: up
+  12:
+    function: GPIO
+    signal: button_b
+    direction: in
+    pull: up
+    notes: push-to-talk (REQ-AUD-001)
+  13:
+    function: GPIO
+    signal: disp_power_en
+    direction: out
+    pull: down
+    notes: enables the 3v3_disp load switch; off through reset
+  17:
+    function: UART1_TX
+    signal: link_m2d
+    direction: out
+    pull: none
+    notes: screen link, main to display (IF-LINK)
+  18:
+    function: UART1_RX
+    signal: link_d2m
+    direction: in
+    pull: up
+    notes: screen link, display to main (IF-LINK); pulled up so a missing display reads idle

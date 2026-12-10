@@ -55,6 +55,8 @@ Interrupt handlers include GPIO ISRs, handlers given to `esp_intr_alloc`, and dr
 
 A pin is judged by the chip the project targets. For any chip or module not named here, check the pin against the strapping table and the pin list of that chip's datasheet and module datasheet, and say in the summary that you did; do not invent a rule.
 
+Run the pin-map linter first: `node "${CLAUDE_PLUGIN_ROOT}/scripts/pin-lint.mjs" --worktree <worktree>`. It reads every `pinmux*.yaml` of a device plan, the `-D` pin flags of each `platformio.ini` environment and the GPIO defines of the pin headers (`pins*.h`, `*_pins.h`, `board*.h`, `pinmap*.h`), takes the chip, PSRAM, Wi-Fi and USB console from the pin map or the nearest `sdkconfig`, and prints JSON findings with a rule, a pin, a severity, a file and line and a `fix`, for the rules below (exit 1 on a High one). Report each finding that touches the diff as a finding of this step, at its severity. Its `notes` say which files it could not judge (a chip it does not know: give `--chip esp32|esp32s3|esp32c3`); a pin in a file it does not read (a `.c` file, a header named otherwise: `--header <file>` reads one) is yours to check by hand against the list below. It reads a define with a bare number only under a name that looks like a pin, so it can miss one; it does not replace reading the diff.
+
 -   A strapping pin used as an output, given a pull, or wired to something that can hold it at a level during reset, with no note in the commit that the boot level stays right: High. ESP32: GPIO0, 2, 5, 12 and 15. ESP32-S3: GPIO0, 3, 45 and 46. ESP32-C3: GPIO2, 8 and 9. On ESP32, GPIO12 high at reset selects 1.8 V flash and stops a 3.3 V flash module from booting.
 -   ESP32 GPIO6 to 11 (the SPI flash) used for anything: High. ESP32 GPIO16 and 17 used while PSRAM is on (`CONFIG_SPIRAM`, a WROVER module): High.
 -   ESP32-S3 GPIO26 to 32 (the in-package or module flash and PSRAM on most modules) used: High unless the module datasheet frees them. ESP32-S3 GPIO33 to 37 used while octal PSRAM (`CONFIG_SPIRAM_MODE_OCT`) or octal flash is on: High.
@@ -68,6 +70,15 @@ A pin is judged by the chip the project targets. For any chip or module not name
 -   Partitions in `partitions*.csv` that overlap, or an app partition smaller than the image (`idf.py size` shows it): Critical.
 -   An offset, size or name changed for `nvs`, `otadata`, `phy_init` or an OTA app slot in a product that is already shipped: High, flagged for a person in the note: devices in the field keep their old table on an OTA update.
 -   A new `Kconfig` option with no `default`, or one whose default differs from what the code assumed before: Medium.
+
+## Release gates
+
+When `.dev-factory/run.json` has `"release": true` (details in `docs/reference/release.md`):
+
+-   Read the builder's record: `node "${CLAUDE_PLUGIN_ROOT}/bin/qa.mjs" release status --worktree <worktree> --head <sha>`. No passing record at this head: High (ship and auto-merge refuse it anyway, so say what is missing).
+-   Run the lint yourself, `cd <worktree> && node "${CLAUDE_PLUGIN_ROOT}/scripts/release-lint.mjs" check --worktree <worktree> --base origin/<base>`, and report each High finding as High and each Medium one as Medium, with its Kconfig option and fix.
+-   Read the excluded CVEs in the record (`sbom.excluded`, each with its reason) against the VEX file in the diff, if it changed: a statement that does not say why the code is not affected is Medium, flagged for a person.
+-   A change to `CONFIG_BOOTLOADER_APP_SECURE_VERSION` (the record's `secureVersion`, or any `sdkconfig*` line in the diff): say in the summary that it burns an eFuse bit on every device that installs it and needs `release.secureVersionLabel` from a person; it is not a finding when `run.json` has `"secureVersionApproved": true`, and High when it has not.
 
 ## Recording
 

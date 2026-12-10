@@ -180,6 +180,16 @@ test('the partial-PR options are project settings in Tasks, off by default', () 
 	}
 });
 
+test('plan.signOffLabel is a project string in Tasks, needs-signoff by default', () => {
+	const o = catalog.options['plan.signOffLabel'];
+	assert.ok(o, 'plan.signOffLabel in settings/options.json');
+	assert.equal(o.group, 'Tasks');
+	assert.equal(o.type, 'string');
+	assert.equal(o.scopeHint, 'project');
+	assert.ok(o.title);
+	assert.equal(dig(config, 'plan.signOffLabel'), 'needs-signoff');
+});
+
 test('mobile.lane is a project setting in Mobile lane, hints by default', () => {
 	const o = catalog.options['mobile.lane'];
 	assert.ok(o, 'mobile.lane in settings/options.json');

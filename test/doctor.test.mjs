@@ -378,10 +378,11 @@ test('doctor proves the Context7 key with one search: a refused key is a FAIL wi
 		assert.equal(refused.seen.length, 1, 'one request');
 		assert.equal(refused.seen[0].auth, 'Bearer ctx7sk-sekrit');
 		assert.match(refused.seen[0].url, /^\/api\/v2\/libs\/search\?/);
-		// before a pass nothing is asked: the check would spend the key's limits every few minutes
+		// before a pass a refused key is asked about every time and is a warning: the pass still runs
 		const ci = await runAsync(m, '--ci');
-		assert.doesNotMatch(ci.stdout, /context7:/);
-		assert.equal(refused.seen.length, 1);
+		assert.match(ci.stdout, /warn {2}context7: Context7 refuses CONTEXT7_API_KEY/);
+		await runAsync(m, '--ci');
+		assert.equal(refused.seen.length, 3, 'a refused key is not remembered');
 	} finally {
 		await refused.close();
 	}
@@ -391,6 +392,14 @@ test('doctor proves the Context7 key with one search: a refused key is a FAIL wi
 		withServers(m, { context7: true });
 		Object.assign(m.env, { CONTEXT7_API_KEY: 'ctx7sk-sekrit', DF_CONTEXT7_URL: good.url });
 		assert.match((await runAsync(m)).stdout, /ok {4}context7: CONTEXT7_API_KEY works \(a library search answered with 1 result\)/);
+		// before a pass the good answer is reused: one request for the first pass, none for the passes after it
+		assert.match((await runAsync(m, '--ci')).stdout, /ok {4}context7: CONTEXT7_API_KEY works/);
+		await runAsync(m, '--ci');
+		assert.equal(good.seen.length, 2, 'a good key is checked once by the passes, then remembered');
+		// a new key is checked again
+		m.env.CONTEXT7_API_KEY = 'ctx7sk-other';
+		await runAsync(m, '--ci');
+		assert.equal(good.seen.length, 3);
 	} finally {
 		await good.close();
 	}

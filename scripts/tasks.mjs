@@ -60,6 +60,25 @@ export async function branchUrl(branch, resolve) {
 	return `${(await resolve()).replace(/\/$/, '')}/tree/${branch}`;
 }
 
+// The label that approves a firmware secure-version bump (release.secureVersionLabel) is a person's decision: the bump burns an eFuse
+// bit on every device that installs it. The factory never adds it, so this script, which is how the factory labels a task, refuses to.
+function refuseApprovalLabel(cfg, labels) {
+	let approval;
+	try {
+		approval = get('release.secureVersionLabel', { config: cfg }) ?? 'secure-version-approved';
+	} catch {
+		approval = 'secure-version-approved';
+	}
+	const want = String(approval ?? '')
+		.trim()
+		.toLowerCase();
+	if (want && labels.some((l) => String(l).trim().toLowerCase() === want))
+		throw Object.assign(
+			new Error(`${approval} approves a secure-version bump, which burns an eFuse bit on every device; only a person adds it, in the tracker`),
+			{ code: 3 },
+		);
+}
+
 export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver = resolveRepoUrl, env = process.env, fetchImpl } = {}) {
 	const [cmd, ...rest] = argv;
 	const a = parse(rest);
@@ -157,6 +176,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			return { action: 'create', id: made?.id ?? null };
 		}
 		case 'label':
+			if (a.add) refuseApprovalLabel(cfg, [a.add]);
 			if (a.add) await src.addLabel(a._[0], a.add);
 			else if (a.remove) await src.removeLabel(a._[0], a.remove);
 			else throw Object.assign(new Error('label needs --add or --remove'), { code: 3 });
@@ -240,6 +260,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 							.map((s) => s.trim())
 							.filter(Boolean)
 					: [];
+			if (typeof a.labels === 'string') refuseApprovalLabel(cfg, a.labels.split(','));
 			return src.create({
 				title: a.title,
 				body: fs.readFileSync(a.file, 'utf8'),

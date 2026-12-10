@@ -24,6 +24,7 @@ One file per topic, so an agent reads only the one it needs.
 -   [Stacked PRs and auto-merge](reference/stacking.md): Building on a blocker's open PR, and letting the scheduler merge the small PRs.
 -   [Environments](reference/environments.md): The environment a task is tested against: compose stacks, ports, remote QA, QA accounts, clean-up and the QA bench.
 -   [QA evidence](reference/qa.md): How QA evidence is recorded and verified, and the peer review step.
+-   [Release gates](reference/release.md): The firmware release checks (the sdkconfig security lint, the SBOM check, secure-version bumps), the QEMU rehearsal, signing keys and the human gates.
 -   [Rules and guards](reference/guards.md): The rules an agent works under, with their reasons, and the read-only telemetry rules.
 -   [Agent docs layout](reference/architecture.md): The project-architecture standard, the docs check, adopting it, and feature plans.
 -   [Self-improvement](reference/improvement.md): Run records, learnings, promotion into `AGENTS.md`, and improving the factory itself.
