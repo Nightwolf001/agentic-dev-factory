@@ -62,7 +62,7 @@ if [ "$ENV_TYPE" = compose ]; then
     if [ -n "$cv" ] && [ "$(printf '%s\n2.24.0\n' "$cv" | sort -V | head -1)" != 2.24.0 ]; then bad "docker compose $cv is older than 2.24 (needed to isolate ports): update Docker"
     else ok "docker compose ${cv:-present}"; fi
   else bad "docker compose missing"; fi
-elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ] || [ "$ENV_TYPE" = qemu ] || [ "$ENV_TYPE" = wokwi ]; then
+elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ] || [ "$ENV_TYPE" = qemu ] || [ "$ENV_TYPE" = wokwi ] || [ "$ENV_TYPE" = hil ]; then
   # a firmware environment builds and tests in its pinned toolchain image: docker has to answer and the image be here already,
   # since a pass that pulled several gigabytes would spend its time on that (and a sandboxed one may not reach the registry)
   if ! command -v docker >/dev/null 2>&1; then bad "docker not installed: environment.type $ENV_TYPE builds in a toolchain container (install OrbStack or Docker Desktop)"
@@ -90,6 +90,17 @@ elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ] || [ "$ENV_TYPE" = qemu ] ||
     else bad "WOKWI_CLI_TOKEN not set: a wokwi environment cannot run the simulator (dev-factory settings set secret:WOKWI_CLI_TOKEN, a token from the Wokwi CI dashboard)"; fi
     wline="$(node "$DIR/scripts/wokwi-run.mjs" minutes --lines 2>/dev/null)"
     case "$wline" in ok\ *) ok "${wline#ok }" ;; warn\ *) warn "${wline#warn }" ;; esac
+  fi
+  # hil: the bench must have a board of the chip (and label) for this repository to claim
+  if [ "$ENV_TYPE" = hil ]; then
+    bench="$(node "$DIR/scripts/boards.mjs" free --json --chip "$(cfg environment.hil.chip)" --board "$(cfg environment.hil.board)" --project "$(basename "$REPO")" 2>/dev/null)"
+    matching="$(printf '%s' "$bench" | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).matching))}catch(e){process.stdout.write("0")}')"
+    free="$(printf '%s' "$bench" | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).free))}catch(e){process.stdout.write("0")}')"
+    if [ "$matching" = 0 ]; then bad "no board of the bench matches environment.hil.chip $(cfg environment.hil.chip)$([ -n "$(cfg environment.hil.board)" ] && echo " and environment.hil.board $(cfg environment.hil.board)"): a person registers one with dev-factory boards add (see the Hardware bench section of docs/reference/environments.md)"
+    else ok "hardware bench: $matching board(s) match, $free free"; fi
+    # a board the recovery ladder could not bring back waits for a person
+    offline="$(printf '%s' "$bench" | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).offline||0))}catch(e){process.stdout.write("0")}')"
+    if [ "$offline" != 0 ]; then warn "hardware bench: $offline board(s) offline after a failed recovery: dev-factory boards list shows why; once fixed, dev-factory boards online --id <id>"; fi
   fi
 else
   ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"

@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { boardLockFor, readRegistry } from './boards.mjs';
 import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { evaluate } from './guard-lib.mjs';
@@ -93,6 +94,24 @@ function judge(evt, factory) {
 	} catch {
 		/* no readable config: the DF_REMOTE_* rule still applies */
 	}
+	const role = factory && run ? judgedRole(run) : run?.role;
+	// the board lock firmware-guard.mjs lets a flash through with: the flasher's alone, and only while the lock folder (in the machine
+	// folder, which no run writes) says this worktree holds a board. env.json's boardLock is the run's own record, so it is not read.
+	let boardLock = null;
+	try {
+		boardLock = boardLockFor({ role, worktree: resolved.root });
+	} catch {
+		/* an unreadable lock folder holds no board */
+	}
+	// the relay commands of the bench's boards: the guard refuses them to every factory role, as it refuses uhubctl
+	let relayCommands = [];
+	try {
+		relayCommands = readRegistry()
+			.boards.map((b) => b.relay)
+			.filter((r) => typeof r === 'string' && r);
+	} catch {
+		/* no readable registry: no relay command to refuse */
+	}
 	const verdict = evaluate(command, {
 		accountVars,
 		cwd,
@@ -100,7 +119,9 @@ function judge(evt, factory) {
 		branch: run?.branch,
 		key: run?.key,
 		root: resolved.root,
-		role: factory && run ? judgedRole(run) : run?.role,
+		role,
+		...(boardLock ? { boardLock } : {}),
+		relayCommands,
 		containerOnly,
 		hostDirs,
 		service: firmware ? 'fw' : environment.service,

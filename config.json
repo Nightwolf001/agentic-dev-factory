@@ -137,6 +137,7 @@
 		"maxFixRounds": 2,
 		"maxBugbotRounds": 3,
 		"maxQaFixAttempts": 5,
+		"maxInfraErrors": 3,
 		"maxBudgetUsd": 40,
 		"maxResumes": 2,
 		"maxDecisions": 1,
@@ -154,6 +155,7 @@
 		"researcher": "haiku",
 		"improver": "sonnet",
 		"promoter": "sonnet",
+		"flasher": "sonnet",
 		"effort": "high",
 		"builderContextWindow": 400000,
 		"efforts": {
@@ -196,6 +198,12 @@
 			"cliVersion": "0.29.1",
 			"projectDir": ".",
 			"monthlyMinutes": 50
+		},
+		"hil": {
+			"toolchain": "idf",
+			"chip": null,
+			"board": null,
+			"python": "python3"
 		}
 	},
 	"scheduler": {
@@ -299,7 +307,8 @@
 	},
 	"debug": {
 		"maxDebugRounds": 2,
-		"debugMinutes": 20
+		"debugMinutes": 20,
+		"maxCaptureRequests": 2
 	},
 	"validation": {
 		"minHoursAfterMerge": 24

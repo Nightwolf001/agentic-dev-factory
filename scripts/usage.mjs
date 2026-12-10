@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { benchCount, locksDir, registryFile } from './boards.mjs';
 import { ROLES, SESSION_ROLES, agentSettings, get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { liveWorktrees } from './run-context.mjs';
@@ -428,9 +429,41 @@ export function splitScoped(snap, families) {
 	return { applied, ignored };
 }
 
+// A hil repository (environment.type hil) runs each task on a board of the bench, so caps.maxConcurrent counts boards, not worktrees:
+// no more new tasks than the matching boards no live run holds. A task that started anyway would only be refused by e2e-env.sh up
+// (exit 75) after its claim. `repo` is the repository whose boards count (a board lent to some projects only names their folders).
+// `start` is left as it is: with no board free the pass still runs, to finish and review the tasks it has, and only claims nothing.
+// -> the decision, its slots lowered to the free boards when they are fewer
+export function boardCap(decision, { config, env = process.env, repo, count = benchCount } = {}) {
+	if (get('environment.type', { config, env }) !== 'hil') return decision;
+	const { free } = count({
+		chip: get('environment.hil.chip', { config, env }) ?? undefined,
+		board: get('environment.hil.board', { config, env }) ?? undefined,
+		project: path.basename(repo ?? env.DF_REPO ?? process.cwd()),
+		file: registryFile(env),
+		dir: locksDir(env),
+	});
+	if (decision.slots <= free) return { ...decision, boards: free };
+	return {
+		...decision,
+		slots: free,
+		reason: free
+			? `${decision.reason}; ${free} free board(s) of the bench`
+			: 'no free board of the bench for environment.hil (hil: caps.maxConcurrent counts boards)',
+		boards: free,
+	};
+}
+
 // How many new tasks this pass may start now. `improve` is the improvement scan: it needs twice a task's headroom and takes one slot at
-// most. With usage.enabled false the gate always allows caps.maxConcurrent, as before this existed.
-export function gate({ improve = false, now = new Date(), env = process.env, config, repoState } = {}) {
+// most. With usage.enabled false the gate always allows caps.maxConcurrent, as before this existed. In a hil repository the slots
+// never exceed the free boards (boardCap); the improvement scan takes no board.
+export function gate(args = {}) {
+	const { config, env = process.env, repo, improve } = args;
+	const decision = usageGate(args);
+	return improve ? decision : boardCap(decision, { config, env, repo });
+}
+
+function usageGate({ improve = false, now = new Date(), env = process.env, config, repoState } = {}) {
 	const settings = usageSettings({ config, env });
 	const machine = machineDir(env);
 	const inFlight = countInFlight({ machineDir: machine, now, stallMinutes: settings.stallMinutes });

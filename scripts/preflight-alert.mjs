@@ -31,12 +31,13 @@ export const asString = (t) =>
 		.replace(/[\u0000-\u001f]/g, ' ')
 		.replace(/[\\"]/g, '\\$&')}"`;
 
-export function macNotify(reason) {
-	execFileSync(
-		'osascript',
-		['-e', `display notification ${asString(reason)} with title "dev-factory" subtitle "a scheduled pass could not start"`],
-		{ stdio: 'ignore', timeout: 10000 },
-	);
+// One macOS notification. The subtitle says what kind of alert it is; the recovery ladder (scripts/recovery.mjs) uses it too, for a
+// board it took offline.
+export function macNotify(reason, subtitle = 'a scheduled pass could not start') {
+	execFileSync('osascript', ['-e', `display notification ${asString(reason)} with title "dev-factory" subtitle ${asString(subtitle)}`], {
+		stdio: 'ignore',
+		timeout: 10000,
+	});
 }
 
 // -> { recorded, notified }. A notification goes out the first time a reason appears and not again until the reason changes

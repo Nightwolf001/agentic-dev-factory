@@ -37,7 +37,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 
-export const FACTORY_AGENT = /(^|:)factory-(builder|reviewer|debugger|researcher|improver|promoter)$/;
+export const FACTORY_AGENT = /(^|:)factory-(builder|reviewer|debugger|researcher|improver|promoter|flasher)$/;
 // The role of a factory agent type, or null. The same reading as agentRoleOf in stop-gate-lib.mjs, kept here because that file
 // imports this one.
 const roleOf = (agentType) => (typeof agentType === 'string' ? FACTORY_AGENT.exec(agentType)?.[2] ?? null : null);
@@ -292,7 +292,7 @@ export function bindAgent({ agentId, agentType, worktree, env = process.env }) {
 // writes a pass's records, after the pass, by which time the stop gate has removed the binding; the agent id is the one the pass stream
 // carries for the same agent. run.json keeps fields of earlier stages (a builder's run still holds the last reviewer's axis), so only
 // the fields that belong to the role are copied: a builder's `until` and `dispatch` (build or fix, `dispatch` only for until build), a
-// reviewer's `axis` and, on the peer axis, its `stage`, a debugger's `debugBefore` and a researcher's `purpose`. A record older than
+// reviewer's `axis` and, on the peer axis, its `stage`, a debugger's `debugBefore`, a researcher's `purpose` and a flasher's `hilBefore`. A record older than
 // MAX_PHASE_AGE_MS is removed when another is written. Never throws: a stage that cannot be recorded leaves the bind as it was.
 export const phasesDir = (env = process.env) => path.join(stateDir(env), 'agent-phases');
 export const MAX_PHASE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -309,6 +309,7 @@ export function phaseOf(run, role = runRoleOf(run)) {
 		if (run.axis === 'peer') copy('stage');
 	} else if (role === 'debugger') copy('debugBefore');
 	else if (role === 'researcher') copy('purpose');
+	else if (role === 'flasher') copy('hilBefore');
 	return out;
 }
 function recordPhase(agentId, worktree, run, env) {
@@ -542,7 +543,7 @@ export function setPointer(worktree, env = process.env) {
 
 export const clearPointer = (env = process.env) => fs.rmSync(pointerFile(env), { force: true });
 
-export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
+export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher'];
 
 // run.json `decisions`: the decisions an agent made for a person in this run, [{ option, why, followup }], each a string of at most
 // MAX_DECISION_TEXT characters and the option not empty. A write gives the whole list (it replaces the one before).

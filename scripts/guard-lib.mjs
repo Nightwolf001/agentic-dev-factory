@@ -27,7 +27,7 @@ import {
 	unquote as shellUnquote,
 	triesTakeover,
 } from './guard-paths.mjs';
-import { denyFirmware } from './firmware-guard.mjs';
+import { SERIAL_WHY, denyBenchPower, denyFirmware, opensSerial } from './firmware-guard.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { PROJECT_DIR, PROJECT_FILES } from './project-dir.mjs';
 
@@ -47,8 +47,15 @@ export function configGet() {
 	return new RegExp(`^node\\s+(?:${own}|(?:\\./)?dev-factory/scripts/config\\.mjs)\\s+get\\s+[A-Za-z][\\w.]*$`);
 }
 
+// `node <plugin>/scripts/<name> <rest>`: one of this plugin's own scripts (its own directory, quoted or not, or vendored at dev-factory/).
+export function pluginScript(name, rest = '') {
+	const own = `"?${escapeRe(PLUGIN_ROOT)}/scripts/${escapeRe(name)}"?`;
+	return new RegExp(`^node\\s+(?:${own}|(?:\\./)?dev-factory/scripts/${escapeRe(name)})\\s${rest ? `+${rest}` : ''}`);
+}
+
 const PROTECTED = new Set(['develop', 'preprod', 'main', 'master']);
-const READ_ONLY_ROLES = new Set(['reviewer', 'debugger', 'researcher']);
+// The flasher edits nothing either: it runs the board through flasher.mjs and records through qa.mjs, and its shell allows only that.
+const READ_ONLY_ROLES = new Set(['reviewer', 'debugger', 'researcher', 'flasher']);
 
 const base = (t) => t.replace(/^\\/, '').replace(/^.*\//, '');
 
@@ -778,7 +785,7 @@ function graphqlRefusal(args, seg, where) {
 const GRAPHQL_HOW =
 	"the scheduler's graphql exception covers one gh api graphql call typed as the first word of a command that sets no variable, with a single-quoted query, no $ or backquote outside single quotes, no wrapper, no -X/--method/--input and no @file; write one literal `gh api graphql -f query='...'` command per thread (a redirect such as >/dev/null is fine)";
 
-const FACTORY_ROLES = new Set(['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter']);
+const FACTORY_ROLES = new Set(['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher']);
 const ISSUE_WRITES = ['create', 'edit', 'close', 'reopen', 'comment', 'delete', 'transfer', 'lock', 'unlock', 'pin', 'unpin', 'develop'];
 
 // `owner/repo` of a worktree's origin on github.com, lower case, or null when there is none or it is elsewhere. Read only when a
@@ -1150,6 +1157,55 @@ const FIRMWARE_IN_CONTAINER = {
 	},
 };
 
+// Decoding a crash, for the debugger: the target's addr2line over the build ELF, and a core dump file (one QA stored, never the chip's
+// flash) read against that ELF by `idf.py coredump-info --core` or espcoredump's info_corefile. Each reads the ELF and the file and
+// prints; none writes, flashes or opens a port.
+const ADDR2LINE = /^(xtensa-esp32(s2|s3)?-elf|xtensa-esp-elf|riscv32-esp-elf)-addr2line$/;
+const CORE_FORMATS = new Set(['raw', 'elf', 'b64']);
+function firmwareDecode(words) {
+	const [cmd, ...args] = words;
+	if (ADDR2LINE.test(cmd)) {
+		let elf = null;
+		for (let i = 0; i < args.length; i++) {
+			const w = args[i];
+			if (w === '-e' || w === '--exe') elf = args[++i] ?? null;
+			else if (w.startsWith('--exe=')) elf = w.slice(6);
+			else if (/^-[pfiaCs]+$/.test(w) || /^--(pretty-print|functions|inlines|addresses|demangle|basenames)$/.test(w)) continue;
+			else if (!/^0x[0-9a-fA-F]+$/.test(w)) return false;
+		}
+		return typeof elf === 'string' && /\.elf$/.test(elf);
+	}
+	const core = (opts) => opts.some(([o]) => o === '-c' || o === '--core');
+	const formatOk = (opts) => opts.every(([o, v]) => !(o === '-t' || o === '--core-format') || CORE_FORMATS.has(v));
+	if (cmd === 'idf.py') {
+		const p = fwWords(
+			args,
+			new Set(['-C', '--project-dir', '-B', '--build-dir', '-c', '--core', '-t', '--core-format']),
+			new Set(['--no-hints']),
+		);
+		return Boolean(p) && p.rest.length === 1 && p.rest[0] === 'coredump-info' && core(p.opts) && formatOk(p.opts);
+	}
+	const py = /^python3?$/.test(cmd) && args[0] === '-m' && args[1] === 'esp_coredump';
+	if (py || /^(esp-coredump|espcoredump\.py)$/.test(cmd)) {
+		const rest = py ? args.slice(2) : args;
+		const p = fwWords(rest, new Set(['-c', '--core', '-t', '--core-format', '--chip']), new Set([]));
+		// info_corefile <elf>: the one sub-command that only prints
+		return Boolean(p) && p.rest.length === 2 && p.rest[0] === 'info_corefile' && /\.elf$/.test(p.rest[1]) && core(p.opts) && formatOk(p.opts);
+	}
+	return false;
+}
+const FIRMWARE_DECODE_IN_CONTAINER = {
+	test(seg) {
+		const m = FW_EXEC.exec(seg.trim());
+		if (!m) return false;
+		const words = m[m.length - 1]
+			.replace(/\s+2>&1$/, '')
+			.trim()
+			.split(/\s+/);
+		return words.every((w) => FW_WORD.test(w)) && firmwareDecode(words);
+	},
+};
+
 // A reviewer also runs the repository's tests, so a review rests on a run and not only on the builder's word.
 const REVIEWER_EXTRA = [
 	// the repository's own test runners and type check, on this machine or in the ticket's devcontainer. Jest never writes snapshots here (--ci is added by the agent file; -u is refused).
@@ -1170,7 +1226,16 @@ const DEBUGGER_EXTRA = [
 	// the whole segment must be one plain URL: a trailing $(...) or second URL is not a read of the ticket stack
 	// the firmware red loop: a build or the host tests in the toolchain container
 	FIRMWARE_IN_CONTAINER,
+	// a panic backtrace or a stored core dump, decoded against the build ELF in the toolchain container
+	FIRMWARE_DECODE_IN_CONTAINER,
 	/^curl\s+(-[ksfSLI]+\s+)*https?:\/\/(localhost|127\.0\.0\.1|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(local|localhost|test))(:\d+)?(\/[\w\-./?=%:,+@]*)?$/,
+];
+// The flasher runs the board only through flasher.mjs, which takes the port from the lock folder and bounds the run in time, and records
+// through qa.mjs (a QA run of its own: start, record, done, show, retries). It reads the bench (boards.mjs held), never claims or frees it.
+const FLASHER_EXTRA = [
+	qaBin('(start|record|done|show|retries)\\b'),
+	pluginScript('flasher.mjs', '(case|flash|verdict|status|block)\\b'),
+	pluginScript('boards.mjs', '(held|list)\\b'),
 ];
 const CURL_WRITE = /\s(-X|--request|-d|--data\S*|-F|--form|-T|--upload-file|-o|--output|-O)\b/;
 // Substitution, process substitution and variables run or read things the allowlist never saw; single quotes are literal.
@@ -1180,6 +1245,8 @@ const EXPANSION = /\$\(|\$\{|\$[A-Za-z_]|`|<\(|>\(/;
 // that is not escaped), so the checks that follow see only what the shell itself reads as syntax.
 export const unquoted = (seg) => String(seg).replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
 
+const FLASHER_WHY =
+	'a flasher only reads, runs the board through flasher.mjs (case, flash, verdict, status, block) and records through qa.mjs (start, record, done, show, retries)';
 function denyForReadOnly(seg, extra = []) {
 	if (EXPANSION.test(seg.replace(/'[^']*'/g, "''"))) return 'shell expansion is not allowed for this role';
 	// a redirect is only one the shell sees: a `<` or `>` inside quotes is text (a review summary quoting `'API <version>'` or
@@ -1200,6 +1267,7 @@ function denyForReadOnly(seg, extra = []) {
 	)
 		return 'uniq may not write an output file';
 	if ([...REVIEWER_ALLOWED, ...extra].some((re) => re.test(seg))) return null;
+	if (extra === FLASHER_EXTRA) return FLASHER_WHY;
 	return extra === DEBUGGER_EXTRA
 		? 'a debugger may only read the diff and the ticket stack logs, run its tests in its container (firmware builds and host tests in the toolchain container) and record through qa.mjs debug'
 		: 'a reviewer may only read the diff, run the repository tests (firmware builds and host tests in the toolchain container) and record its review (git diff/log/show, grep, ls, cat, qa.mjs review)';
@@ -1614,6 +1682,22 @@ const FACTORY_WRITERS = {
 		reads: () => false,
 		what: 'usage-ledger writes the pass ledger and the machine usage snapshot; tick.sh runs it around the pass, a factory run never does',
 	},
+	'boards.mjs': {
+		cli: 'boards',
+		reads: (a) => ['list', 'held', 'free'].includes(a[0]),
+		what: "the hardware bench is the person's: a factory run only reads it (boards list, held, free); a board is registered or removed by a person, and claimed and given back only by e2e-env.sh and cleanup.mjs",
+	},
+	// the recovery ladder power-cycles and erases a board: flasher.mjs climbs it for the board its worktree holds, a person by hand;
+	// a factory run only reads a board's recovery log
+	'recovery.mjs': {
+		reads: (a) => a[0] === 'log',
+		what: 'the recovery ladder resets, power-cycles and erases the held board: flasher.mjs runs it in a hardware walk and a person by hand; a factory run only reads its log (recovery.mjs log)',
+	},
+	// the board runs only for the flasher: any other role reads its verdicts (status) or judges a capture (judge), and nothing else
+	'flasher.mjs': {
+		reads: (a, role) => a[0] === 'status' || a[0] === 'judge' || role === 'flasher',
+		what: "flasher.mjs flashes and reads the bench's board: it is the flasher's alone (any other role may run flasher.mjs status and judge, which only read)",
+	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
 	'tasks.mjs': {
 		cli: 'tasks',
@@ -1697,7 +1781,7 @@ function runsAutoMerge({ cmd, args }, vars, command) {
 	return found.some((c) => /[$`]/.test(c)) ? 'built' : null;
 }
 
-function denyFactoryWrite(inv, st) {
+function denyFactoryWrite(inv, st, role) {
 	const { cmd, args } = inv;
 	let script;
 	let rest;
@@ -1740,7 +1824,7 @@ function denyFactoryWrite(inv, st) {
 	}
 	if (built)
 		return "the factory's command word is built at run time, so it cannot be told from a settings, servers or plugins writer; write it out";
-	if (!script || FACTORY_WRITERS[script].reads(rest)) return null;
+	if (!script || FACTORY_WRITERS[script].reads(rest, role)) return null;
 	return FACTORY_WRITERS[script].what;
 }
 
@@ -2051,15 +2135,20 @@ function judge(command, ctx) {
 		// eFuse burns, signing keys, flashing outside a board lock and a monitor with no timeout: every role, read-only ones included
 		const firmware = denyFirmware(inv, ctx, st.cwd);
 		if (firmware) return deny(firmware);
+		// a serial port or a chip: the flasher's alone, while it holds the board's lock
+		if (!(ctx.role === 'flasher' && ctx.boardLock) && opensSerial(inv, seg)) return deny(SERIAL_WHY);
 		if (FACTORY_ROLES.has(ctx.role)) {
 			const wokwi = denyWokwiDirect(inv, seg);
 			if (wokwi) return deny(wokwi);
+			// a hub port's power and a board's boot pins: the recovery ladder's, for the held board alone
+			const power = denyBenchPower(inv, ctx.relayCommands);
+			if (power) return deny(power);
 			const attach = denyAttach(inv);
 			if (attach) return deny(attach);
 			if (readsMaestroFolder(seg, st.vars.HOME)) return deny(MAESTRO_WHY);
 			const account = denyAccountScript(inv, ctx, psVars);
 			if (account) return deny(account);
-			const config = denyFactoryWrite(inv, st);
+			const config = denyFactoryWrite(inv, st, ctx.role);
 			if (config) return deny(config);
 			const scheduler = denySchedulerTools(inv, st, ctx);
 			if (scheduler) return deny(scheduler);
@@ -2101,8 +2190,11 @@ function judge(command, ctx) {
 				st.vars.PWD = st.cwd;
 			}
 		}
+		// the lock lifts the serial rule for the flasher, but its own shell still runs the board only through flasher.mjs, which bounds
+		// every run in time: a cat or a monitor of the port would never end
+		if (ctx.role === 'flasher' && opensSerial(inv, seg)) return deny(`${FLASHER_WHY}; a serial port only through flasher.mjs`);
 		if (readOnly) {
-			const why = denyForReadOnly(seg, ctx.role === 'debugger' ? DEBUGGER_EXTRA : REVIEWER_EXTRA);
+			const why = denyForReadOnly(seg, ctx.role === 'debugger' ? DEBUGGER_EXTRA : ctx.role === 'flasher' ? FLASHER_EXTRA : REVIEWER_EXTRA);
 			if (why) return deny(why);
 			continue;
 		}
@@ -2312,7 +2404,8 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 			return { deny: true, reason: `dev-factory guard: ${PROJECT_DIR}/ holds the owner's settings; a factory run does not edit it (${rel})` };
 	}
 	if (SENTINEL.test(rel) && relReal === rel) return { deny: false };
-	if (run?.role === 'reviewer' || run?.role === 'debugger') return { deny: true, reason: `dev-factory guard: ${run.role}s do not edit files` };
+	if (run?.role === 'reviewer' || run?.role === 'debugger' || run?.role === 'flasher')
+		return { deny: true, reason: `dev-factory guard: ${run.role}s do not edit files` };
 	if (run?.role === 'promoter') {
 		// A promoter appends short rules to AGENTS.md files or to feature docs under docs/agents/; qa.mjs promote check proves
 		// nothing else changed, no file was created and a feature doc is named by an AGENTS.md.
@@ -2343,7 +2436,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')
 		const prefix = run.factoryPrefix ?? 'dev-factory/';
 		const enforcement = new RegExp(
-			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
+			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
 		);
 		if (enforcement.test(rel))
 			return {

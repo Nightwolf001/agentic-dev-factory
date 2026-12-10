@@ -824,7 +824,21 @@ test("an improver cannot edit the files that decide a run's identity, merges, ha
 			active: true,
 			run: { role: 'improver', key: 'APP-5', factoryPrefix: prefix },
 		});
-	for (const name of ['run-context', 'factory-settings', 'automerge', 'automerge-lib', 'handoff', 'takeover', 'mcp-scope'])
+	for (const name of [
+		'run-context',
+		'factory-settings',
+		'automerge',
+		'automerge-lib',
+		'handoff',
+		'takeover',
+		'mcp-scope',
+		'firmware-guard',
+		'boards',
+		'wokwi-run',
+		'flasher',
+		'flash-verdict',
+		'recovery',
+	])
 		for (const prefix of [undefined, '']) {
 			const v = e(name, prefix);
 			assert.equal(v.deny, true, `${prefix ?? 'dev-factory/'}${name}`);

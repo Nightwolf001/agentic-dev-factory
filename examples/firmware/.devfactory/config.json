@@ -8,8 +8,10 @@
 	},
 	"git": { "baseBranch": "main" },
 	"caps": {
-		"maxConcurrent": 1
+		"maxConcurrent": 1,
+		"maxInfraErrors": 2
 	},
+	"debug": { "maxCaptureRequests": 1 },
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },
 	"environment": {
@@ -17,7 +19,8 @@
 		"idf": { "version": "v5.4.1", "image": null },
 		"pio": { "image": "your-registry/platformio:6.1.16" },
 		"qemu": { "target": "esp32s3" },
-		"wokwi": { "toolchain": "pio", "cliVersion": "0.29.1", "projectDir": "firmware/cyd", "monthlyMinutes": 500 }
+		"wokwi": { "toolchain": "pio", "cliVersion": "0.29.1", "projectDir": "firmware/cyd", "monthlyMinutes": 500 },
+		"hil": { "toolchain": "idf", "chip": "esp32s3", "board": "dfr1154" }
 	},
 	"review": {
 		"readFirst": ["AGENTS.md"],

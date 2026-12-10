@@ -719,3 +719,14 @@ test('a stage record older than fourteen days is removed when the next bind writ
 	assert.equal(fs.existsSync(old), false);
 	assert.equal(readPhase(env.DF_STATE_DIR, 'agent-b').until, 'build');
 });
+
+// The flasher binds like every other factory agent: to a run of its own role only, and its stage keeps how many walks came before.
+test('a flasher binds to a flasher run only, resolves to it, and its stage records hilBefore', async () => {
+	const { phaseOf, writeRun: write } = await import('../scripts/run-context.mjs');
+	const { worktree, env } = fixture({ role: 'flasher', branch: 'task/APP-1', hilBefore: 2 });
+	assert.equal(bindAgent({ agentId: 'f1', agentType: BUILDER, worktree, env }).ok, false, 'a builder does not take a flasher run');
+	bound(bindAgent({ agentId: 'f2', agentType: 'dev-factory:factory-flasher', worktree, env }));
+	assert.equal(resolveRun({ cwd: '/', agentType: 'dev-factory:factory-flasher', agentId: 'f2', env }).run.role, 'flasher');
+	assert.deepEqual(phaseOf({ key: 'APP-1', role: 'flasher', hilBefore: 2, axis: 'spec' }), { key: 'APP-1', role: 'flasher', hilBefore: 2 });
+	assert.equal(write(worktree, { role: 'flasher' }, env).role, 'flasher');
+});

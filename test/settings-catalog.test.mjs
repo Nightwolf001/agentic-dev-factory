@@ -64,7 +64,8 @@ test('every option has a short title, a scope hint and a group', () => {
 	for (const [key, o] of Object.entries(catalog.options)) {
 		assert.ok(typeof o.title === 'string' && o.title.length > 0 && o.title.length <= 60, `${key} has a title of at most 60 characters`);
 		assert.ok(['user', 'project'].includes(o.scopeHint), `${key} has a scope hint`);
-		const user = /^(models\.|runtime\.|usage\.)/.test(key) || key === 'alerts.notify';
+		// the bench's Python is a path on the machine the boards are plugged into, so it is set for the user, not the repository
+		const user = /^(models\.|runtime\.|usage\.)/.test(key) || key === 'alerts.notify' || key === 'environment.hil.python';
 		assert.equal(o.scopeHint, user ? 'user' : 'project', `${key} scope hint`);
 	}
 });

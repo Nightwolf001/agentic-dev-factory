@@ -122,7 +122,7 @@ test('new blocks are validated', () => {
 	assert.ok(p.some((x) => /specialistAxes\.bogus/.test(x)));
 	assert.ok(p.includes('debug.maxDebugRounds must be a non-negative integer'));
 	assert.ok(p.some((x) => /invalid pattern/.test(x)));
-	assert.ok(p.includes('environment.type must be none, compose, idf, pio, qemu or wokwi'));
+	assert.ok(p.includes('environment.type must be none, compose, idf, pio, qemu, wokwi or hil'));
 	assert.ok(p.includes('missing environments.dev'));
 });
 
@@ -180,6 +180,45 @@ test('a pio environment needs its own image, pinned by a tag that is not latest 
 
 // qemu and wokwi are toolchain containers too: qemu runs on the idf image for one of the chips Espressif's QEMU emulates, wokwi on the
 // idf or pio one with a pinned wokwi-cli. Their keys are checked whether or not the type is in use.
+test('a hil environment needs the chip its boards are; a board label and the toolchain are checked whether or not the type is in use', () => {
+	const fw = (environment) => {
+		const c = load();
+		c.environment = { ...c.environment, ...environment, hil: { ...c.environment.hil, ...environment.hil } };
+		return validate(c);
+	};
+	assert.deepEqual(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3' } }), []);
+	assert.deepEqual(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32c6', board: 'dfr1154' } }), []);
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' } }).some((x) =>
+			/environment\.hil\.chip must be one of esp32, .*: it is required when environment\.type is hil/.test(x),
+		),
+	);
+	assert.ok(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp8266' } }).some((x) => /environment\.hil\.chip must be one of/.test(x)));
+	assert.ok(
+		fw({ type: 'none', hil: { chip: 'ESP32' } }).some((x) => /environment\.hil\.chip/.test(x)),
+		'set but malformed',
+	);
+	assert.deepEqual(fw({ type: 'none' }), [], 'the shipped hil defaults are valid while unused');
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32', board: 'Bad Label' } }).some((x) =>
+			/environment\.hil\.board must be/.test(x),
+		),
+	);
+	assert.ok(fw({ type: 'none', hil: { toolchain: 'arduino' } }).some((x) => /environment\.hil\.toolchain must be idf or pio/.test(x)));
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32', toolchain: 'arduino' } }).some((x) =>
+			/environment\.hil\.toolchain must be idf or pio/.test(x),
+		),
+	);
+	assert.equal(firmwareToolchain({ environment: { type: 'hil' } }), 'idf');
+	assert.equal(firmwareToolchain({ environment: { type: 'hil', hil: { toolchain: 'pio' } } }), 'pio');
+	assert.equal(firmwareImage({ environment: { type: 'hil', idf: { version: 'v5.4.1' } } }).image, 'espressif/idf:v5.4.1');
+	assert.equal(
+		firmwareImage({ environment: { type: 'hil', hil: { toolchain: 'pio' }, pio: { image: 'example/platformio:6.1.16' } } }).image,
+		'example/platformio:6.1.16',
+	);
+});
+
 test('a qemu environment needs an idf pin and a chip QEMU emulates; a wokwi one a pinned CLI, a toolchain and a folder inside the repository', () => {
 	const fw = (environment) => {
 		const c = load();
@@ -1327,7 +1366,18 @@ test('config.mjs models prints one row per operation with model, effort and wher
 	const by = Object.fromEntries(rows.map((r) => [r.operation, r]));
 	assert.deepEqual(
 		rows.map((r) => r.operation),
-		['scheduled pass', 'improve scan', 'builder', 'reviewer', 'debugger', 'researcher', 'blocked-task decision', 'improver', 'promoter'],
+		[
+			'scheduled pass',
+			'improve scan',
+			'builder',
+			'reviewer',
+			'debugger',
+			'researcher',
+			'blocked-task decision',
+			'improver',
+			'promoter',
+			'flasher',
+		],
 	);
 	assert.deepEqual(
 		[by.reviewer.model, by.reviewer.modelSource, by.reviewer.effort, by.reviewer.effortSource],
@@ -1384,13 +1434,21 @@ for (const [form, id] of [
 
 test('a consumer that runs every role on opus with its own efforts validates and resolves for every role', async () => {
 	const { agentSettings, ROLES, SESSION_ROLES } = await import('../scripts/config.mjs');
-	const efforts = { builder: 'high', reviewer: 'high', debugger: 'high', researcher: 'high', improver: 'medium', promoter: 'medium' };
+	const efforts = {
+		builder: 'high',
+		reviewer: 'high',
+		debugger: 'high',
+		researcher: 'high',
+		improver: 'medium',
+		promoter: 'medium',
+		flasher: 'low',
+	};
 	const models = { effort: 'medium', efforts };
 	for (const k of ['orchestrator', ...ROLES]) models[k] = 'opus';
 	const cfg = withModels(models);
 	assert.deepEqual(validate(cfg, { env: {} }), []);
 	const roles = [...ROLES, ...SESSION_ROLES];
-	assert.equal(roles.length, 8);
+	assert.equal(roles.length, 9);
 	for (const role of roles) {
 		const want = role === 'orchestrator' ? 'medium' : efforts[role === 'improve-scan' ? 'improver' : role];
 		assert.deepEqual(agentSettings(role, { config: cfg, env: {} }), { model: 'opus', effort: want }, role);

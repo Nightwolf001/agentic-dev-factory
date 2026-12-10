@@ -5,6 +5,7 @@
 //   role reviewer, axis peer:              stage find or verify: once that stage's file exists at HEAD (review/peer/<head>-<stage>.json);
 //                                          stage recheck: once the peer record exists at HEAD, like any other axis
 //   role debugger:                         may stop once a new debug round is recorded, or blocked.json exists
+//   role flasher:                          may stop once it has closed a walk on the board (more verdicts than run.json hilBefore)
 //   a bug ticket (kind bug) may not stop at build.done without a recorded root cause; needs_debug.json always lets a builder stop
 // blocked.json always lets a builder stop. A build.done is only accepted when the tree is committed, QA passed at HEAD and the file
 // names the QA head or HEAD (qa.mjs buildReadyProblems, the same check `qa.mjs build-ready` runs for the scheduler). A refused build.done is
@@ -21,6 +22,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { status } from './debug-lib.mjs';
+import { verdictCount } from './flash-verdict.mjs';
 import { REFUSED, agentRoleOf, checksBuild, decide, mayRecordBlock, ownsRun } from './stop-gate-lib.mjs';
 import { resolveRun, unbindAgent } from './run-context.mjs';
 
@@ -69,7 +71,8 @@ process.stdin
 				build = { problems: [`build.done could not be checked: ${e.message}`] };
 			}
 		}
-		const { finished, next, unmet } = decide({ run, has, head, debug, build, root: cwd });
+		const hil = { verdicts: run.role === 'flasher' ? verdictCount(cwd) : 0 };
+		const { finished, next, unmet } = decide({ run, has, head, debug, build, root: cwd, hil });
 		if (finished) {
 			fs.rmSync(counter, { force: true });
 			letGo();

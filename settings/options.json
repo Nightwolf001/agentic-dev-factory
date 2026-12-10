@@ -260,6 +260,12 @@
 			"type": "string",
 			"scopeHint": "user"
 		},
+		"models.flasher": {
+			"group": "Models",
+			"title": "Flasher model",
+			"type": "string",
+			"scopeHint": "user"
+		},
 		"models.effort": {
 			"group": "Models",
 			"title": "Default effort level",
@@ -340,6 +346,12 @@
 		"caps.maxQaFixAttempts": {
 			"group": "Caps and budgets",
 			"title": "Fix attempts after failed QA",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"caps.maxInfraErrors": {
+			"group": "Caps and budgets",
+			"title": "Bench problems before a hardware walk blocks",
 			"type": "number",
 			"scopeHint": "project"
 		},
@@ -680,6 +692,30 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"environment.hil.toolchain": {
+			"group": "Environment",
+			"title": "Hardware bench build toolchain (idf or pio)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.hil.chip": {
+			"group": "Environment",
+			"title": "Hardware bench chip (esp32s3, esp32c3, ...)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.hil.board": {
+			"group": "Environment",
+			"title": "Hardware bench board label or id",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.hil.python": {
+			"group": "Environment",
+			"title": "Bench Python with pytest-embedded",
+			"type": "string",
+			"scopeHint": "user"
+		},
 		"environments": {
 			"group": "Environment",
 			"title": "Telemetry environments",
@@ -996,6 +1032,12 @@
 		"debug.debugMinutes": {
 			"group": "Review and QA",
 			"title": "Debug command time limit (minutes)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"debug.maxCaptureRequests": {
+			"group": "Review and QA",
+			"title": "Board captures the debugger may ask for per round",
 			"type": "number",
 			"scopeHint": "project"
 		},

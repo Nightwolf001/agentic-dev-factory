@@ -4,7 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { evaluate } from '../scripts/guard-lib.mjs';
-import { EFUSE_WHY, FLASH_WHY, MONITOR_WHY, SECURE_WHY, SIGNING_WHY, classify, enablesSecurity } from '../scripts/firmware-guard.mjs';
+import {
+	EFUSE_WHY,
+	FLASH_WHY,
+	MONITOR_WHY,
+	SECURE_WHY,
+	SERIAL_WHY,
+	SIGNING_WHY,
+	classify,
+	enablesSecurity,
+	opensSerial,
+} from '../scripts/firmware-guard.mjs';
 
 const HOME = '/Users/dev';
 const base = { role: 'builder', branch: 'task/APP-1-x', home: HOME, stateDir: `${HOME}/.dev-factory`, cwd: '/work/app', env: {} };
@@ -55,17 +65,19 @@ test('signing and key generation are refused to every role', () => {
 			denied(c, { role, boardLock: 'b1' }, SIGNING_WHY.slice(0, 30));
 });
 
-test('read-only eFuse and secure tools that only print stay allowed', () => {
+test('secure tools that only work on files stay allowed; reading eFuses talks to a chip, so it is the flasher holding a lock', () => {
 	for (const c of [
-		'espefuse.py --port /dev/ttyUSB0 summary',
-		'espefuse summary --format json',
-		'espefuse.py dump',
 		'espsecure.py verify_signature --version 2 --keyfile pub.pem app.bin',
-		'idf.py efuse-summary',
+		'espefuse.py --virt summary',
 		'grep -r burn_efuse docs',
 		'cat notes/espefuse-burn.md',
 	])
 		allowed(c);
+	for (const c of ['espefuse.py --port /dev/ttyUSB0 summary', 'espefuse summary --format json', 'espefuse.py dump', 'idf.py efuse-summary']) {
+		for (const role of ROLES.filter((r) => r !== 'flasher')) denied(c, { role }, SERIAL_WHY.slice(0, 40));
+		denied(c, { role: 'flasher' }, SERIAL_WHY.slice(0, 40));
+		assert.equal(classify('espefuse.py', ['summary']), null, 'not an eFuse burn');
+	}
 });
 
 test('flashing and erasing are refused to every role but the flasher holding a board lock', () => {
@@ -100,7 +112,11 @@ test('flashing and erasing are refused to every role but the flasher holding a b
 	for (const role of ['builder', 'improver', undefined]) denied('sh -c "idf.py flash"', { role }, 'flasher');
 	// the flasher without a lock is refused too
 	for (const c of flashes) denied(c, { role: 'flasher' }, 'flasher');
-	assert.equal(run('idf.py flash', { role: 'flasher', boardLock: 'b1', cwd: os.tmpdir() }).deny, false);
+	// with the lock the firmware rule lets it through; the flasher's own shell still runs the board only through flasher.mjs
+	const held = run('idf.py flash', { role: 'flasher', boardLock: 'b1', cwd: os.tmpdir() });
+	assert.equal(held.deny, true);
+	assert.doesNotMatch(held.reason, /flasher's alone, while it holds/);
+	assert.match(held.reason, /through flasher\.mjs/);
 });
 
 test('builds, host tests and emulators are not flashing', () => {
@@ -132,20 +148,23 @@ test('a serial monitor needs a timeout', () => {
 		'nohup idf.py monitor',
 	])
 		denied(c, {}, MONITOR_WHY.slice(0, 30));
-	for (const c of [
-		'timeout 30 idf.py monitor',
-		'timeout -k 5 30 pio device monitor',
-		'gtimeout 30 idf.py -p /dev/ttyUSB0 monitor',
-		'timeout 20 idf.py qemu monitor',
-	])
-		allowed(c);
+	// with a timeout a monitor ends, but a board's monitor opens its serial port: the flasher's alone, while it holds the lock
+	for (const c of ['timeout 30 idf.py monitor', 'timeout -k 5 30 pio device monitor', 'gtimeout 30 idf.py -p /dev/ttyUSB0 monitor']) {
+		denied(c, {}, SERIAL_WHY.slice(0, 40));
+		assert.equal(run(c, { role: 'flasher', boardLock: 'b1', branch: undefined }).reason?.includes(SERIAL_WHY.slice(0, 40)) ?? false, false, c);
+	}
+	// QEMU's monitor and a simulator's serial over TCP are no board
+	for (const c of ['timeout 20 idf.py qemu monitor', 'timeout 20 pio device monitor --port socket://localhost:4000']) allowed(c);
 });
 
 test('the flasher holding a lock is refused a build that enables Secure Boot or Flash Encryption', () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fw-guard-'));
 	const flasher = { role: 'flasher', boardLock: 'b1', cwd: dir };
+	// past the firmware rules a flash still meets the flasher's own shell, which runs the board only through flasher.mjs (and
+	// flasher.mjs refuses such a build itself): what matters here is which rule refuses it
+	const pastFirmware = (c) => assert.match(run(c, flasher).reason ?? '', /through flasher\.mjs/, c);
 	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_IDF_TARGET="esp32s3"\n# CONFIG_SECURE_BOOT is not set\n');
-	allowed('idf.py flash', flasher);
+	pastFirmware('idf.py flash');
 	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_IDF_TARGET="esp32s3"\nCONFIG_SECURE_BOOT=y\nCONFIG_SECURE_BOOT_V2_ENABLED=y\n');
 	denied('idf.py flash', flasher, 'Secure Boot');
 	fs.writeFileSync(path.join(dir, 'sdkconfig'), 'CONFIG_SECURE_FLASH_ENC_ENABLED=y\n');
@@ -157,7 +176,7 @@ test('the flasher holding a lock is refused a build that enables Secure Boot or 
 	denied('idf.py flash', flasher, 'Secure Boot');
 	denied('esptool.py write_flash 0x10000 build/app.bin', flasher, 'Secure Boot');
 	fs.writeFileSync(path.join(dir, 'build', 'config', 'sdkconfig.json'), JSON.stringify({ SECURE_BOOT: false }));
-	allowed('esptool.py write_flash 0x10000 build/app.bin', flasher);
+	pastFirmware('esptool.py write_flash 0x10000 build/app.bin');
 	// a PlatformIO env's own sdkconfig
 	fs.writeFileSync(path.join(dir, 'sdkconfig.cyd'), 'CONFIG_SECURE_FLASH_ENC_ENABLED=y\n');
 	denied('pio run -e cyd -t upload', flasher, 'Secure Boot');
@@ -189,7 +208,9 @@ test('commands run in the toolchain container are judged as the command itself',
 			denied(c, { role }, 'flasher');
 	}
 	for (const c of [`${idf} idf.py monitor`, `${pio} pio device monitor`, `${pio} pio run -t monitor`]) denied(c, {}, MONITOR_WHY.slice(0, 30));
-	for (const c of [`${idf} timeout 30 idf.py monitor`, `timeout 30 ${idf} idf.py monitor`, `${pio} timeout -k 5 20 pio device monitor`]) allowed(c);
+	for (const c of [`${idf} timeout 30 idf.py monitor`, `timeout 30 ${idf} idf.py monitor`, `${pio} timeout -k 5 20 pio device monitor`])
+		denied(c, {}, SERIAL_WHY.slice(0, 40));
+	allowed(`${idf} timeout 30 idf.py qemu monitor`);
 	for (const c of [
 		`${idf} idf.py build`,
 		`${pio} pio run -e cyd`,
@@ -275,4 +296,200 @@ test('the commands the firmware review checklist gives the reviewer pass its gua
 	const checklist = fs.readFileSync(new URL('../skills/review/firmware.md', import.meta.url), 'utf8');
 	assert.ok(checklist.includes('scripts/config.mjs" get environment.idf.version'));
 	assert.ok(checklist.includes('grep -n "CONFIG_SPIRAM\\|CONFIG_ESP_CONSOLE\\|CONFIG_TINYUSB\\|CONFIG_ESP_TASK_WDT" <worktree>/sdkconfig*'));
+});
+
+// ---- serial ports: the flasher's alone, while it holds the board's lock ----
+const SERIAL = [
+	// esptool talks to a chip with any sub-command but the offline ones, with or without --port (without it, it scans every port)
+	'esptool.py --port /dev/cu.usbmodem1101 chip_id',
+	'esptool.py read_mac',
+	'esptool --chip esp32s3 flash_id',
+	'python -m esptool -p /dev/ttyUSB0 read_flash 0 0x1000 dump.bin',
+	'esptool.py --chip esp32s3 run',
+	'espefuse.py summary',
+	'python3 -m espefuse --port /dev/ttyACM0 dump',
+	'idf.py -p /dev/cu.usbmodem1101 monitor',
+	'timeout 30 idf.py monitor',
+	'idf.py coredump-info',
+	'idf.py openocd',
+	'espcoredump.py info_corefile build/app.elf',
+	'python -m esp_idf_monitor --port /dev/ttyUSB0 build/app.elf',
+	'esp_rfc2217_server.py -p 4000 /dev/cu.usbmodem1101',
+	'pio device list',
+	'timeout 20 pio device monitor',
+	'pio run -e cyd -t monitor',
+	'python -m serial.tools.miniterm /dev/ttyUSB0 115200',
+	'python3 -m serial.tools.list_ports -v',
+	'picocom -b 115200 /dev/ttyUSB0',
+	'minicom -D /dev/ttyACM0',
+	'tio /dev/cu.usbmodem1101',
+	'cu -l /dev/cu.usbserial-1 -s 115200',
+	'screen /dev/cu.usbmodem1101 115200',
+	'cat /dev/cu.usbmodem1101',
+	'cat /dev/tty.usbserial-0001',
+	'head -c 100 /dev/ttyUSB0',
+	'stty -f /dev/cu.usbmodem1101 115200',
+	'stty -F /dev/ttyUSB0 raw',
+	'echo reset > /dev/ttyACM0',
+	'cat < /dev/cu.usbmodem1101',
+	'timeout 600 pytest test/pytest_link.py --target esp32s3 --port /dev/cu.usbmodem1101',
+	'pytest test --embedded-services esp,idf --target esp32s3',
+	'openocd -f board/esp32s3-builtin.cfg',
+];
+const NOT_SERIAL = [
+	'esptool.py image_info build/app.bin',
+	'esptool.py --chip esp32s3 merge_bin -o build/merged.bin @build/flash_args',
+	'esptool.py elf2image build/app.elf',
+	'esptool.py version',
+	'esptool.py --help',
+	'espefuse.py --virt summary',
+	'idf.py build',
+	'idf.py -p /dev/ttyUSB0 build',
+	'timeout 20 idf.py qemu monitor',
+	'idf.py coredump-info --core .dev-factory/fw/link.b64 --core-format b64',
+	'esp-coredump info_corefile -c .dev-factory/fw/link.b64 -t b64 build/app.elf',
+	'ls /dev/cu.*',
+	'ls -l /dev/ttyUSB0',
+	'pytest test --target linux',
+	'pytest test --embedded-services idf,qemu --target esp32s3',
+	'pio run -e cyd',
+	'pio device monitor --port socket://localhost:4000',
+	'screen -ls',
+	'echo done > /dev/null',
+	'grep -r /dev/ttyUSB0 docs',
+];
+
+test('every command that opens a serial port or talks to a chip is found; offline tools and simulators are not', () => {
+	const inv = (c) => {
+		const [cmd, ...args] = c.split(/\s+/);
+		return { cmd, args };
+	};
+	for (const c of SERIAL) assert.equal(opensSerial(inv(c), c), true, c);
+	for (const c of NOT_SERIAL.filter((c) => !c.startsWith('grep'))) assert.equal(opensSerial(inv(c), c), false, c);
+});
+
+test('a serial port is refused to every role but the flasher holding the board lock, and the flasher without it is refused', () => {
+	for (const c of SERIAL) {
+		for (const role of ROLES.filter((r) => r !== 'flasher')) {
+			const r = run(c, { role, boardLock: 'b1' });
+			assert.equal(r.deny, true, `${role}: ${c}`);
+		}
+		const r = run(c, { role: 'flasher' });
+		assert.equal(r.deny, true, `flasher with no lock: ${c}`);
+	}
+	// the serial rule itself names the reason for a role whose shell would otherwise allow it
+	for (const role of ['builder', 'improver', 'promoter', undefined]) denied('cat /dev/cu.usbmodem1101', { role }, SERIAL_WHY.slice(0, 40));
+	for (const role of ['builder', 'reviewer', 'debugger']) denied('esptool.py read_mac', { role }, SERIAL_WHY.slice(0, 40));
+	// holding the lock lifts the serial rule for the flasher alone (its own shell still runs the board only through flasher.mjs)
+	assert.equal(
+		run('esptool.py --port /dev/cu.usbmodem1101 chip_id', { role: 'flasher', boardLock: 'b1' }).reason?.includes(SERIAL_WHY.slice(0, 40)) ??
+			false,
+		false,
+	);
+	// (a monitor with no timeout is refused by its own rule, whatever port it names)
+	for (const c of NOT_SERIAL.filter((x) => !x.includes('device monitor'))) allowed(c, { role: 'builder' });
+});
+
+test('in the toolchain container a serial command is the same command', () => {
+	const exec = 'docker compose -f /w/.dev-factory/compose.fw.yml -p df-app-1 exec -T fw /opt/esp/entrypoint.sh';
+	for (const role of ROLES.filter((r) => r !== 'flasher')) {
+		denied(`${exec} esptool.py --port /dev/ttyUSB0 chip_id`, { role }, 'serial port');
+		denied(`${exec} python -m serial.tools.miniterm /dev/ttyUSB0`, { role }, 'serial port');
+	}
+	allowed(`${exec} esptool.py image_info build/app.bin`, { role: 'builder' });
+});
+
+// The flasher's shell is read-only plus the board through flasher.mjs and its own QA run: exactly what agents/factory-flasher.md tells
+// it to type, and nothing that opens a port directly, even with the lock.
+test('the commands the flasher agent is told to run pass its guard; the board any other way, or without the lock, does not', async () => {
+	const { PLUGIN_ROOT } = await import('../scripts/plugin-root.mjs');
+	const w = '/work/fw';
+	const flasher = {
+		role: 'flasher',
+		branch: 'task/FW-3-x',
+		key: 'FW-3',
+		containerOnly: true,
+		service: 'fw',
+		cwd: '/sched',
+		boardLock: { id: 's3-1' },
+	};
+	const fl = `node "${PLUGIN_ROOT}/scripts/flasher.mjs"`;
+	const qa = `node "${PLUGIN_ROOT}/bin/qa.mjs"`;
+	for (const c of [
+		`${fl} case --worktree ${w} --case link.fw --test test/pytest_link.py --app firmware`,
+		`${fl} flash --worktree ${w} --app .`,
+		`${fl} verdict --worktree ${w}`,
+		`${fl} status --worktree ${w}`,
+		`${fl} block --worktree ${w} --reason "hil walk: link.spec is not a .fw.md case"`,
+		`node "${PLUGIN_ROOT}/scripts/boards.mjs" held --worktree ${w}`,
+		`${qa} start --worktree ${w} --key FW-3 --profile firmware --lane hil`,
+		`${qa} record --worktree ${w} --run 2 --case link.fw --status pass --assertion "app: ready seen after boot" --serial ${w}/.dev-factory/fw/link.fw.log --exit-code 0 --junit ${w}/.dev-factory/fw/link.fw.xml`,
+		`${qa} done --worktree ${w} --run 2`,
+		`cd ${w} && ls .devfactory/qa/cases/FW-3/`,
+		`cat ${w}/.devfactory/qa/cases/FW-3/link.fw.md`,
+		`grep -n "Guru Meditation" ${w}/.dev-factory/fw/link.fw.log`,
+	])
+		allowed(c, flasher);
+	// the agent file names these commands
+	const agent = fs.readFileSync(new URL('../agents/factory-flasher.md', import.meta.url), 'utf8');
+	for (const sub of ['case', 'flash', 'verdict', 'block']) assert.ok(agent.includes(`scripts/flasher.mjs" ${sub} --worktree <worktree>`), sub);
+	assert.ok(agent.includes('bin/qa.mjs" start --worktree <worktree> --key <KEY> --profile firmware --lane hil'));
+	// the board directly, a write, a build, the bench's writers: refused, lock or not
+	for (const c of [
+		'esptool.py --port /dev/cu.usbmodem1101 write_flash @flash_args',
+		'timeout 600 pytest test/pytest_link.py --target esp32s3 --port /dev/cu.usbmodem1101',
+		'cat /dev/cu.usbmodem1101',
+		`${fl} case --worktree ${w} --case link.fw --test x > ${w}/notes.txt`,
+		'docker compose -p df-fw-3 exec -T fw idf.py build',
+		`node "${PLUGIN_ROOT}/scripts/boards.mjs" release --worktree ${w}`,
+		'git commit -am fix',
+	])
+		denied(c, flasher);
+	// flasher.mjs runs the board for the flasher only; every other role may read its status and judge a capture
+	for (const role of ['builder', 'reviewer', 'debugger', 'improver', 'promoter']) {
+		denied(`${fl} case --worktree ${w} --case link.fw --test test/pytest_link.py`, { role, cwd: w }, 'flasher');
+		denied(`${fl} flash --worktree ${w}`, { role, cwd: w });
+	}
+	allowed(`${fl} status --worktree ${w}`, { role: 'builder', cwd: w });
+	allowed(`${fl} judge --worktree ${w} --case link.fw --log ${w}/.dev-factory/fw/link.fw.log --exit-code 0`, { role: 'builder', cwd: w });
+});
+
+// The debugger decodes a crash in the toolchain container: addr2line over the ELF and a stored core dump file, never the chip's flash.
+test('the debugger may decode a panic and a stored core dump in the container, read-only; nothing that reads a chip', () => {
+	const dbg = { role: 'debugger', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const exec = 'docker compose -f /work/fw/.dev-factory/compose.fw.yml -p df-fw-3 exec -T fw /opt/esp/entrypoint.sh';
+	for (const c of [
+		`${exec} xtensa-esp32s3-elf-addr2line -pfiaC -e firmware/build/app.elf 0x400d1234 0x40081a2c`,
+		`${exec} xtensa-esp32-elf-addr2line -pfiaC -e build/app.elf 0x400d1234`,
+		`${exec} riscv32-esp-elf-addr2line -pfiaC -e build/app.elf 0x42001234`,
+		`${exec} idf.py -C firmware coredump-info --core .dev-factory/fw/link.b64 --core-format b64`,
+		`${exec} esp-coredump info_corefile -c .dev-factory/fw/link.b64 -t b64 firmware/build/app.elf`,
+		`${exec} python -m esp_coredump info_corefile --core .dev-factory/fw/link.elf --core-format elf build/app.elf`,
+	])
+		allowed(c, dbg);
+	for (const c of [
+		// from the chip, not a file
+		`${exec} idf.py coredump-info`,
+		`${exec} espcoredump.py info_corefile build/app.elf`,
+		// writes, other sub-commands, other inputs
+		`${exec} esp-coredump dbg_corefile -c .dev-factory/fw/link.b64 build/app.elf`,
+		`${exec} xtensa-esp32s3-elf-addr2line -e build/app.elf 0x400d1234 > .dev-factory/fw/bt.txt`,
+		`${exec} xtensa-esp32s3-elf-addr2line -e build/app.bin 0x400d1234`,
+		`${exec} xtensa-esp32s3-elf-addr2line -e build/app.elf @addresses.txt`,
+		`${exec} idf.py coredump-info --core x.b64 --core-format zip`,
+		'xtensa-esp32s3-elf-addr2line -pfiaC -e build/app.elf 0x400d1234',
+	])
+		denied(c, dbg);
+	// the reviewer is not given the decoder: a review reads the diff, it does not diagnose
+	denied(`${exec} xtensa-esp32s3-elf-addr2line -pfiaC -e build/app.elf 0x400d1234`, { ...dbg, role: 'reviewer' });
+	// the commands the diagnose skill gives pass, with the exec in front
+	const skill = fs.readFileSync(new URL('../skills/diagnose/SKILL.md', import.meta.url), 'utf8');
+	for (const m of skill.matchAll(/`<exec> ([^`]+)`/g))
+		allowed(
+			`${exec} ${m[1]
+				.replace(/<dir>/g, 'firmware')
+				.replace(/<app>/g, 'app')
+				.replace(/<slug>/g, 'link')}`,
+			dbg,
+		);
 });

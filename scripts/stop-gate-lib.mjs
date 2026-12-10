@@ -1,4 +1,5 @@
-import { qaCommand } from './plugin-root.mjs';
+import path from 'node:path';
+import { PLUGIN_ROOT, qaCommand } from './plugin-root.mjs';
 import { FACTORY_AGENT } from './run-context.mjs';
 
 // Whether the stop is the end of a build phase, the one that hands over to review: build.done is then checked against the
@@ -30,13 +31,23 @@ export const ownsRun = (agentType, run) => {
 // Decides whether a factory agent may stop. Pure: the caller supplies what exists on disk.
 //   has(file)        whether .dev-factory/<file> exists
 //   head             the worktree's HEAD sha (reviewers)
-//   debug            result of debug-lib status() for the worktree; recordedAll and openAll include validate rounds
+//   debug            result of debug-lib status() for the worktree; recordedAll and openAll include validate rounds, capturePending
+//                    says a capture request (qa.mjs debug request-capture) is waiting for the board
 //   build            { problems } from qa.mjs buildReadyProblems, for a build phase whose build.done exists; left out, the file alone ends it
+//   hil              { verdicts }: how many walks on a board flasher.mjs has closed (.dev-factory/hil/verdicts.json), for a flasher
 //   root             the run's worktree: every qa.mjs command a nudge names carries --worktree with it, since several agents can be
 //                    bound at once and a command without it may not find this one's tree
 // Returns { finished, next, unmet }: next is the instruction for the agent, unmet the short statement of what is missing that a
 // person reads when the gate gives up.
-export function decide({ run, has, head = '', debug = { rounds: 0, open: [], hasRootCause: false }, build = null, root = null }) {
+export function decide({
+	run,
+	has,
+	head = '',
+	debug = { rounds: 0, open: [], hasRootCause: false },
+	build = null,
+	root = null,
+	hil = { verdicts: 0 },
+}) {
 	const qa = (sub) => qaCommand(root ? `${sub} --worktree "${root}"` : sub);
 	if (run.role === 'reviewer' && run.axis === 'peer' && ['find', 'verify'].includes(run.stage)) {
 		// the peer step's first two stages end on their own file at HEAD; only the recheck stage records the axis
@@ -81,13 +92,29 @@ export function decide({ run, has, head = '', debug = { rounds: 0, open: [], has
 			unmet: `no docs/plans/${run.key}/research.md`,
 		};
 	}
+	if (run.role === 'flasher') {
+		// a walk is closed by flasher.mjs verdict, whatever it found: infra_error included, which the scheduler counts, not the flasher
+		const flasher = (sub) => `node "${path.join(PLUGIN_ROOT, 'scripts', 'flasher.mjs')}" ${sub}${root ? ` --worktree "${root}"` : ''}`;
+		if (run.hilMode === 'capture')
+			return {
+				finished: has('blocked.json') || (hil.verdicts ?? 0) > (run.hilBefore ?? 0),
+				next: `Finish the capture for the debugger: run each requested case with ${flasher('case')} --case <slug> --test <path> (no qa.mjs run: a capture is not QA), then close it with ${flasher('verdict')}, or ${flasher('block')} --reason "...".`,
+				unmet: 'no capture walk closed on the board',
+			};
+		return {
+			finished: has('blocked.json') || (hil.verdicts ?? 0) > (run.hilBefore ?? 0),
+			next: `Finish the walk on the board: run each fw case with ${flasher('case')} --case <slug> --test <path>, record each result that is not infra_error with ${qa('record')}, then close the walk with ${flasher('verdict')}, or ${flasher('block')} --reason "...".`,
+			unmet: 'no walk closed on the board',
+		};
+	}
 	if (run.role === 'debugger') {
 		const recorded = debug.recordedAll ?? debug.recorded;
 		const stillOpen = debug.openAll ?? debug.open;
 		const done = recorded > (run.debugBefore ?? 0) && stillOpen.length === 0;
+		// a capture request is a hand-off: the scheduler walks the cases on the board and dispatches the debugger again with the logs
 		return {
-			finished: has('blocked.json') || done,
-			next: `Finish the debug round: ${qa('debug open')}, run a red-capable loop with ${qa('debug run')}, then ${qa('debug record')} (root cause, evidence, fix plan), or ${qa('debug block')} --reason "...".`,
+			finished: has('blocked.json') || done || !!debug.capturePending,
+			next: `Finish the debug round: ${qa('debug open')}, run a red-capable loop with ${qa('debug run')}, then ${qa('debug record')} (root cause, evidence, fix plan), ask for a capture from the board with ${qa('debug request-capture')} --id N --case <slug> --reason "..." (environment.type hil only), or ${qa('debug block')} --reason "...".`,
 			unmet: 'no debug round recorded',
 		};
 	}

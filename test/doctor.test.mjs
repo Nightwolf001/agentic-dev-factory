@@ -269,6 +269,35 @@ test('doctor fails a firmware environment clearly when docker is missing, its da
 	assert.match(loose.run().stdout, /FAIL {2}no toolchain image: environment\.pio\.image must name a PlatformIO image/);
 });
 
+// hil: the toolchain container as for idf, and a board of the bench that matches the chip and label
+test('doctor fails a hil environment with no matching board of the bench, and counts the free ones when there are', () => {
+	const none = machine();
+	withFirmware(none, { type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3', board: 'cyd' } });
+	firmwareDocker(none, ['espressif/idf:v5.4.1']);
+	const out = none.run().stdout;
+	assert.match(out, /ok {4}toolchain image espressif\/idf:v5\.4\.1 present/);
+	assert.match(
+		out,
+		/FAIL {2}no board of the bench matches environment\.hil\.chip esp32s3 and environment\.hil\.board cyd: a person registers one with dev-factory boards add/,
+	);
+
+	const some = machine();
+	withFirmware(some, { type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3' } });
+	firmwareDocker(some, ['espressif/idf:v5.4.1']);
+	fs.mkdirSync(some.env.DF_STATE_DIR, { recursive: true });
+	const b = (id) => ({ id, chip: 'esp32s3', usbSerial: `SN-${id}`, neverProvisioned: true });
+	fs.writeFileSync(path.join(some.env.DF_STATE_DIR, 'boards.json'), JSON.stringify({ boards: [b('a'), b('b'), { ...b('c'), chip: 'esp32c3' }] }));
+	const fine = some.run().stdout;
+	assert.match(fine, /ok {4}hardware bench: 2 board\(s\) match, 2 free/);
+	assert.doesNotMatch(fine, /offline/);
+	// a board the recovery ladder took offline is not free, and the doctor says a person must look at it
+	const offline = { at: '2026-12-10T10:00:00.000Z', reason: 'recovery failed' };
+	fs.writeFileSync(path.join(some.env.DF_STATE_DIR, 'boards.json'), JSON.stringify({ boards: [b('a'), { ...b('b'), offline }] }));
+	const out2 = some.run().stdout;
+	assert.match(out2, /ok {4}hardware bench: 2 board\(s\) match, 1 free/);
+	assert.match(out2, /warn {2}hardware bench: 1 board\(s\) offline after a failed recovery: .*dev-factory boards online --id <id>/);
+});
+
 // idf: the release the toolchain has against environment.idf.version, and Espressif's support for the pinned release
 test('doctor compares the idf release of the image with the pin and fails a mismatch with the fix', () => {
 	const match = machine();
