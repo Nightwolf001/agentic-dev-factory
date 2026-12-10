@@ -19,7 +19,7 @@
 //          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
 //   qa.mjs show    --run N
-//   qa.mjs review record --axis spec|standards|data|infra|security|peer --head SHA --summary TEXT --findings JSON   only as the reviewer
+//   qa.mjs review record --axis spec|standards|data|infra|security|firmware|peer --head SHA --summary TEXT --findings JSON   only as the reviewer
 //                                                run.json names for that axis; peer only in the recheck stage, after find and verify
 //   qa.mjs review skip --axis peer --head SHA --reason TEXT   the scheduler's record that the peer step did not run (its prompts could
 //                                                not be read); refused to every factory agent by the guard
@@ -1098,12 +1098,18 @@ export function markNa({ root, key, profile, reason, base = baseFor(root) }) {
 // same commit. Counts are derived from the findings, never reported separately.
 export const AXES = ['spec', 'standards'];
 // Extra steps that run after standards when the diff touches matching paths (config review.specialistAxes).
-export const SPECIALIST_AXES = ['data', 'infra', 'security'];
+export const SPECIALIST_AXES = ['data', 'infra', 'security', 'firmware'];
 // The peer step (review.peer) runs after them and is its own axis, never a specialist one: nothing in the diff triggers it.
 export const PEER_AXIS = 'peer';
 const ALL_AXES = [...AXES, ...SPECIALIST_AXES, PEER_AXIS];
+// The firmware axis also runs for a C or C++ source or header under the firmware QA profile's firmwareGlobs: most of its checklist
+// (watchdog, esp_err_t, stack sizes, ISR safety) is about code, not the configuration files its own globs name. The QA globs are
+// reused rather than copied so the review and the serial-evidence rule agree on what firmware is; setting the axis to [] turns
+// both triggers off.
+export const FIRMWARE_SOURCE = /\.(c|cc|cpp|cxx|h|hh|hpp|ino)$/i;
 
 export function triggeredAxes({ root, head, specialistAxes = {}, base = baseFor(root) }) {
+	const configured = SPECIALIST_AXES.filter((axis) => (specialistAxes[axis] ?? []).length > 0);
 	let files;
 	try {
 		files = git(root, 'diff', '--name-only', '--no-renames', `${base}...${head ?? 'HEAD'}`)
@@ -1111,9 +1117,13 @@ export function triggeredAxes({ root, head, specialistAxes = {}, base = baseFor(
 			.filter(Boolean);
 	} catch {
 		// the diff cannot be read (the base is not resolvable): every configured axis is required rather than none
-		return SPECIALIST_AXES.filter((axis) => (specialistAxes[axis] ?? []).length > 0);
+		return configured;
 	}
-	return SPECIALIST_AXES.filter((axis) => (specialistAxes[axis] ?? []).map(globToRegExp).some((re) => files.some((f) => re.test(f))));
+	const firmwareSource = configured.includes('firmware') ? firmwareGlobsFor(root).map(globToRegExp) : [];
+	const hit = (axis, f) =>
+		specialistAxes[axis].map(globToRegExp).some((re) => re.test(f)) ||
+		(axis === 'firmware' && FIRMWARE_SOURCE.test(f) && firmwareSource.some((re) => re.test(f)));
+	return configured.filter((axis) => files.some((f) => hit(axis, f)));
 }
 export const SEVERITIES = ['Critical', 'High', 'Medium', 'Low'];
 const reviewDir = (root) => path.join(root, '.dev-factory', 'review');
@@ -2009,14 +2019,14 @@ function cfg() {
 		return {};
 	}
 }
-// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra and security
+// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra, security and firmware
 // steps without a word, so verify refuses instead of passing on the defaults.
 function cfgOrRefuse() {
 	try {
 		return loadConfig();
 	} catch (e) {
 		throw new QaError(
-			`verify cannot read the settings (${e?.message ?? e}), so the data, infra and security steps cannot be known; fix the file and run it again`,
+			`verify cannot read the settings (${e?.message ?? e}), so the data, infra, security and firmware steps cannot be known; fix the file and run it again`,
 		);
 	}
 }

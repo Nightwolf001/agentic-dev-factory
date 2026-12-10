@@ -101,6 +101,16 @@ test('environment overrides keep the base type', () => {
 	assert.equal(get('models.builder', { config, env: {} }), 'sonnet');
 });
 
+test('the firmware review axis is a known specialist axis with shipped globs', () => {
+	const c = load();
+	assert.ok(c.review.specialistAxes.firmware.includes('**/sdkconfig*'));
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.firmware = ['hw/**/*.h'];
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.firmware = 'sdkconfig';
+	assert.ok(validate(c).includes('review.specialistAxes.firmware must be a list of globs'));
+});
+
 test('new blocks are validated', () => {
 	const c = load();
 	c.review.specialistAxes.bogus = ['x'];

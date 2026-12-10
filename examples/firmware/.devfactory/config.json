@@ -20,7 +20,21 @@
 		"wokwi": { "toolchain": "pio", "cliVersion": "0.29.1", "projectDir": "firmware/cyd", "monthlyMinutes": 500 }
 	},
 	"review": {
-		"readFirst": ["AGENTS.md"]
+		"readFirst": ["AGENTS.md"],
+		"specialistAxes": {
+			"firmware": [
+				"**/sdkconfig*",
+				"**/partitions*.csv",
+				"**/Kconfig*",
+				"**/platformio.ini",
+				"**/idf_component.yml",
+				"**/pins*.h",
+				"**/*_pins.h",
+				"**/board*.h",
+				"**/pinmap*.h",
+				"firmware/*/include/hw/*.h"
+			]
+		}
 	},
 	"sandbox": {
 		"enabled": true,

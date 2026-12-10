@@ -259,3 +259,20 @@ test('the documented qemu and wokwi commands pass for the builder; wokwi-cli out
 	denied('qemu-system-xtensa -nographic -machine esp32s3', fw, 'toolchain container');
 	allowed(`${exec} qemu-system-xtensa --version`, fw);
 });
+
+// The firmware review checklist (skills/review/firmware.md) tells the reviewer to read the pinned IDF version and grep the sdkconfig
+// files; both must pass the reviewer's read-only shell, as must recording the axis.
+test('the commands the firmware review checklist gives the reviewer pass its guard', async () => {
+	const { PLUGIN_ROOT } = await import('../scripts/plugin-root.mjs');
+	const reviewer = { role: 'reviewer', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	allowed(`node "${PLUGIN_ROOT}/scripts/config.mjs" get environment.idf.version`, reviewer);
+	allowed('grep -n "CONFIG_SPIRAM\\|CONFIG_ESP_CONSOLE\\|CONFIG_TINYUSB\\|CONFIG_ESP_TASK_WDT" /work/fw/sdkconfig*', reviewer);
+	allowed('cd /work/fw && git diff origin/main...HEAD -- firmware/main/app_main.c', reviewer);
+	allowed(
+		`node "${PLUGIN_ROOT}/bin/qa.mjs" review record --worktree /work/fw --axis firmware --head abc1234 --summary "Checked the watchdog and ISR rules against IDF v5.4.1 on esp32s3" --findings '[]'`,
+		reviewer,
+	);
+	const checklist = fs.readFileSync(new URL('../skills/review/firmware.md', import.meta.url), 'utf8');
+	assert.ok(checklist.includes('scripts/config.mjs" get environment.idf.version'));
+	assert.ok(checklist.includes('grep -n "CONFIG_SPIRAM\\|CONFIG_ESP_CONSOLE\\|CONFIG_TINYUSB\\|CONFIG_ESP_TASK_WDT" <worktree>/sdkconfig*'));
+});
