@@ -773,7 +773,9 @@ test('the tick opens a [WIP] draft for a block only when blocked.publishPartial 
 test('the tick takes the lane from lane.mjs and records it', () => {
 	const tick = read('tick.md');
 	assert.match(tick, /scripts\/lane\.mjs" resolve --worktree <worktree> --text-file <file> --labels-file <labels file> --record/);
-	assert.match(tick, /the task is mobile when `lane` is `device`/);
+	assert.match(tick, /the task is mobile when `lanes` includes `device`/);
+	assert.match(tick, /A `sim` walk runs the `\.fw\.md` cases in the environment's `fw` container, so it adds no `--device`, takes no device lock/);
+	assert.match(tick, /When `lanes` includes `sim` but `environment\.type` is neither `idf` nor `pio`/);
 	assert.match(
 		tick,
 		/with `mobile\.lane` `hints`, the default, it is `device` when a `mobile\.hints` entry appears in the labels or description, as before/,
