@@ -776,6 +776,13 @@ test('the tick takes the lane from lane.mjs and records it', () => {
 	assert.match(tick, /the task is mobile when `lanes` includes `device`/);
 	assert.match(tick, /A `sim` walk runs the `\.fw\.md` cases in the environment's `fw` container, so it adds no `--device`, takes no device lock/);
 	assert.match(tick, /When `lanes` includes `sim` but `environment\.type` is none of `idf`, `pio`, `qemu` and `wokwi`/);
+	// a hil walk is the flasher's: until a flasher stage runs, the task is blocked rather than walked by the builder
+	assert.match(tick, /A `hil` walk needs the board `up` claimed for the worktree \(`boardLock` in env\.json; with no board free `up` exits 75/);
+	assert.match(tick, /reason `hil walk needs the flasher` and `--kind factory`/);
+	assert.match(
+		read('../skills/qa/SKILL.md'),
+		/`hil` means `\.fw\.md` cases on the dev board the environment claimed .* so a builder never walks `hil` itself/,
+	);
 	assert.match(
 		tick,
 		/with `mobile\.lane` `hints`, the default, it is `device` when a `mobile\.hints` entry appears in the labels or description, as before/,

@@ -28,7 +28,7 @@ Cases are scratch work, never committed: the builder writes them in your reposit
 
 ### Firmware cases
 
-The `firmware` profile (runner `pytest-embedded`) is for ESP32 firmware built in the `fw` toolchain container (`environment.type` `idf`, `pio`, `qemu` or `wokwi`). Its case is `<slug>.fw.md`: what to run with pytest-embedded in `fw` (the test path, the target: `linux`, QEMU or Wokwi) and two lists, one item per line, matched as a literal piece of a log line (backticks around an item are taken off):
+The `firmware` profile (runner `pytest-embedded`) is for ESP32 firmware built in the `fw` toolchain container (`environment.type` `idf`, `pio`, `qemu`, `wokwi` or `hil`). Its case is `<slug>.fw.md`: what to run with pytest-embedded in `fw` (the test path, the target: `linux`, QEMU or Wokwi) and two lists, one item per line, matched as a literal piece of a log line (backticks around an item are taken off):
 
 -   `## Expect`: lines the serial log must show, every one of them, in any order. A fw case names at least one; a serial log is refused for a case that names none, since a boot banner alone proves nothing.
 -   `## Fail`: lines it must not show.

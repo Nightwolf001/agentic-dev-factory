@@ -1614,6 +1614,11 @@ const FACTORY_WRITERS = {
 		reads: () => false,
 		what: 'usage-ledger writes the pass ledger and the machine usage snapshot; tick.sh runs it around the pass, a factory run never does',
 	},
+	'boards.mjs': {
+		cli: 'boards',
+		reads: (a) => ['list', 'held', 'free'].includes(a[0]),
+		what: "the hardware bench is the person's: a factory run only reads it (boards list, held, free); a board is registered or removed by a person, and claimed and given back only by e2e-env.sh and cleanup.mjs",
+	},
 	'cloud.mjs': { cli: 'cloud', reads: () => false, what: "the repository's cloud setup is the person's: a factory run does not run cloud init" },
 	'tasks.mjs': {
 		cli: 'tasks',

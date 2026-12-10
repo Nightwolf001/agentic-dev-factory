@@ -122,7 +122,7 @@ test('new blocks are validated', () => {
 	assert.ok(p.some((x) => /specialistAxes\.bogus/.test(x)));
 	assert.ok(p.includes('debug.maxDebugRounds must be a non-negative integer'));
 	assert.ok(p.some((x) => /invalid pattern/.test(x)));
-	assert.ok(p.includes('environment.type must be none, compose, idf, pio, qemu or wokwi'));
+	assert.ok(p.includes('environment.type must be none, compose, idf, pio, qemu, wokwi or hil'));
 	assert.ok(p.includes('missing environments.dev'));
 });
 
@@ -180,6 +180,45 @@ test('a pio environment needs its own image, pinned by a tag that is not latest 
 
 // qemu and wokwi are toolchain containers too: qemu runs on the idf image for one of the chips Espressif's QEMU emulates, wokwi on the
 // idf or pio one with a pinned wokwi-cli. Their keys are checked whether or not the type is in use.
+test('a hil environment needs the chip its boards are; a board label and the toolchain are checked whether or not the type is in use', () => {
+	const fw = (environment) => {
+		const c = load();
+		c.environment = { ...c.environment, ...environment, hil: { ...c.environment.hil, ...environment.hil } };
+		return validate(c);
+	};
+	assert.deepEqual(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3' } }), []);
+	assert.deepEqual(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32c6', board: 'dfr1154' } }), []);
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' } }).some((x) =>
+			/environment\.hil\.chip must be one of esp32, .*: it is required when environment\.type is hil/.test(x),
+		),
+	);
+	assert.ok(fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp8266' } }).some((x) => /environment\.hil\.chip must be one of/.test(x)));
+	assert.ok(
+		fw({ type: 'none', hil: { chip: 'ESP32' } }).some((x) => /environment\.hil\.chip/.test(x)),
+		'set but malformed',
+	);
+	assert.deepEqual(fw({ type: 'none' }), [], 'the shipped hil defaults are valid while unused');
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32', board: 'Bad Label' } }).some((x) =>
+			/environment\.hil\.board must be/.test(x),
+		),
+	);
+	assert.ok(fw({ type: 'none', hil: { toolchain: 'arduino' } }).some((x) => /environment\.hil\.toolchain must be idf or pio/.test(x)));
+	assert.ok(
+		fw({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32', toolchain: 'arduino' } }).some((x) =>
+			/environment\.hil\.toolchain must be idf or pio/.test(x),
+		),
+	);
+	assert.equal(firmwareToolchain({ environment: { type: 'hil' } }), 'idf');
+	assert.equal(firmwareToolchain({ environment: { type: 'hil', hil: { toolchain: 'pio' } } }), 'pio');
+	assert.equal(firmwareImage({ environment: { type: 'hil', idf: { version: 'v5.4.1' } } }).image, 'espressif/idf:v5.4.1');
+	assert.equal(
+		firmwareImage({ environment: { type: 'hil', hil: { toolchain: 'pio' }, pio: { image: 'example/platformio:6.1.16' } } }).image,
+		'example/platformio:6.1.16',
+	);
+});
+
 test('a qemu environment needs an idf pin and a chip QEMU emulates; a wokwi one a pinned CLI, a toolchain and a folder inside the repository', () => {
 	const fw = (environment) => {
 		const c = load();

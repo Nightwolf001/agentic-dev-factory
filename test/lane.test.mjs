@@ -217,7 +217,7 @@ test('firmware plus the mobile app is sim then device; in hints mode the device 
 	]);
 	assert.deepEqual(classifyLane({ text: 'Pair over BLE', files: ['firmware/main/ble.c', 'apps/mobile/a.tsx'], cfg: hints }).lanes, ['sim', 'web']);
 	// the order is fixed whatever order the walks were found in
-	assert.deepEqual(LANE_ORDER, ['sim', 'device', 'web']);
+	assert.deepEqual(LANE_ORDER, ['hil', 'sim', 'device', 'web']);
 });
 
 test('a firmware README counts as firmware, as qa.mjs counts it; documentation and tests elsewhere add no second walk', () => {
@@ -257,6 +257,25 @@ test('an idf or pio environment is always sim and nothing else', () => {
 			reason: `environment.type ${type} is a firmware toolchain, the only environment this repository starts`,
 			lanes: ['sim'],
 		});
+	}
+});
+
+test('a hil environment is always the hil lane and nothing else; a firmware change elsewhere is sim, never hil', () => {
+	const cfg = { ...classify, environment: { ...classify.environment, type: 'hil', hil: { chip: 'esp32s3' } } };
+	for (const input of [
+		{ text: 'Fix the boot loop', files: ['firmware/main/app.c'] },
+		{ text: 'The mobile app', files: ['web/src/a.tsx', 'apps/mobile/a.tsx'], cases: [playwright] },
+		{ text: 'x', cases: [fwCase] },
+	])
+		assert.deepEqual(classifyLane({ ...input, cfg }), {
+			lane: 'hil',
+			reason: 'environment.type hil runs the firmware on a dev board of the bench, the only environment this repository starts',
+			lanes: ['hil'],
+		});
+	for (const type of ['idf', 'qemu', 'wokwi', 'compose', 'none']) {
+		const other = { ...classify, environment: { ...classify.environment, type } };
+		assert.notDeepEqual(classifyLane({ text: 'x', files: ['firmware/main/app.c'], cfg: other }).lanes, ['hil'], type);
+		assert.equal(classifyLane({ text: 'x', files: ['firmware/main/app.c'], cfg: other }).lane, 'sim', type);
 	}
 });
 

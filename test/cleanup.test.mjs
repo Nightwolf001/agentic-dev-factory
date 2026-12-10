@@ -22,6 +22,7 @@ import {
 	restore,
 	stopProcess,
 } from '../scripts/cleanup.mjs';
+import { claim } from '../scripts/boards.mjs';
 import { load, merge, validate } from '../scripts/config.mjs';
 import { takeoverOn } from '../scripts/takeover.mjs';
 
@@ -314,6 +315,48 @@ test("a firmware run's own processes are stopped before its stack goes down; ano
 	const d = await cleanup({ worktree: wt, dryRun: true, run: dry.run, stop: dry.stop, state: tmp(), cfg: load() });
 	assert.deepEqual(dry.stopped, []);
 	assert.ok(d.done.filter((x) => x.what === 'firmware run stop').every((x) => x.result === 'would run'));
+});
+
+// A hil run holds a board of the bench: the serial monitors on that board's port go first (only the ones naming it), then the lock.
+test("a hil run's serial monitors on its board's port are stopped and its board lock given back; another board's stay", async () => {
+	const state = tmp();
+	const wt = fs.realpathSync(tmp());
+	const other = fs.realpathSync(tmp());
+	const file = path.join(state, 'boards.json');
+	const dir = path.join(state, 'boards');
+	const b = (id) => ({ id, chip: 'esp32s3', usbSerial: `SN-${id}`, neverProvisioned: true });
+	fs.writeFileSync(file, JSON.stringify({ boards: [b('a'), b('b')] }));
+	const resolve = (s) => (s === 'SN-a' ? '/dev/cu.usbmodem1101' : '/dev/cu.usbmodem11');
+	assert.equal(claim({ worktree: wt, key: 'FW-1', pid: process.pid, file, dir, resolve }).board.id, 'a');
+	assert.equal(claim({ worktree: other, key: 'FW-2', pid: process.pid, file, dir, resolve }).board.id, 'b');
+	// the run's env.json names the other board: it is not believed
+	fs.mkdirSync(path.join(wt, '.dev-factory'));
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'env.json'), JSON.stringify({ type: 'hil', boardLock: { id: 'b', port: '/dev/cu.usbmodem11' } }));
+	const ps = [
+		{ pid: 701, ppid: 1, command: 'python /opt/esp/idf/tools/idf.py -p /dev/cu.usbmodem1101 monitor' },
+		{ pid: 702, ppid: 1, command: 'pio device monitor --port /dev/cu.usbmodem1101 -b 115200' },
+		{ pid: 703, ppid: 1, command: 'python3 -m serial.tools.miniterm /dev/tty.usbmodem1101 115200' },
+		{ pid: 704, ppid: 1, command: 'screen /dev/cu.usbmodem1101 115200' },
+		{ pid: 705, ppid: 1, command: 'esptool.py --port /dev/cu.usbmodem1101 read_mac' },
+		{ pid: 801, ppid: 1, command: 'pio device monitor --port /dev/cu.usbmodem11' },
+		{ pid: 802, ppid: 1, command: 'screen -S work' },
+		{ pid: 803, ppid: 1, command: 'cat /dev/cu.usbmodem1101' },
+	];
+	const dry = machine({ ps });
+	const d = await cleanup({ worktree: wt, dryRun: true, run: dry.run, stop: dry.stop, state, cfg: load() });
+	assert.deepEqual(dry.stopped, []);
+	assert.equal(d.done.filter((x) => x.what === 'serial monitor stop' && x.result === 'would run').length, 5);
+	assert.ok(fs.existsSync(path.join(dir, 'a.lock')), 'a dry run keeps the lock');
+	const m = machine({ ps });
+	const r = await cleanup({ worktree: wt, run: m.run, stop: m.stop, state, cfg: load() });
+	assert.deepEqual(m.stopped.sort(), [701, 702, 703, 704, 705]);
+	assert.deepEqual(
+		r.done.find((x) => x.what === 'board lock released'),
+		{ what: 'board lock released', target: 'a (/dev/cu.usbmodem1101)', result: 'released' },
+	);
+	assert.equal(fs.existsSync(path.join(dir, 'a.lock')), false);
+	assert.ok(fs.existsSync(path.join(dir, 'b.lock')), "another run's board stays held");
+	assert.ok(!m.calls.some((c) => c[0] === 'kill' && c[1] !== '-0'), 'only through the injected stop');
 });
 
 test('the ports lock goes when its owner is gone, stays while the owner runs, goes with takeover', async () => {

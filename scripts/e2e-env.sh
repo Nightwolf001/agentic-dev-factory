@@ -12,6 +12,11 @@
 #   type wokwi     the idf (or environment.wokwi.toolchain pio) container, plus wokwi-cli at environment.wokwi.cliVersion (downloaded
 #                  into the container by up). The token stays out of the container: scripts/wokwi-run.mjs passes it to the one
 #                  run it starts and logs that run's minutes; verify checks the CLI answers and that the token is there to pass
+#   type hil       the idf (or environment.hil.toolchain pio) container, plus a dev board of the bench (scripts/boards.mjs): up
+#                  claims a free registered board matching environment.hil.chip (and environment.hil.board, a label or id) that
+#                  is plugged in, under its machine-wide lock, and records it in env.json as boardLock {id, chip, port, usbSerial};
+#                  no board free is exit 75, like the other caps. down (and scripts/cleanup.mjs) gives the board back; verify
+#                  checks the lock folder still names this worktree. Flashing it is the flasher role's alone (firmware-guard.mjs)
 #
 #   e2e-env.sh up     [--worktree DIR] --key KEY [--ports canonical|direct|none] [--device]   start and verify
 #   e2e-env.sh verify [--worktree DIR]                        re-check the environment contract
@@ -65,10 +70,10 @@ fi
 cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }
 ENV_TYPE="$(cfg type)"; ENV_TYPE="${ENV_TYPE:-none}"
 # a firmware toolchain environment: its one service is always fw, and it serves nothing a ping could reach
-FW=""; case "$ENV_TYPE" in idf|pio|qemu|wokwi) FW="$ENV_TYPE" ;; esac
-# what it builds with: idf or pio (qemu is ESP-IDF's own support, so idf; wokwi is environment.wokwi.toolchain, idf by default)
+FW=""; case "$ENV_TYPE" in idf|pio|qemu|wokwi|hil) FW="$ENV_TYPE" ;; esac
+# what it builds with: idf or pio (qemu is ESP-IDF's own support, so idf; wokwi and hil are environment.<type>.toolchain, idf by default)
 FW_TOOL=""
-case "$FW" in idf|qemu) FW_TOOL=idf ;; pio) FW_TOOL=pio ;; wokwi) FW_TOOL="$(cfg wokwi.toolchain)"; FW_TOOL="${FW_TOOL:-idf}" ;; esac
+case "$FW" in idf|qemu) FW_TOOL=idf ;; pio) FW_TOOL=pio ;; wokwi|hil) FW_TOOL="$(cfg "$FW.toolchain")"; FW_TOOL="${FW_TOOL:-idf}" ;; esac
 COMPOSE_REL="$(cfg composeFile)"; COMPOSE_REL="${COMPOSE_REL:-.devcontainer/docker-compose.yml}"
 SERVICE="$(cfg service)"; SERVICE="${SERVICE:-app}"
 [ -n "$FW" ] && SERVICE=fw
@@ -281,6 +286,32 @@ if [ "$FW" = qemu ]; then
   case "$QEMU_TARGET" in esp32c3) QEMU_ARCH=riscv32 ;; *) QEMU_ARCH=xtensa ;; esac
 fi
 WOKWI_CLI_VERSION=""; [ "$FW" = wokwi ] && { WOKWI_CLI_VERSION="$(cfg wokwi.cliVersion)"; WOKWI_CLI_VERSION="${WOKWI_CLI_VERSION#v}"; }
+HIL_CHIP=""; HIL_BOARD=""; [ "$FW" = hil ] && { HIL_CHIP="$(cfg hil.chip)"; HIL_BOARD="$(cfg hil.board)"; }
+
+# The board of a hil environment (scripts/boards.mjs). hil_claim: a free registered board matching environment.hil.chip and
+# environment.hil.board, lent to this repository, plugged in, locked for this worktree (one it holds already comes first, so a
+# resumed task keeps its board); BOARD_JSON is what boards.mjs printed. 75 when none is free, 1 when none is registered that matches.
+# The repository's name is its main checkout's folder name, which a board's `projects` list names.
+BOARD_JSON=""
+hil_project() { local common; common="$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0; basename "$(dirname "$common")"; }
+hil_claim() {
+  local rc
+  BOARD_JSON="$(node "$SELF_DIR/boards.mjs" claim --worktree "$WORKTREE" --key "$KEY" --chip "$HIL_CHIP" --board "$HIL_BOARD" --project "$(hil_project)")"; rc=$?
+  [ "$rc" = 0 ] && return 0
+  local why; why="$(printf '%s' "$BOARD_JSON" | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).reason||""))}catch(e){}')"
+  [ "$rc" = 75 ] && refuse "${why:-no free board}"
+  die "${why:-could not claim a board (boards.mjs exit $rc)}"
+}
+# record_board: the claimed board, added to env.json as boardLock. A record for the run to read; the guard and cleanup read the lock.
+record_board() {
+  ENV_JSON="$ENV_JSON" node -e '
+    const f = process.env.ENV_JSON, b = JSON.parse(process.argv[1]);
+    const j = JSON.parse(require("fs").readFileSync(f, "utf8"));
+    j.boardLock = { id: b.id, chip: b.chip, role: b.role, port: b.port, usbSerial: b.usbSerial, lock: b.lock };
+    require("fs").writeFileSync(f, JSON.stringify(j, null, 2));' "$BOARD_JSON"
+}
+# hil_release: every board this worktree holds goes back (down, and a failed up's teardown)
+hil_release() { node "$SELF_DIR/boards.mjs" release --worktree "$WORKTREE" >/dev/null 2>&1 || true; }
 
 # The emulator or simulator added to the toolchain container, once per start (the container's own filesystem: down removes it, and
 # nothing lands in this machine's ~/.espressif or ~/.wokwi). qemu: idf_tools.py installs qemu-<arch> into the image's IDF_TOOLS_PATH
@@ -535,6 +566,11 @@ do_verify() {
     local fw_problems; fw_problems="$(fw_check "$project")"
     [ -n "$fw_problems" ] && add "$fw_problems"
   fi
+  # the board is read from the lock folder, which the run cannot write, never from env.json's boardLock, which it can
+  if [ "$FW" = hil ]; then
+    local held; held="$(node "$SELF_DIR/boards.mjs" held --worktree "$WORKTREE" --any-owner 2>/dev/null)"
+    case "$held" in *'"id"'*) ;; *) add "this worktree holds no board of the bench (its lock is gone, or another run took it over): run up again to claim one" ;; esac
+  fi
   # the direct address is worked out again from the settings, never read back from env.json, which the run can write
   if [ "$(env_get mode)" = direct ] || [ "$(env_get ports)" = direct ]; then
     local addr code ip
@@ -697,8 +733,9 @@ do_up() {
   if [ -n "$FW" ]; then
     FW_IMAGE="$(node "$SELF_DIR/config.mjs" firmware-image 2>&1)" || die "${FW_IMAGE#config: }"
     # what the emulator or simulator needs before anything starts (config.mjs validate says the same)
-    case "$FW:$QEMU_TARGET" in qemu:esp32|qemu:esp32s3|qemu:esp32c3|idf:*|pio:*|wokwi:*) ;; *) die "environment.qemu.target must be esp32, esp32s3 or esp32c3 (the chips Espressif's QEMU emulates)" ;; esac
+    case "$FW:$QEMU_TARGET" in qemu:esp32|qemu:esp32s3|qemu:esp32c3|idf:*|pio:*|wokwi:*|hil:*) ;; *) die "environment.qemu.target must be esp32, esp32s3 or esp32c3 (the chips Espressif's QEMU emulates)" ;; esac
     if [ "$FW" = wokwi ] && ! printf '%s' "$WOKWI_CLI_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then die "environment.wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest)"; fi
+    [ "$FW" = hil ] && [ -z "$HIL_CHIP" ] && die "environment.hil.chip is required when environment.type is hil: the chip the firmware is built for, so no board of another chip is claimed"
   else
     [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
   fi
@@ -732,6 +769,7 @@ do_up() {
   fi
   if [ "$recorded" = "$project" ] && ( UP_RUNNING=0; do_verify ) >/dev/null 2>&1; then
     STEP="mobile lane"
+    if [ "$FW" = hil ]; then STEP=board; hil_claim; record_board; fi
     mark_live "$project"
     case "$(env_get mode)" in
       device|canonical) [ "$(env_get ports)" = direct ] || { mkdir -p "$PORTS_DIR/ports.lock"; echo "${DF_OWNER_PID:-$PPID}" > "$PORTS_DIR/ports.lock/owner"; } ;;
@@ -764,6 +802,8 @@ do_up() {
   fi
 
   local web=""
+  # a board before anything starts: with none free the start is refused (75) and nothing is left to take down
+  if [ "$FW" = hil ]; then STEP=board; hil_claim; log "claimed board $(printf '%s' "$BOARD_JSON" | node -e 'const b=JSON.parse(require("fs").readFileSync(0,"utf8"));process.stdout.write(b.id+" ("+b.chip+", "+b.port+")")')"; fi
   if [ -n "$FW" ]; then
     write_fw_compose
     # the command a builder runs a build or a host test with, as the skill and the guard's refusal name it
@@ -771,6 +811,7 @@ do_up() {
       mode="$(want_mode)" ports="$PORTS" webBaseUrl="" type="$FW" toolchain="$FW_TOOL" image="$FW_IMAGE" service=fw \
       ${QEMU_TARGET:+qemuTarget="$QEMU_TARGET"} ${WOKWI_CLI_VERSION:+wokwiCli="$WOKWI_CLI_VERSION"} \
       exec="docker compose -f $(printf '%q' "$COMPOSE_FILE") -p $project exec -T${SERVICE_USER:+ -u $(printf '%q' "$SERVICE_USER")} fw${FW_ENTRY:+ $FW_ENTRY}"
+    [ "$FW" = hil ] && record_board
   else
     write_override "$direct"
     case "$PORTS" in canonical) web="$WEB_BASE_URL" ;; direct) web="$direct" ;; esac
@@ -861,6 +902,7 @@ do_down_quiet() {
   compose "$project" down -v --remove-orphans >/dev/null 2>&1 || \
     docker ps -aq --filter "label=com.docker.compose.project=$project" | xargs -r docker rm -f >/dev/null 2>&1
   forget_live "$project"
+  { [ "$FW" = hil ] || [ -n "$(env_get_path boardLock.id)" ]; } && hil_release
   case "$(env_get mode)" in
     canonical|device)
       [ "$(env_get ports)" != direct ] && [ -d "$PORTS_DIR/ports.lock" ] && [ "$(cat "$PORTS_DIR/ports.lock/owner" 2>/dev/null)" = "${DF_OWNER_PID:-$PPID}" ] && rm -rf "$PORTS_DIR/ports.lock" ;;

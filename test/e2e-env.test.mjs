@@ -1742,3 +1742,97 @@ test('wokwi: up installs the pinned wokwi-cli into fw as root, keeps the token o
 	assert.match(envJson(pio).exec, / exec -T fw$/);
 	assert.match(pio.log(), /exec -T fw pio --version/);
 });
+
+// A hil stack claims a board of the bench before anything starts. The board is found by its serial through ioreg (macOS), which a
+// fake on the PATH answers: one ESP32-S3 plugged in on /dev/cu.usbmodem1101.
+const IOREG_ONE = `+-o USB JTAG/serial debug unit@01100000  <class IOUSBHostDevice>
+    {
+      "USB Serial Number" = "F4:12:FA:00:11:22"
+    }
+    +-o IOSerialBSDClient  <class IOSerialBSDClient>
+        {
+          "IOCalloutDevice" = "/dev/cu.usbmodem1101"
+        }
+`;
+function hilBench(f, boards) {
+	fs.writeFileSync(path.join(f.state, 'boards.json'), JSON.stringify({ boards }));
+	fs.writeFileSync(path.join(f.base, 'ioreg.out'), IOREG_ONE);
+	fs.writeFileSync(path.join(f.base, 'bin/ioreg'), `#!/bin/bash\ncat "${f.base}/ioreg.out"\n`, { mode: 0o755 });
+}
+const S3 = { id: 'cyd-1', chip: 'esp32s3', usbSerial: 'F4:12:FA:00:11:22', role: 'cyd', neverProvisioned: true };
+
+test(
+	'hil: up claims the plugged-in board of the chip under its lock and records it; a second worktree is refused 75; down gives it back',
+	{ skip: process.platform !== 'darwin' && 'the board is found through ioreg on macOS' },
+	() => {
+		const hil = { type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3', board: 'cyd' } };
+		const f = firmware(hil);
+		hilBench(f, [S3, { ...S3, id: 'c3-1', chip: 'esp32c3', usbSerial: 'C3SERIAL' }]);
+		const r = f.run('up', '--key', 'FW-21');
+		assert.equal(r.status, 0, r.stderr);
+		assert.match(r.stderr, /claimed board cyd-1 \(esp32s3, \/dev\/cu\.usbmodem1101\)/);
+		const env = envJson(f);
+		assert.equal(env.type, 'hil');
+		assert.equal(env.toolchain, 'idf');
+		assert.deepEqual(
+			{ ...env.boardLock, lock: undefined },
+			{ id: 'cyd-1', chip: 'esp32s3', role: 'cyd', port: '/dev/cu.usbmodem1101', usbSerial: 'F4:12:FA:00:11:22', lock: undefined },
+		);
+		const owner = JSON.parse(fs.readFileSync(path.join(f.state, 'boards', 'cyd-1.lock', 'owner.json'), 'utf8'));
+		assert.equal(owner.worktree, fs.realpathSync(f.worktree));
+		assert.equal(owner.key, 'FW-21');
+		assert.equal(owner.pid, process.pid);
+		assert.equal(f.run('verify').status, 0);
+
+		// another worktree on the same machine folder finds the one board held: 75, nothing started
+		const g = firmware(hil);
+		const env2 = {
+			...process.env,
+			PATH: `${g.base}/bin:${f.base}/bin:${process.env.PATH}`,
+			DF_STATE_DIR: f.state,
+			DF_OWNER_PID: String(process.pid),
+		};
+		const second = spawnSync('bash', [SCRIPT, 'up', '--key', 'FW-22'], { env: env2, encoding: 'utf8', cwd: g.worktree });
+		assert.equal(second.status, 75, second.stderr);
+		assert.match(second.stderr, /no free board for chip esp32s3 and board cyd: 1 held by other runs/);
+		assert.doesNotMatch(g.log(), / up -d/, 'nothing started');
+
+		// the lock gone (another run took it over): verify says so
+		fs.renameSync(path.join(f.state, 'boards', 'cyd-1.lock'), path.join(f.base, 'aside'));
+		const v = f.run('verify');
+		assert.equal(v.status, 1);
+		assert.match(v.stderr, /holds no board of the bench/);
+		fs.renameSync(path.join(f.base, 'aside'), path.join(f.state, 'boards', 'cyd-1.lock'));
+
+		assert.equal(f.run('down').status, 0);
+		assert.ok(!fs.existsSync(path.join(f.state, 'boards', 'cyd-1.lock')), 'down gives the board back');
+		const third = spawnSync('bash', [SCRIPT, 'up', '--key', 'FW-22'], { env: env2, encoding: 'utf8', cwd: g.worktree });
+		assert.equal(third.status, 0, third.stderr);
+	},
+);
+
+test(
+	'hil: no matching board registered fails naming boards add; a missing chip fails before anything; a failed start gives the board back',
+	{ skip: process.platform !== 'darwin' && 'the board is found through ioreg on macOS' },
+	() => {
+		const f = firmware({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32c6' } });
+		hilBench(f, [S3]);
+		const r = f.run('up', '--key', 'FW-23');
+		assert.equal(r.status, 1);
+		assert.match(r.stderr, /no registered board matches chip esp32c6.*dev-factory boards add/);
+		assert.equal(JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-failure.json'), 'utf8')).step, 'board');
+
+		const nochip = firmware({ type: 'hil', idf: { version: 'v5.4.1' } });
+		hilBench(nochip, [S3]);
+		const n = nochip.run('up', '--key', 'FW-24');
+		assert.equal(n.status, 1);
+		assert.match(n.stderr, /environment\.hil\.chip is required/);
+		assert.equal(nochip.log(), '', 'docker was never called');
+
+		// the toolchain does not answer: the start fails and the teardown gives the board back
+		const bad = firmware({ type: 'hil', idf: { version: 'v5.4.1' }, hil: { chip: 'esp32s3' } }, { version: 'ESP-IDF v5.3.2' });
+		hilBench(bad, [S3]);
+		assert.equal(bad.run('up', '--key', 'FW-25').status, 1);
+		assert.ok(!fs.existsSync(path.join(bad.state, 'boards', 'cyd-1.lock')));
+	},
+);

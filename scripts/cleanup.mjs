@@ -12,7 +12,8 @@
 //                                         <state>/takeover-stopped.json; processes cannot be restarted and are only listed
 //
 // Default scope (always): the compose project and Metro of the worktree (through e2e-env.sh and mobile-env.sh), the firmware runs
-//   of the worktree on this machine (the Wokwi runner, exec clients of its fw container, a QEMU or wokwi-cli naming it), a simulator
+//   of the worktree on this machine (the Wokwi runner, exec clients of its fw container, a QEMU or wokwi-cli naming it), the board of
+//   the bench it holds (the serial monitors on that board's port are stopped, then its lock is given back), a simulator
 //   the factory booted, stale locks (the ports lock, and the walk lock of scripts/walk-lock.mjs when its owner is gone or the
 //   worktree's run.json key holds it) and orphaned stacks. Nothing here belongs to anyone else.
 // Takeover scope: the above, plus
@@ -33,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
+import { heldBoard, locksDir, release as releaseBoards } from './boards.mjs';
 import { aliveVia, clearStale, staleness, startOf, walkLockDir } from './walk-lock.mjs';
 import { backupDiff, worktreeRoot } from './worktree.mjs';
 import { liveWorktrees } from './run-context.mjs';
@@ -45,6 +47,25 @@ export const PROTECTED_PROGRAM =
 export const DOCKER_NAMES = /docker|com\.docker|vpnkit|OrbStack|colima|lima|rancher/i;
 const PLAYWRIGHT_BROWSER = /playwright_chromiumdev_profile|ms-playwright\/|playwright-mcp-profile|mcp-chrome-/;
 const PLAYWRIGHT_SERVER = /@playwright\/mcp|playwright-mcp\/cli|playwright.*\bmcp\b/;
+// A serial monitor or flasher of a board: ESP-IDF's and PlatformIO's monitors, pyserial's miniterm (or any pyserial program), screen,
+// picocom, minicom, tio, cu and esptool. Only one that also names the board's port is the run's (portPattern).
+export const SERIAL_MONITOR =
+	/\bidf(\.py)?\b.*\bmonitor\b|\b(pio|platformio)\b.*\bdevice\s+monitor\b|miniterm|serial\.tools|pyserial|(^|\/)(screen|picocom|minicom|tio|cu)\s|\besptool(\.py)?\b/;
+// The names a board's port goes by: as recorded, its /dev/tty.* twin on macOS, and the device a /dev/serial/by-id link points at.
+export function portNames(port, realpath = fs.realpathSync) {
+	if (typeof port !== 'string' || !port.startsWith('/dev/')) return [];
+	const names = new Set([port]);
+	if (port.startsWith('/dev/cu.')) names.add(`/dev/tty.${port.slice(8)}`);
+	try {
+		names.add(realpath(port));
+	} catch {
+		/* unplugged, or not a link */
+	}
+	return [...names];
+}
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// A command line naming one of the port's names as a whole word (/dev/cu.usbmodem11 is not /dev/cu.usbmodem1101).
+export const portPattern = (names) => (names.length ? new RegExp(`(${names.map(escapeRe).join('|')})(?![\\w.-])`) : null);
 const MAESTRO_PROCESS = /maestro(-driver|\.cli|\.android|\.ios)|dev\.mobile\.maestro|maestro[^ ]* (test|studio|record)\b|maestro-driver-ios/i;
 
 // adb from the PATH, else from the Android SDK
@@ -276,6 +297,27 @@ export async function cleanup({
 				result: dryRun ? 'would run' : await stop(p.pid, { run, wait: 2000 }),
 			});
 		}
+	}
+	// a hil run's board: the serial monitors on its port, then the lock. Both come from the lock folder, which the run cannot write;
+	// env.json's boardLock is the run's own record and could name another run's port. screen is a monitor here, not the terminal
+	// the PROTECTED_PROGRAM rule keeps, since it names the board's port; this session and its parents still stay.
+	if (worktree) {
+		const dir = locksDir({ ...env, DF_STATE_DIR: state });
+		const held = heldBoard({ worktree, dir, anyOwner: true });
+		const names = portPattern(portNames(held?.port));
+		if (names)
+			for (const p of procs.filter((q) => SERIAL_MONITOR.test(q.command) && names.test(q.command))) {
+				if (keep.has(p.pid) || p.pid <= 1 || /(^|\/)claude$/i.test(p.command.split(' ')[0])) continue;
+				done.push({
+					what: 'serial monitor stop',
+					target: `pid ${p.pid} ${p.command.slice(0, 60)}`,
+					result: dryRun ? 'would run' : await stop(p.pid, { run, wait: 2000 }),
+				});
+			}
+		if (held)
+			act('board lock released', `${held.id} (${held.port ?? 'no port'})`, () =>
+				releaseBoards({ worktree, dir }).length ? 'released' : 'already released',
+			);
 	}
 	if (worktree && recorded.project)
 		act('compose project down', recorded.project, () =>

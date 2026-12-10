@@ -21,6 +21,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CHIPS as BOARD_CHIPS } from './boards.mjs';
 import { isMain } from './is-main.mjs';
 import { PROJECT_FILES, ensureProjectDir, projectRoot } from './project-dir.mjs';
 import { isPrivateAddress } from './probe-lib.mjs';
@@ -605,19 +606,20 @@ const nonEmptyNames = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => 
 // The environment types whose one service is a pinned toolchain container (e2e-env.sh writes its compose file): builds and host
 // tests run there, so they never depend on a tool install or an export script of the person whose machine runs the pass. qemu and
 // wokwi are toolchain containers too, with an emulator (Espressif's QEMU) or the Wokwi simulator's CLI added: the firmware is built
-// in the same container it is then run in.
-export const FIRMWARE_TYPES = ['idf', 'pio', 'qemu', 'wokwi'];
+// in the same container it is then run in. hil is the toolchain container plus a dev board of the bench (scripts/boards.mjs), claimed
+// under its machine-wide lock for the task.
+export const FIRMWARE_TYPES = ['idf', 'pio', 'qemu', 'wokwi', 'hil'];
 // The chips Espressif's QEMU emulates, and the QEMU each runs on (the C3 is a RISC-V core, the others Xtensa).
 export const QEMU_TARGETS = { esp32: 'xtensa', esp32s3: 'xtensa', esp32c3: 'riscv32' };
 // A wokwi-cli release as its GitHub tags name them (v0.29.1 or 0.29.1): the CLI is downloaded at that version, never the latest.
 export const WOKWI_CLI_VERSION = /^v?\d+\.\d+\.\d+$/;
 // The toolchain a firmware environment builds with: idf or pio. qemu runs ESP-IDF's own QEMU support, so it is always idf; wokwi
-// simulates whatever was built, so it is environment.wokwi.toolchain (idf by default).
+// simulates whatever was built and hil runs it on a board, so each is environment.<type>.toolchain (idf by default).
 export function firmwareToolchain(config) {
 	const type = dig(config, 'environment.type');
 	if (type === 'idf' || type === 'qemu') return 'idf';
 	if (type === 'pio') return 'pio';
-	if (type === 'wokwi') return dig(config, 'environment.wokwi.toolchain') ?? 'idf';
+	if (type === 'wokwi' || type === 'hil') return dig(config, `environment.${type}.toolchain`) ?? 'idf';
 	return null;
 }
 // An ESP-IDF release as Espressif tags its images: v5.4.1, 5.4.1 or v6.0. A branch name or `latest` would move under the build.
@@ -663,7 +665,7 @@ export function firmwareImage(config) {
 			};
 		return { image: own };
 	}
-	if (type != null) return { problem: 'environment.wokwi.toolchain must be idf or pio' };
+	if (type != null) return { problem: `environment.${dig(config, 'environment.type')}.toolchain must be idf or pio` };
 	return { problem: `environment.type ${dig(config, 'environment.type') ?? 'none'} has no toolchain image` };
 }
 
@@ -809,7 +811,7 @@ export function validate(config, { env = process.env } = {}) {
 	if (preCommit != null && (typeof preCommit !== 'string' || !preCommit)) problems.push('environment.preCommit must be a command or null');
 	const type = dig(config, 'environment.type');
 	if (type !== undefined && !['none', 'compose', ...FIRMWARE_TYPES].includes(type))
-		problems.push('environment.type must be none, compose, idf, pio, qemu or wokwi');
+		problems.push('environment.type must be none, compose, idf, pio, qemu, wokwi or hil');
 	if (FIRMWARE_TYPES.includes(type)) {
 		const fw = firmwareImage(config);
 		if (fw.problem) problems.push(fw.problem);
@@ -823,6 +825,18 @@ export function validate(config, { env = process.env } = {}) {
 	const wokwiTool = dig(config, 'environment.wokwi.toolchain');
 	// with type wokwi, firmwareImage above has said so already
 	if (type !== 'wokwi' && wokwiTool != null && !['idf', 'pio'].includes(wokwiTool)) problems.push('environment.wokwi.toolchain must be idf or pio');
+	const hilTool = dig(config, 'environment.hil.toolchain');
+	if (type !== 'hil' && hilTool != null && !['idf', 'pio'].includes(hilTool)) problems.push('environment.hil.toolchain must be idf or pio');
+	const hilChip = dig(config, 'environment.hil.chip');
+	if ((type === 'hil' || hilChip != null) && !BOARD_CHIPS.includes(hilChip))
+		problems.push(
+			`environment.hil.chip must be one of ${BOARD_CHIPS.join(', ')} (the chip the firmware is built for, so no board of another chip is claimed)${type === 'hil' ? ': it is required when environment.type is hil' : ''}`,
+		);
+	const hilBoard = dig(config, 'environment.hil.board');
+	if (hilBoard != null && !(typeof hilBoard === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(hilBoard)))
+		problems.push(
+			'environment.hil.board must be the label (role) or id of a registered board: lower-case letters, digits, - and _, or null for any board of the chip',
+		);
 	const cliVersion = dig(config, 'environment.wokwi.cliVersion');
 	if ((type === 'wokwi' || cliVersion != null) && !(typeof cliVersion === 'string' && WOKWI_CLI_VERSION.test(cliVersion)))
 		problems.push(

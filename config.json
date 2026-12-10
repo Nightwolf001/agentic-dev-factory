@@ -196,6 +196,11 @@
 			"cliVersion": "0.29.1",
 			"projectDir": ".",
 			"monthlyMinutes": 50
+		},
+		"hil": {
+			"toolchain": "idf",
+			"chip": null,
+			"board": null
 		}
 	},
 	"scheduler": {

@@ -1,14 +1,17 @@
-// Which walk a task needs: in the browser (web), on a simulator or emulator (device), or of its firmware in the toolchain
-// container (sim), with the reason, so the environment step, QA and the run record agree on it.
+// Which walk a task needs: in the browser (web), on a simulator or emulator (device), of its firmware in the toolchain container
+// (sim), or of its firmware on a dev board of the bench (hil), with the reason, so the environment step, QA and the run record agree
+// on it.
 //
 //   lane.mjs resolve --worktree W --text-file F [--labels-file L] [--record]
-//        prints {"lane": "sim"|"device"|"web", "reason": "...", "lanes": [...]}. `lanes` is every walk the task needs, in
+//        prints {"lane": "hil"|"sim"|"device"|"web", "reason": "...", "lanes": [...]}. `lanes` is every walk the task needs, in
 //        LANE_ORDER, and `lane` is its first. With --record, lane, laneReason and lanes go into the worktree's run.json.
 //
 // Firmware comes first, in either mobile.lane mode, because it is read from files and cases alone and says nothing for a
 // repository without firmware:
 //   -  a firmware environment.type (idf, pio, qemu, wokwi): always sim and nothing else. The toolchain container is the only environment such a
-//      repository starts, so there is no browser or device to walk.
+//      repository starts, so there is no browser or device to walk. environment.type hil: always hil and nothing else, the same
+//      container with a board of the bench claimed for the task; a firmware change in any other repository is sim, never hil, as
+//      only a hil environment claims a board.
 //   -  otherwise the task needs sim when a QA case is a `.fw.md` case, when a touched file matches the firmware globs (the firmware
 //      QA profile's firmwareGlobs, the same list qa.mjs uses to refuse worker evidence, so the lane and QA never disagree on what a
 //      firmware change is), or on a fresh run when the text names such a file that the repository has (or whose top folder it
@@ -37,10 +40,10 @@ import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { pathsIn } from './stack-lib.mjs';
 
-// The walks in the order a task that needs several takes them, and the order `lane` is picked from. sim leads: while the diff
-// touches firmware, qa.mjs accepts no worker evidence for any case, so the firmware cases are the walk that cannot be stood in for,
-// and its container needs no device lock and no browser. A lane for a change that must run on a real board belongs before sim.
-export const LANE_ORDER = ['sim', 'device', 'web'];
+// The walks in the order a task that needs several takes them, and the order `lane` is picked from. The firmware walks lead: while
+// the diff touches firmware, qa.mjs accepts no worker evidence for any case, so the firmware cases are the walk that cannot be stood
+// in for. hil, on a real board under its lock, comes before sim, in the container alone, as it is the stronger evidence.
+export const LANE_ORDER = ['hil', 'sim', 'device', 'web'];
 const inOrder = (lanes) => LANE_ORDER.filter((l) => lanes.includes(l));
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -123,9 +126,10 @@ const listed = (xs) => xs.slice(0, 3).join(', ') + (xs.length > 3 ? ', …' : ''
 // the documentation, tests and formatting rules of the web and mobile profiles: a change to them alone needs no second walk
 const defaultNoBehaviour = () => [...new Set([...noBehaviourGlobsFor(null, 'web'), ...noBehaviourGlobsFor(null, 'mobile')])];
 
-// The lane of a firmware change, and the one place a firmware change picks it: the simulated walk in the toolchain container.
-function firmwareLane(reason) {
-	return { lane: 'sim', reason };
+// The lane of a firmware change, and the one place a firmware change picks it: on the board a hil environment claims, else the
+// simulated walk in the toolchain container.
+function firmwareLane(reason, type) {
+	return { lane: type === 'hil' ? 'hil' : 'sim', reason };
 }
 
 // What firmware the task touches, as a sim lane with its reason, or null
@@ -151,7 +155,12 @@ export function classifyLane({
 } = {}) {
 	const type = cfg ? get('environment.type', { config: cfg }) : null;
 	if (FIRMWARE_TYPES.includes(type)) {
-		const r = firmwareLane(`environment.type ${type} is a firmware toolchain, the only environment this repository starts`);
+		const r = firmwareLane(
+			type === 'hil'
+				? 'environment.type hil runs the firmware on a dev board of the bench, the only environment this repository starts'
+				: `environment.type ${type} is a firmware toolchain, the only environment this repository starts`,
+			type,
+		);
 		return { ...r, lanes: [r.lane] };
 	}
 	const isFirmware = matcher(firmwareGlobs);
