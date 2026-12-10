@@ -426,3 +426,19 @@ test('a peer reviewer in the find stage may stop once the find file exists at HE
 	);
 	assert.equal(decide({ run: { role: 'reviewer', axis: 'spec' }, has: files(`review/${h}-spec.json`), head: h }).finished, true);
 });
+
+// The stop gate runs for an agent only when hooks.json names it, so a new factory agent (the flasher) is gated like the others.
+test('the SubagentStop matcher names every factory agent, and the gate keeps a flasher until it closed a walk', () => {
+	const hooks = JSON.parse(fs.readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'));
+	const matcher = hooks.hooks.SubagentStop[0].matcher.split('|');
+	const agents = fs.readdirSync(new URL('../agents/', import.meta.url)).filter((f) => /^factory-.*\.md$/.test(f));
+	for (const f of agents) {
+		const name = f.replace(/\.md$/, '');
+		assert.ok(matcher.includes(name) && matcher.includes(`dev-factory:${name}`), name);
+	}
+	assert.equal(agentRoleOf('dev-factory:factory-flasher'), 'flasher');
+	const run = { key: 'FW-1', role: 'flasher', hilBefore: 2 };
+	assert.equal(decide({ run, has: () => false, hil: { verdicts: 2 } }).finished, false);
+	assert.equal(decide({ run, has: () => false, hil: { verdicts: 3 } }).finished, true);
+	assert.match(decide({ run, has: () => false, hil: { verdicts: 2 } }).unmet, /no walk closed on the board/);
+});

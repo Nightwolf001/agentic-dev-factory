@@ -246,6 +246,102 @@ export function classify(cmd, args, cwd = process.cwd()) {
 	return null;
 }
 
+// ---- Serial ports ----
+// A board's serial port is the flasher's alone, while it holds that board's lock: what a builder or a reviewer read from a port, or
+// wrote to it, would be whatever board is plugged in (maybe one another run holds), and esptool resets the chip it talks to. So any
+// command that opens a serial port, or talks to a chip through one, is refused to every other role. esptool and espefuse without
+// --port scan every port and talk to the first chip that answers, so a chip-talking sub-command is refused with or without a port.
+export const SERIAL_WHY =
+	"a board's serial port is the flasher's alone, while it holds that board's lock (scripts/flasher.mjs runs the board for it); a builder, reviewer or debugger never opens a port or talks to a chip: esptool and espefuse without --port scan every port and reset whatever answers";
+
+// esptool sub-commands that work on files only; any other one talks to a chip.
+const ESPTOOL_OFFLINE = /^(image[-_]info|merge[-_]bin|elf2image|make[-_]image|version)$/;
+// The device files of serial ports: macOS /dev/cu.* and /dev/tty.*, Linux ttyUSB, ttyACM, ttyS, ttyAMA and /dev/serial/by-id.
+export const SERIAL_DEVICE = /^\/dev\/(cu\.|tty\.|tty(USB|ACM|S|AMA)\d|serial\/)/;
+const SERIAL_REDIRECT = /(^|[^\w-])\d?[<>]{1,2}&?\s*\/dev\/(cu\.|tty\.|tty(USB|ACM|S|AMA)\d|serial\/)/;
+// Terminal programs that exist to open a serial port.
+const SERIAL_TERMINALS = new Set(['picocom', 'minicom', 'tio', 'cu', 'miniterm', 'serial.tools.miniterm', 'pyserial-miniterm', 'putty', 'plink']);
+// Listing or reading the metadata of a device file does not open it.
+const LISTS_ONLY = new Set(['ls', 'stat', 'test', '[']);
+const SEARCHES = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+const word = (w) => String(w).toLowerCase().replace(/_/g, '-');
+const isHelp = (words) => words.some((w) => w === '-h' || w === '--help');
+// A port given as a network socket (QEMU's or Wokwi's serial over TCP) is not a board.
+const socketPort = (v) => typeof v === 'string' && /^socket:\/\//.test(v);
+
+// Whether one segment opens a serial port or talks to a chip through one. inv: the guard's invocation ({ cmd, args }); seg: the
+// segment as written, for its redirects.
+export function opensSerial(inv, seg = '') {
+	const { cmd, args = [] } = inv;
+	const { prog, words } = program(cmd, args);
+	const p = word(prog);
+	if (SERIAL_REDIRECT.test(String(seg).replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''"))) return true;
+	if (p === 'esptool') {
+		if (isHelp(words)) return false;
+		const sub = subCommand(words, new Set(['-p', '--port', '-b', '--baud', '-c', '--chip', '--before', '--after', '--connect-attempts']));
+		return !(sub && ESPTOOL_OFFLINE.test(sub));
+	}
+	// espefuse reads the chip even for summary; --virt works on virtual eFuses in memory
+	if (p === 'espefuse') return !isHelp(words) && !words.includes('--virt');
+	if (p === 'esp-rfc2217-server' || p === 'esp-idf-monitor' || p === 'idf-monitor') return true;
+	// espcoredump reads the core dump from the chip's flash unless it is given a file (-c / --core)
+	if (p === 'espcoredump' || p === 'esp-coredump') {
+		if (isHelp(words) || words[0] === 'version') return false;
+		return !words.some((w) => w === '-c' || w === '--core' || w.startsWith('--core='));
+	}
+	if (p === 'idf') {
+		const actions = words.filter((w) => !w.startsWith('-'));
+		if (actions.includes('qemu')) return false;
+		if (actions.some((a) => IDF_FLASH.has(a) || /^(monitor|efuse[-_]|openocd|gdb|gdbgui|gdbtui)/.test(a))) return true;
+		// the core dump is read from the chip unless a file is given
+		if (actions.some((a) => /^coredump[-_](info|debug)$/.test(a)))
+			return !words.some((w) => w === '-c' || w === '--core' || w.startsWith('--core='));
+		return false;
+	}
+	if (p === 'pio' || p === 'platformio') {
+		if (words[0] === 'device') {
+			if (words[1] !== 'monitor') return true; // list
+			return !socketPort(optionValue(words, ['-p', '--port']));
+		}
+		if (words[0] === 'run') {
+			const targets = words
+				.map((w, i) => (words[i - 1] === '-t' || words[i - 1] === '--target' ? w : w.startsWith('--target=') ? w.slice(9) : null))
+				.filter(Boolean);
+			if (targets.some((t) => PIO_FLASH_TARGET.test(t) || t === 'monitor')) return true;
+			return words.some((w) => /^--(upload|monitor)-port(=|$)/.test(w));
+		}
+		return false;
+	}
+	if (p === 'serial.tools.list-ports' || p === 'list-ports') return true;
+	if (p === 'openocd') return true;
+	if (SERIAL_TERMINALS.has(p)) return !isHelp(words);
+	// pytest-embedded opens a port when it is given one, or when it runs the serial or esp service (which finds one itself)
+	if (p === 'pytest' || p === 'py.test') {
+		const port = optionValue(words, ['--port']);
+		if (port !== null && !socketPort(port)) return true;
+		const services = optionValue(words, ['--embedded-services']) ?? '';
+		return services.split(',').some((s) => s === 'esp' || s === 'serial');
+	}
+	if (p === 'stty') return words.some((w) => SERIAL_DEVICE.test(w));
+	if (LISTS_ONLY.has(p)) return false;
+	// grep's first word is the pattern it searches for, not a file it opens (unless -e or -f names the pattern)
+	if (SEARCHES.has(p) && !words.some((w) => /^-[a-zA-Z]*[ef]/.test(w) || w.startsWith('--regexp') || w.startsWith('--file'))) {
+		const first = words.findIndex((w) => !w.startsWith('-'));
+		return words.some((w, i) => i !== first && SERIAL_DEVICE.test(w));
+	}
+	return words.some((w) => SERIAL_DEVICE.test(w));
+}
+
+// The first word that is not an option or an option's value: a CLI's sub-command.
+function subCommand(words, valued) {
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (valued.has(w)) i++;
+		else if (!w.startsWith('-')) return w;
+	}
+	return null;
+}
+
 // Whether the words before the program wrap it in a timeout (timeout or GNU coreutils' gtimeout on macOS).
 const timed = (tokens) => tokens.some((t) => ['timeout', 'gtimeout'].includes(base(t)));
 

@@ -260,6 +260,12 @@
 			"type": "string",
 			"scopeHint": "user"
 		},
+		"models.flasher": {
+			"group": "Models",
+			"title": "Flasher model",
+			"type": "string",
+			"scopeHint": "user"
+		},
 		"models.effort": {
 			"group": "Models",
 			"title": "Default effort level",
@@ -340,6 +346,12 @@
 		"caps.maxQaFixAttempts": {
 			"group": "Caps and budgets",
 			"title": "Fix attempts after failed QA",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"caps.maxInfraErrors": {
+			"group": "Caps and budgets",
+			"title": "Bench problems before a hardware walk blocks",
 			"type": "number",
 			"scopeHint": "project"
 		},
@@ -697,6 +709,12 @@
 			"title": "Hardware bench board label or id",
 			"type": "string",
 			"scopeHint": "project"
+		},
+		"environment.hil.python": {
+			"group": "Environment",
+			"title": "Bench Python with pytest-embedded",
+			"type": "string",
+			"scopeHint": "user"
 		},
 		"environments": {
 			"group": "Environment",

@@ -122,3 +122,34 @@ test('the verify prompt and the reviewer give review run a 600000 ms tool timeou
 	assert.match(reviewer, /review run[^\n]*600000/);
 	assert.match(reference, /600000[^\n]*process group[^\n]*(left|keeps)/);
 });
+
+// The flasher holds the board and nothing else: it has no editor, runs on a model the Agent tool takes, and answers with a verdict.
+test('the flasher agent edits nothing, runs on a model the Agent tool takes, and returns a verdict, never a raw stream', async () => {
+	const { AGENT_MODELS, ROLES } = await import('../scripts/config.mjs');
+	const text = fs.readFileSync(new URL('factory-flasher.md', dir), 'utf8');
+	const front = text.match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? '';
+	assert.match(front, /^name: factory-flasher$/m);
+	const tools = (front.match(/^tools: (.*)$/m)?.[1] ?? '').split(',').map((t) => t.trim());
+	for (const t of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Agent']) assert.ok(!tools.includes(t), `no ${t}`);
+	assert.ok(tools.includes('Bash'));
+	assert.ok(AGENT_MODELS.includes(front.match(/^model: (.*)$/m)?.[1]), 'model is one the Agent tool takes');
+	assert.ok(ROLES.includes('flasher'));
+	for (const v of ['pass', 'fail', 'timeout', 'infra_error']) assert.match(text, new RegExp(`\`${v}\``), v);
+	assert.match(text, /never the raw serial stream|never a raw stream/);
+	assert.match(text, /spends none of the task's fix budget/);
+	// every model setting names it, so it is dispatched with the person's choice
+	const config = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8'));
+	assert.ok(AGENT_MODELS.includes(config.models.flasher));
+});
+
+test('the debugger decodes panics and stored core dumps and stays read-only', () => {
+	const debuggerText = fs.readFileSync(new URL('factory-debugger.md', dir), 'utf8');
+	const skill = fs.readFileSync(new URL('../skills/diagnose/SKILL.md', import.meta.url), 'utf8');
+	assert.match(debuggerText, /addr2line -pfiaC -e <dir>\/build\/<app>\.elf/);
+	assert.match(debuggerText, /idf\.py coredump-info --core <file>/);
+	assert.match(debuggerText, /never the chip's own flash/);
+	assert.match(skill, /## Firmware crashes/);
+	assert.match(skill, /never flash, open a monitor or a serial port/);
+	const tools = (debuggerText.match(/^tools: (.*)$/m)?.[1] ?? '').split(',').map((t) => t.trim());
+	for (const t of ['Edit', 'Write']) assert.ok(!tools.includes(t), `the debugger has no ${t}`);
+});

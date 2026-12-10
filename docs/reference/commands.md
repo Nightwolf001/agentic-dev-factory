@@ -4,23 +4,28 @@ Part of the [dev-factory reference](../reference.md).
 
 ## Using the factory
 
-| You want to                       | Do                                                                                                        |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Set it up                         | `/dev-factory:setup`                                                                                      |
-| Plan work of any size             | `/dev-factory:plan "<idea>"`                                                                              |
-| Build one task, watching          | `/dev-factory:build TASK-12 [--base <branch>]`                                                            |
-| Make a small change, no task      | `/dev-factory:quick "<change>"`                                                                           |
-| Fix review feedback on an open PR | `/dev-factory:quick --pr 1234 ["<extra instruction>"]`                                                    |
-| Lay out the agent docs            | `/dev-factory:adopt report\|apply`, see [Agent docs layout](architecture.md#adopting-it)                  |
-| See what is going on              | `/dev-factory:status`                                                                                     |
-| Check the machine and config      | `/dev-factory:doctor`                                                                                     |
-| Check a fix after the merge       | `/dev-factory:validate TASK-12` (needs a telemetry MCP server)                                            |
-| Run one scheduled pass            | `dev-factory tick` or `/dev-factory:tick`                                                                 |
-| Switch the schedule on or off     | `/dev-factory:scheduler on\|off\|status` or `dev-factory scheduler on\|off\|status`                       |
-| Ask for changes                   | Submit a **Request changes** review on the PR, or comment `/dev-factory fix <what to change>` on the task |
-| Unblock                           | Answer the factory's comment, then remove the `factory-blocked` label                                     |
-| Keep a task out of the queue      | Remove `tasks.label` or add `factory-blocked`                                                             |
-| Let the scheduler merge PRs       | `dev-factory settings set autoMerge.enabled true --project`, see [Auto-merge](stacking.md#auto-merge)     |
+| You want to                                | Do                                                                                                        |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Set it up                                  | `/dev-factory:setup`                                                                                      |
+| Plan work of any size                      | `/dev-factory:plan "<idea>"`                                                                              |
+| Build one task, watching                   | `/dev-factory:build TASK-12 [--base <branch>]`                                                            |
+| Make a small change, no task               | `/dev-factory:quick "<change>"`                                                                           |
+| Fix review feedback on an open PR          | `/dev-factory:quick --pr 1234 ["<extra instruction>"]`                                                    |
+| Lay out the agent docs                     | `/dev-factory:adopt report\|apply`, see [Agent docs layout](architecture.md#adopting-it)                  |
+| See what is going on                       | `/dev-factory:status`                                                                                     |
+| Check the machine and config               | `/dev-factory:doctor`                                                                                     |
+| Check a fix after the merge                | `/dev-factory:validate TASK-12` (needs a telemetry MCP server)                                            |
+| Firmware: run the cases in a simulator     | `/dev-factory:sim-verify TASK-12` (QEMU or Wokwi, as `environment.type` says)                             |
+| Firmware: walk the cases on a board        | `/dev-factory:hil-test TASK-12`, see [The flasher](environments.md#the-flasher)                           |
+| Firmware: flash a build and check it boots | `/dev-factory:flash-verify TASK-12`                                                                       |
+| Firmware: size growth against the base     | `/dev-factory:size-report [TASK-12]` (judged against `qa.firmware.sizeBudget`)                            |
+| See the hardware bench                     | `/dev-factory:board`                                                                                      |
+| Run one scheduled pass                     | `dev-factory tick` or `/dev-factory:tick`                                                                 |
+| Switch the schedule on or off              | `/dev-factory:scheduler on\|off\|status` or `dev-factory scheduler on\|off\|status`                       |
+| Ask for changes                            | Submit a **Request changes** review on the PR, or comment `/dev-factory fix <what to change>` on the task |
+| Unblock                                    | Answer the factory's comment, then remove the `factory-blocked` label                                     |
+| Keep a task out of the queue               | Remove `tasks.label` or add `factory-blocked`                                                             |
+| Let the scheduler merge PRs                | `dev-factory settings set autoMerge.enabled true --project`, see [Auto-merge](stacking.md#auto-merge)     |
 
 ### Tick or inline?
 

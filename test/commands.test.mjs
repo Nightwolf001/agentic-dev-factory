@@ -361,7 +361,7 @@ test('the pass fills every slot with any startable task and waits for all of the
 test("every factory agent's instructions start with the bind command", () => {
 	const dir = new URL('../agents/', import.meta.url);
 	const agents = fs.readdirSync(dir).filter((f) => /^factory-.*\.md$/.test(f));
-	assert.equal(agents.length, 6, 'six factory agents');
+	assert.equal(agents.length, 7, 'seven factory agents');
 	for (const f of agents) {
 		const text = fs.readFileSync(new URL(f, dir), 'utf8');
 		const tools = text.match(/^tools: (.*)$/m)?.[1] ?? '';
@@ -401,9 +401,9 @@ test("every factory agent's instructions start with the bind command", () => {
 // "dispatch the builder ...", "dispatching `factory-reviewer` ...". The agent binds itself to the worktree its prompt names, so each such
 // sentence (from the verb to the next full stop or line end) must say the prompt gives the absolute worktree path. A noun ("one dispatch of
 // the researcher") is not a site.
-const DISPATCH_FILES = ['tick.md', 'build.md', 'quick.md', 'improve.md', 'validate.md'];
+const DISPATCH_FILES = ['tick.md', 'build.md', 'quick.md', 'improve.md', 'validate.md', 'hil-test.md', 'flash-verify.md'];
 const AGENT =
-	'(?:`factory-(?:builder|reviewer|debugger|researcher|improver|promoter)`|the (?:builder|debugger|reviewer|researcher|improver|promoter)\\b)';
+	'(?:`factory-(?:builder|reviewer|debugger|researcher|improver|promoter|flasher)`|the (?:builder|debugger|reviewer|researcher|improver|promoter|flasher)\\b)';
 export function dispatchSites(text) {
 	const re = new RegExp(`\\b(?:re-)?dispatch(?:ing|es)?\\b(?! of)[^.\\n]{0,80}?${AGENT}`, 'gi');
 	return [...text.matchAll(re)].map((m) => text.slice(m.index).split(/\.\s|\n/)[0]);
@@ -776,9 +776,10 @@ test('the tick takes the lane from lane.mjs and records it', () => {
 	assert.match(tick, /the task is mobile when `lanes` includes `device`/);
 	assert.match(tick, /A `sim` walk runs the `\.fw\.md` cases in the environment's `fw` container, so it adds no `--device`, takes no device lock/);
 	assert.match(tick, /When `lanes` includes `sim` but `environment\.type` is none of `idf`, `pio`, `qemu` and `wokwi`/);
-	// a hil walk is the flasher's: until a flasher stage runs, the task is blocked rather than walked by the builder
+	// a hil walk is the flasher's: once the build is green the tick dispatches it, and the builder never walks the board
 	assert.match(tick, /A `hil` walk needs the board `up` claimed for the worktree \(`boardLock` in env\.json; with no board free `up` exits 75/);
-	assert.match(tick, /reason `hil walk needs the flasher` and `--kind factory`/);
+	assert.doesNotMatch(tick, /hil walk needs the flasher/);
+	assert.match(tick, /gets the hardware walk of step 5 \(the `factory-flasher` agent\) before review/);
 	assert.match(
 		read('../skills/qa/SKILL.md'),
 		/`hil` means `\.fw\.md` cases on the dev board the environment claimed .* so a builder never walks `hil` itself/,
@@ -850,4 +851,53 @@ test('a resume writes qaSince, so a repeated QA failure a person cleared does no
 	// the two pass markers move together: a resume sets both to one time, a fresh claim clears both
 	assert.match(resume, /set both `qaSince` and `passStartedAt` to the same current time/);
 	assert.match(tick, /"passStartedAt":null,"qaSince":null/);
+});
+
+// The flasher's stage in the pass: a verdict, and what each verdict does to the task. infra_error is the bench: it spends no fix budget,
+// is not handed to the builder, and after caps.maxInfraErrors blocks the task as a bench problem, never a code problem.
+test('the tick dispatches the flasher for a hil walk and handles each verdict', () => {
+	const tick = read('tick.md');
+	const at = tick.indexOf('Hardware walk (only when run.json `lanes` includes `hil`');
+	const para = at < 0 ? '' : tick.slice(at, tick.indexOf('\n6. ', at) > 0 ? tick.indexOf('\n6. ', at) : at + 5000);
+	assert.ok(para, 'the hardware walk paragraph');
+	assert.match(para, /set `role` `flasher` and `hilBefore` `<verdicts>`/);
+	assert.match(para, /dispatch the `factory-flasher` agent with the key, the absolute worktree path, the mode `walk`/);
+	assert.match(para, /handoff\.mjs wait --for <worktree>=hil:<verdicts>/);
+	assert.match(para, /`pass`: go on to step 6/);
+	assert.match(para, /`fail` or `timeout`: the firmware's[^\n]*spent one of `caps\.maxQaFixAttempts`[^\n]*dispatch the `factory-builder` agent/);
+	assert.match(
+		para,
+		/`infra_error`: the bench, not the firmware: nothing was recorded, so no fix budget was spent, and the builder is not dispatched/,
+	);
+	assert.match(para, /reason `bench problem: <last\.summary>` and `--kind factory`/);
+	assert.match(para, /`maxInfraErrors` \(`caps\.maxInfraErrors`\)/);
+	assert.match(tick, /`hil:<hilBefore>` \(the flasher's walk on a board\)/);
+});
+
+test('the firmware commands exist, say what they do and touch a board only through the flasher', () => {
+	for (const f of ['flash-verify.md', 'sim-verify.md', 'hil-test.md', 'size-report.md', 'board.md']) {
+		const text = read(f);
+		assert.match(text, /^---\ndescription: .+\(usage \/dev-factory:[a-z-]+[^)]*\)\n(argument-hint: '[^']*'\n)?---\n/, `${f}: frontmatter`);
+		assert.match(text, new RegExp(`/dev-factory:${f.replace(/\.md$/, '')}`), `${f}: names its own command`);
+		// nobody but the flasher opens a port: the commands never type esptool, a monitor or a device
+		assert.doesNotMatch(
+			text.replace(/do not run `esptool`[^.]*\./g, ''),
+			/`esptool [a-z]|idf\.py (flash|monitor)|\/dev\/(cu|tty)/,
+			`${f}: no direct board access`,
+		);
+	}
+	for (const f of ['flash-verify.md', 'hil-test.md']) {
+		const text = read(f);
+		assert.match(text, /config\.mjs" agent flasher/, `${f}: dispatches with the flasher's settings`);
+		assert.match(text, /"role":"flasher","hilBefore":<verdicts>/, `${f}: writes the flasher's stage first`);
+		assert.match(
+			text,
+			/handoff\.mjs" wait --for <worktree>=hil:<verdicts>|handoff\.mjs" wait --for <worktree>=hil:<verdicts>/,
+			`${f}: waits for the walk`,
+		);
+	}
+	assert.match(read('board.md'), /boards\.mjs" list --json/);
+	assert.doesNotMatch(read('board.md'), /boards\.mjs" (add|remove|claim|release)/, 'board only reads');
+	assert.match(read('size-report.md'), /bin\/qa\.mjs" size --file/);
+	assert.match(read('sim-verify.md'), /flasher\.mjs" judge --worktree <worktree>/);
 });

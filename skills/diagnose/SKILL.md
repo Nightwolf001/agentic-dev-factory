@@ -18,3 +18,12 @@ Invoke `superpowers:systematic-debugging` with the Skill tool before anything el
 5. The root cause is a sentence that names the mechanism, at least 40 characters, with at least one evidence item (`sentry`, `axiom`, `log` or `test`) that a person can open by its id or query.
 6. The fix plan is for the builder to execute test-first. It names the seam, the first red test and the files, and a validation plan says which Sentry or Axiom aggregate should change after the merge.
 7. Budgets are enforced by `qa.mjs debug open` (rounds per ticket, repeated fingerprint) and `qa.mjs debug record` (minutes). When either refuses, stop; do not work around it.
+
+## Firmware crashes (environment.type idf, pio, qemu, wokwi or hil)
+
+A firmware crash is a loop that can go red like any other: the serial log of the case that crashed (`.dev-factory/fw/<slug>.log`, and on a board the log the flasher's verdict names) holds the panic. Decode it before forming a hypothesis, in the toolchain container behind the `exec` of `.dev-factory/env.json`, against the ELF of the build that crashed. Each command only reads the ELF and a file and prints; you never flash, open a monitor or a serial port, or read a core dump from a chip (the guard refuses all of them to you: a board is the flasher's alone).
+
+-   Panic backtrace: `<exec> xtensa-esp32s3-elf-addr2line -pfiaC -e <dir>/build/<app>.elf 0x400d1234 0x40081a2c` (the target's own `addr2line`: `xtensa-esp32-elf`, `xtensa-esp32s2-elf`, `xtensa-esp32s3-elf`, `xtensa-esp-elf` from ESP-IDF 5.2, `riscv32-esp-elf` for the C and H chips). Give it the PC of each `Backtrace:` pair (the part before the colon), one word each.
+-   Core dump: a file QA stored (`.dev-factory/fw/<slug>.b64` or `.elf`), read with `<exec> idf.py coredump-info --core .dev-factory/fw/<slug>.b64 --core-format b64` or `<exec> esp-coredump info_corefile -c .dev-factory/fw/<slug>.b64 -t b64 <dir>/build/<app>.elf`. Without `--core` either one would read the dump from a board's flash, which is refused.
+-   Run the decode through `qa.mjs debug run --worktree <worktree> --id N -- <command>` when it is the loop itself; the decoded frames (function, file, line) and the crashed task go into the evidence as a `log` item with the case slug, never the raw dump.
+-   A `hil` verdict of `infra_error` is the bench, not the firmware: there is nothing to diagnose in the code, and a round opened on it is blocked with `bench problem`.

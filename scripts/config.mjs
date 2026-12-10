@@ -60,7 +60,7 @@ export const SANDBOX_PRESETS = {
 };
 // A Context7 library id: /org/project, or /org/project/version.
 export const CONTEXT7_ID = /^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)?$/;
-export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
+export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter', 'flasher'];
 
 // The models and efforts Claude Code accepts, read from Claude Code 2.1.334 (`claude --help` and the Agent tool's input schema).
 // The two paths differ: the Agent tool takes only the four aliases, while `claude -p --model` (the scheduled pass and the
@@ -161,6 +161,7 @@ const REQUIRED = [
 	'models.researcher',
 	'models.improver',
 	'models.promoter',
+	'models.flasher',
 	'caps.maxResumes',
 	'caps.frontierRepeatHours',
 	'caps.stallMinutes',
@@ -195,6 +196,7 @@ const AXES = ['data', 'infra', 'security', 'firmware'];
 const NUMERIC = [
 	'caps.maxBugbotRounds',
 	'caps.maxQaFixAttempts',
+	'caps.maxInfraErrors',
 	'caps.maxResumes',
 	'caps.maxDecisions',
 	'caps.maxAssumed',
@@ -449,6 +451,7 @@ export const OPERATIONS = [
 	{ operation: 'blocked-task decision', role: 'researcher', modelRole: 'builder' },
 	{ operation: 'improver', role: 'improver' },
 	{ operation: 'promoter', role: 'promoter' },
+	{ operation: 'flasher', role: 'flasher' },
 ];
 
 // One row per operation: model, effort, the source of each, the problem (null when fine) and a warning (null when none).
@@ -836,6 +839,11 @@ export function validate(config, { env = process.env } = {}) {
 	if (hilBoard != null && !(typeof hilBoard === 'string' && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(hilBoard)))
 		problems.push(
 			'environment.hil.board must be the label (role) or id of a registered board: lower-case letters, digits, - and _, or null for any board of the chip',
+		);
+	const hilPython = dig(config, 'environment.hil.python');
+	if (hilPython != null && !(typeof hilPython === 'string' && /^[\w./~+-]+$/.test(hilPython)))
+		problems.push(
+			'environment.hil.python must be a Python program name or path (python3, or the python of a virtual environment with esptool and pytest-embedded)',
 		);
 	const cliVersion = dig(config, 'environment.wokwi.cliVersion');
 	if ((type === 'wokwi' || cliVersion != null) && !(typeof cliVersion === 'string' && WOKWI_CLI_VERSION.test(cliVersion)))

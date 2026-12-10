@@ -474,17 +474,18 @@ test('the guard gets a board lock only for the flasher, and only while the lock 
 	assert.equal(boardLockFor({ role: 'flasher', worktree: other, dir: b.dir, ...live }), null, 'another worktree holds no board');
 	assert.equal(boardLockFor({ role: 'flasher', worktree: w, dir: b.dir, ...dead }), null, 'the owner died');
 	assert.equal(heldBoard({ worktree: w, dir: b.dir, anyOwner: true, ...dead }).id, 'a', 'verify of a resumed task still sees its lock');
-	// through the shell guard: the flasher holding the lock may flash, nobody else
+	// through the shell guard: the lock lifts the board rules for the flasher holding it, and nobody else (its own shell then runs
+	// the board only through flasher.mjs, which bounds every run in time)
 	const flash = 'esptool.py --chip esp32s3 --port /dev/cu.usbmodem-SN-a write_flash 0x0 build/app.bin';
-	assert.equal(evaluate(flash, { role: 'flasher', cwd: w, boardLock: held }).deny, false);
-	assert.equal(
-		evaluate(flash, { role: 'flasher', cwd: w, boardLock: boardLockFor({ role: 'flasher', worktree: other, dir: b.dir, ...live }) }).deny,
-		true,
+	assert.match(evaluate(flash, { role: 'flasher', cwd: w, boardLock: held }).reason, /through flasher\.mjs/);
+	assert.match(
+		evaluate(flash, { role: 'flasher', cwd: w, boardLock: boardLockFor({ role: 'flasher', worktree: other, dir: b.dir, ...live }) }).reason,
+		/flasher's alone, while it holds that board's lock/,
 	);
 	assert.equal(evaluate(flash, { role: 'builder', cwd: w, boardLock: held }).deny, true);
 });
 
-test('the Bash hook hands a flasher the lock from the lock folder: with the board held a flash passes, without it is refused', () => {
+test('the Bash hook hands a flasher the lock from the lock folder: with the board held the board rules pass, without it they refuse', () => {
 	const hookScript = path.join(import.meta.dirname, '..', 'scripts', 'guard-bash.mjs');
 	const b = bench([board('a')]);
 	const repo = b.wt('repo');
@@ -506,7 +507,8 @@ test('the Bash hook hands a flasher the lock from the lock folder: with the boar
 	assert.match(before.stderr, /flasher's alone, while it holds that board's lock/);
 	assert.equal(claim({ worktree: repo, key: 'FW-1', pid: process.pid, file: b.file, dir: b.dir, resolve: everyPlugged }).ok, true);
 	const after = hook();
-	assert.equal(after.status, 0, after.stderr);
+	assert.equal(after.status, 2, 'its own shell still refuses a direct flash');
+	assert.doesNotMatch(after.stderr, /flasher's alone, while it holds that board's lock/, 'the lock reached the guard');
 	// a builder in the same worktree is still refused
 	fs.writeFileSync(path.join(repo, '.dev-factory', 'run.json'), JSON.stringify({ key: 'FW-1', role: 'builder', branch: 'task/FW-1-x' }));
 	assert.equal(hook().status, 2);

@@ -3,13 +3,16 @@
 // thing that turns that walk into a verdict, and it refuses anything that is not fresh evidence
 // for this run at this commit.
 //
-//   qa.mjs start   --key KEY --profile web|mobile|service|firmware   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts,
-//                                                        or once one failure (same case, same normalised assertion) is in 3 runs
+//   qa.mjs start   --key KEY --profile web|mobile|service|firmware [--lane hil]   refused (exit 4) once the ticket's failed runs pass caps.maxQaFixAttempts,
+//                                                        or once one failure (same case, same normalised assertion) is in 3 runs.
+//                                                        --lane hil: the flasher's walk on a board, which spends the fix budget like
+//                                                        any run but is never the run a PR is verified on (the builder's is)
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //                  [--serial FILE [--exit-code N]] [--junit FILE]   a fw case: the serial log judged against its Expect and Fail lines
 //                  and the crash signatures (exit 124 or 42 is a timeout) and qa.firmware.heapMinFreeBytes, and the JUnit XML pytest-embedded wrote
 //                  [--size FILE]   idf.py size --diff output judged against qa.firmware.sizeBudget (verify requires one when the budget is set)
 //                  [--backtrace FILE] [--coredump FILE]   decoded crash evidence for a failed fw case; never passes one
+//                  a serial log where the bench failed before the firmware ran (scripts/flash-verdict.mjs benchProblem) is refused
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
 //   qa.mjs bench   --run N   with qa.bench on: time each probe and case of the run against the same steps at the merge base
@@ -52,6 +55,7 @@
 //                                      from the base branch; exit 1 with its output when it fails
 //   qa.mjs promote audit [--ref R]     {"stale": [...]} learned rules at R (default HEAD) whose named paths are all gone
 //   qa.mjs scrub --file F     fail when F holds emails, phone numbers, tokens or long identifiers
+//   qa.mjs size --file F      {ok, deltas, over, reasons, budget}: an idf.py size --diff report judged against qa.firmware.sizeBudget
 //
 //   every command also accepts --worktree DIR; an agent run by a pass always passes it (several agents can be bound at once). Without it the cwd's run.json, then the one worktree a factory agent is bound to, then the git root decides which tree is read; with agents bound to two or more worktrees it stops and asks for --worktree
 //
@@ -78,6 +82,7 @@ import { scrubFindings } from '../scripts/scrub-lib.mjs';
 import { workRoot } from '../scripts/run-context.mjs';
 import { stateDir as machineStateDir } from '../scripts/state-env.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
+import { benchProblem } from '../scripts/flash-verdict.mjs';
 import { junitResults } from '../scripts/coverage-lib.mjs';
 
 export const MIN_ASSERTION_CHARS = 8;
@@ -390,8 +395,10 @@ export function fixBudget(value, warn = (m) => process.stderr.write(m)) {
 
 // maxFixAttempts is caps.maxQaFixAttempts: the first walk is free, then that many fixes may be walked. Past it the builder must
 // block for a person, so a ticket QA keeps failing cannot spend the whole pass.
-export function start({ root, key, profile, maxFixAttempts = null }) {
+export function start({ root, key, profile, maxFixAttempts = null, lane = null }) {
 	if (!key || !profile) throw new QaError('start needs --key and --profile');
+	if (lane != null && lane !== 'hil') throw new QaError("--lane is hil (the flasher's walk on a board) or left out");
+	if (lane === 'hil' && profile !== 'firmware') throw new QaError('a hil walk runs under --profile firmware');
 	const profiles = knownProfiles(root);
 	if (!profiles.includes(profile))
 		throw new QaError(`profile ${profile} is not in the QA profiles (${profiles.join(', ')}); a repository adds one in its .devfactory/qa.yaml`);
@@ -427,6 +434,7 @@ export function start({ root, key, profile, maxFixAttempts = null }) {
 		caseDigests: caseDigests(root, key, casesDir),
 		evidence: [],
 		verdict: null,
+		...(lane ? { lane } : {}),
 	};
 	writeJson(manifestPath(root, run), manifest);
 	return manifest;
@@ -1024,6 +1032,15 @@ export function record({
 		throw new QaError('a backtrace or a core dump records a crash: it goes with --status fail, never with a pass');
 	if (exitCode != null && !serial) throw new QaError('--exit-code is the exit status of the command that captured --serial');
 	if (exitCode != null && !/^\d+$/.test(String(exitCode))) throw new QaError('--exit-code is a whole number');
+	// a capture where the bench failed before the firmware ran (no board, a busy port, esptool unable to connect) says nothing about the
+	// change: recorded as a failed case it would spend the fix budget on a bench problem, so it is not recorded at all
+	if (serial && fs.existsSync(serial) && fs.statSync(serial).size <= MAX_SERIAL_READ_BYTES) {
+		const bench = benchProblem(fs.readFileSync(serial, 'utf8'), { exitCode });
+		if (bench)
+			throw new QaError(
+				`the serial log shows a bench problem before the firmware ran (${bench.signature}: ${bench.line}); it is not a firmware result and is not recorded, so it spends no fix budget. The flasher reports it as infra_error (flasher.mjs verdict)`,
+			);
+	}
 	if (evidenceFile || (status === 'pass' && c.kind === 'worker')) {
 		const fw = firmwareChanges(root, m.profile, base);
 		if (fw.length) throw new QaError(firmwareWhy(fw));
@@ -2015,7 +2032,8 @@ export function runForKey(root, key, head, base = null) {
 		.map((f) => /^run-(\d+)\.json$/.exec(f))
 		.filter(Boolean)
 		.map((m) => ({ n: Number(m[1]), m: readJson(path.join(dir, m[0])) }))
-		.filter(({ m }) => m.key === key && m.verdict)
+		// a hil walk (the flasher's run on a board) proves the board, not the PR's QA: the builder's run is the one verified
+		.filter(({ m }) => m.key === key && m.verdict && m.lane !== 'hil')
 		.sort((a, b) => b.n - a.n);
 	const exact = runs.find(({ m }) => m.head.startsWith(head) || head.startsWith(m.head));
 	if (exact) return exact.m;
@@ -2480,7 +2498,13 @@ async function main() {
 		let result;
 		switch (cmd) {
 			case 'start':
-				result = start({ root, key: a.key, profile: a.profile, maxFixAttempts: fixBudget(cfg().caps?.maxQaFixAttempts) });
+				result = start({
+					root,
+					key: a.key,
+					profile: a.profile,
+					lane: a.lane ?? null,
+					maxFixAttempts: fixBudget(cfg().caps?.maxQaFixAttempts),
+				});
 				break;
 			case 'retries':
 				if (!a.key) throw new QaError('retries needs --key');
@@ -2713,12 +2737,19 @@ async function main() {
 			case 'scrub':
 				result = scrubFile({ file: a.file, patterns: scrubPatterns() });
 				break;
+			case 'size': {
+				// read-only: an idf.py size --diff report judged against qa.firmware.sizeBudget, the same judgement a fw case's --size gets
+				if (!a.file || !fs.existsSync(a.file)) throw new QaError('size needs --file, the output of idf.py size --format raw --diff');
+				const budget = cfg().qa?.firmware?.sizeBudget ?? {};
+				result = { ...judgeSize(parseSizeDiff(fs.readFileSync(a.file, 'utf8')), budget), budget };
+				break;
+			}
 			case 'show':
 				result = loadRun(root, num(a.run));
 				break;
 			default:
 				console.error(
-					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|docs|scrub|debug|ticket (see header of this file)',
+					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|docs|scrub|size|debug|ticket (see header of this file)',
 				);
 				process.exit(3);
 		}

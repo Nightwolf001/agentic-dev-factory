@@ -8,7 +8,8 @@
 	},
 	"git": { "baseBranch": "main" },
 	"caps": {
-		"maxConcurrent": 1
+		"maxConcurrent": 1,
+		"maxInfraErrors": 2
 	},
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },

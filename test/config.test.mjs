@@ -1366,7 +1366,18 @@ test('config.mjs models prints one row per operation with model, effort and wher
 	const by = Object.fromEntries(rows.map((r) => [r.operation, r]));
 	assert.deepEqual(
 		rows.map((r) => r.operation),
-		['scheduled pass', 'improve scan', 'builder', 'reviewer', 'debugger', 'researcher', 'blocked-task decision', 'improver', 'promoter'],
+		[
+			'scheduled pass',
+			'improve scan',
+			'builder',
+			'reviewer',
+			'debugger',
+			'researcher',
+			'blocked-task decision',
+			'improver',
+			'promoter',
+			'flasher',
+		],
 	);
 	assert.deepEqual(
 		[by.reviewer.model, by.reviewer.modelSource, by.reviewer.effort, by.reviewer.effortSource],
@@ -1423,13 +1434,21 @@ for (const [form, id] of [
 
 test('a consumer that runs every role on opus with its own efforts validates and resolves for every role', async () => {
 	const { agentSettings, ROLES, SESSION_ROLES } = await import('../scripts/config.mjs');
-	const efforts = { builder: 'high', reviewer: 'high', debugger: 'high', researcher: 'high', improver: 'medium', promoter: 'medium' };
+	const efforts = {
+		builder: 'high',
+		reviewer: 'high',
+		debugger: 'high',
+		researcher: 'high',
+		improver: 'medium',
+		promoter: 'medium',
+		flasher: 'low',
+	};
 	const models = { effort: 'medium', efforts };
 	for (const k of ['orchestrator', ...ROLES]) models[k] = 'opus';
 	const cfg = withModels(models);
 	assert.deepEqual(validate(cfg, { env: {} }), []);
 	const roles = [...ROLES, ...SESSION_ROLES];
-	assert.equal(roles.length, 8);
+	assert.equal(roles.length, 9);
 	for (const role of roles) {
 		const want = role === 'orchestrator' ? 'medium' : efforts[role === 'improve-scan' ? 'improver' : role];
 		assert.deepEqual(agentSettings(role, { config: cfg, env: {} }), { model: 'opus', effort: want }, role);
