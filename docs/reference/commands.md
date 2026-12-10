@@ -11,6 +11,7 @@ Part of the [dev-factory reference](../reference.md).
 | Build one task, watching          | `/dev-factory:build TASK-12 [--base <branch>]`                                                            |
 | Make a small change, no task      | `/dev-factory:quick "<change>"`                                                                           |
 | Fix review feedback on an open PR | `/dev-factory:quick --pr 1234 ["<extra instruction>"]`                                                    |
+| Lay out the agent docs            | `/dev-factory:adopt report\|apply`, see [Agent docs layout](architecture.md#adopting-it)                  |
 | See what is going on              | `/dev-factory:status`                                                                                     |
 | Check the machine and config      | `/dev-factory:doctor`                                                                                     |
 | Check a fix after the merge       | `/dev-factory:validate TASK-12` (needs a telemetry MCP server)                                            |

@@ -1,0 +1,32 @@
+# {{name}}: guidance for agents
+
+{{purpose}}
+
+This file is the index every session loads. Keep it under 150 lines: what every task needs, and where to read the rest.
+
+## Map
+
+{{components}}
+
+## Commands
+
+-   Test: `{{testCommand}}`
+-   Docs check: `node scripts/docs-check.mjs`
+
+## Rules
+
+-   (Rules every task in this repository must follow. One fact lives in one place: a rule for one component goes in that component's `AGENTS.md`.)
+
+## Documentation rules
+
+-   Describe current behaviour only. History belongs in git and pull requests.
+-   One fact in one place: the root holds what every session needs, a component file what work in that folder needs, a feature doc how one area works.
+-   Task keys appear only under `docs/plans/`.
+-   A new feature doc goes under `docs/agents/` and is named in the list below, or no agent finds it.
+-   `node scripts/docs-check.mjs` checks these limits and runs in CI.
+
+## Feature docs
+
+(none yet: add `docs/agents/<area>.md` here as `- docs/agents/<area>.md: what it covers`)
+
+## Learned rules

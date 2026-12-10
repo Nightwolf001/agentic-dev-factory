@@ -5,6 +5,7 @@
 //   tasks.mjs list   --state ready|inProgress|inReview|reviewed|done [--stale-minutes N]    JSON array of tasks
 //                    [--label NAME] [--updated-within-minutes N]                           narrow it further
 //                    [--not-label NAME] [--not-state STATE]                                exclude tasks with a label or in a state
+//                    [--only-label NAME]                                                   that label instead of tasks.label (local, github)
 //   tasks.mjs get    KEY                                                                    JSON task with body and comments
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
 //   tasks.mjs people KEY                                                                    {assignee, reporter}: who a question asks
@@ -25,6 +26,7 @@
 //                    KEY (a task claimed again is not counted against itself), against caps.maxAssumed with N tasks already assumed
 //                    or proposed in this pass: {count, keys, pass, cap, atCap}
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
+//                    [--labels L,L]   replace the default tasks.label; --labels '' files a task no pass picks up
 //   tasks.mjs init                                                                          create the labels or the folder
 //
 // Exit codes: 0 ok, 1 failure, 3 usage, 4 the active source is written through its MCP server, 21 a read that needs credentials this
@@ -81,17 +83,22 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			// the answer would be wrong, not empty: say so, with a code a script can tell apart.
 			const missing = source ? null : missingCredentials(cfg, env);
 			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
+			if (typeof a['only-label'] === 'string' && !['local', 'github'].includes(name))
+				throw Object.assign(new Error(`--only-label works for the local and github sources; search ${name} by title instead`), { code: 3 });
 			const stale = a['stale-minutes'] !== undefined ? Number(a['stale-minutes']) : undefined;
 			const within = a['updated-within-minutes'] !== undefined ? Number(a['updated-within-minutes']) : undefined;
 			const tasks = await src.list({
 				states: a.state ? [needState(a.state)] : undefined,
 				staleMinutes: stale,
 				label: typeof a.label === 'string' ? a.label : undefined,
+				// --only-label lists the tasks carrying that label instead of tasks.label (local and github): the adopt task has no tasks.label
+				onlyLabel: typeof a['only-label'] === 'string' ? a['only-label'] : undefined,
 				notLabel: typeof a['not-label'] === 'string' ? a['not-label'] : undefined,
 				notStates: typeof a['not-state'] === 'string' ? [needState(a['not-state'])] : undefined,
 			});
 			return tasks
 				.filter((t) => typeof a.label !== 'string' || t.labels.includes(a.label))
+				.filter((t) => typeof a['only-label'] !== 'string' || t.labels.includes(a['only-label']))
 				.filter((t) => typeof a['not-label'] !== 'string' || !t.labels.includes(a['not-label']))
 				.filter((t) => typeof a['not-state'] !== 'string' || t.state !== a['not-state'])
 				.filter((t) => within === undefined || Date.now() - Date.parse(t.updated) <= within * 60000);
@@ -239,6 +246,15 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 				type: typeof a.type === 'string' ? a.type : undefined,
 				blockedBy,
 				parent: typeof a.parent === 'string' ? a.parent : undefined,
+				// --labels replaces the default tasks.label: an empty value files a task no pass picks up until a person labels it
+				...(a.labels !== undefined
+					? {
+							labels: String(a.labels === true ? '' : a.labels)
+								.split(',')
+								.map((s) => s.trim())
+								.filter(Boolean),
+						}
+					: {}),
 			});
 		}
 		case 'init':

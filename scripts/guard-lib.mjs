@@ -1048,7 +1048,7 @@ const REVIEWER_ALLOWED = [
 	// so a read-only role moves into the worktree inside the same command: `cd <worktree> && git diff ...`
 	/^cd\s+[\w./~-]+$/,
 	/^git\s+(diff|log|show|status|rev-parse|merge-base|ls-files|cat-file|blame|grep|rev-list|diff-tree)\b/,
-	qaBin('(review|learnings)\\b'),
+	qaBin('(review|learnings|docs\\s+check)\\b'),
 	configGet(),
 	/^(grep|rg|ls|cat|head|tail|wc|sort|uniq|jq|nl|pwd|echo|basename|dirname|stat|file)\b/,
 	// print-only sed: any other script (w, e) can write or run a command

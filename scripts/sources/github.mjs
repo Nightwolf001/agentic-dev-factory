@@ -65,7 +65,19 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 		name: 'github',
 		async list(filter = {}) {
 			const wantDone = filter.states?.includes('done');
-			const args = ['issue', 'list', '--label', label, '--state', wantDone ? 'all' : 'open', '--limit', '100', '--json', FIELDS, ...repoArgs];
+			const args = [
+				'issue',
+				'list',
+				'--label',
+				filter.onlyLabel ?? label,
+				'--state',
+				wantDone ? 'all' : 'open',
+				'--limit',
+				'100',
+				'--json',
+				FIELDS,
+				...repoArgs,
+			];
 			if (assignee) args.push('--assignee', assignee);
 			return json(args)
 				.map(normalise)

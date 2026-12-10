@@ -43,6 +43,9 @@
 //   qa.mjs learnings check --key KEY [--body-file F]   require and validate .dev-factory/learnings.md (short, scoped; it goes into the PR body)
 //   qa.mjs promote check               only the Learned rules section of existing AGENTS.md files or indexed docs/agents/ feature
 //                                       docs may differ from the base, and the repository's own docs check passes
+//   qa.mjs docs check                  {ok, command}: the repository's docs check on the worktree (improvement.docsCheck, a docs:check
+//                                      script, or the project-architecture checker when agents-standard.json is there), chosen
+//                                      from the base branch; exit 1 with its output when it fails
 //   qa.mjs promote audit [--ref R]     {"stale": [...]} learned rules at R (default HEAD) whose named paths are all gone
 //   qa.mjs scrub --file F     fail when F holds emails, phone numbers, tokens or long identifiers
 //
@@ -1661,7 +1664,43 @@ export function docsCheckCommand(root, setting, base) {
 	} catch {
 		return null;
 	}
-	return typeof pkg?.scripts?.['docs:check'] === 'string' ? 'npm run --silent docs:check' : null;
+	if (typeof pkg?.scripts?.['docs:check'] === 'string') return 'npm run --silent docs:check';
+	return null;
+}
+
+// The project-architecture standard's own checker, when the base branch follows the standard and has none of its own above.
+function docsCheckFor(root, setting, base) {
+	const own = docsCheckCommand(root, setting, base);
+	if (own || setting === 'off') return own;
+	try {
+		git(root, 'cat-file', '-e', `${base}:agents-standard.json`);
+		git(root, 'cat-file', '-e', `${base}:scripts/docs-check.mjs`);
+		return 'node scripts/docs-check.mjs';
+	} catch {
+		return null;
+	}
+}
+
+// Runs a docs check command in root with PATH and HOME only; returns the last lines of its output on failure, else null.
+function runDocsCheck(root, command) {
+	const r = spawnSync('sh', ['-c', command], {
+		cwd: root,
+		encoding: 'utf8',
+		timeout: 300_000,
+		env: { PATH: process.env.PATH, HOME: process.env.HOME },
+	});
+	if (r.status === 0) return null;
+	const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split('\n').slice(-15).join('\n');
+	return `the repository's docs check (${command}) failed${r.error ? `: ${r.error.message}` : ''}:\n${out}`;
+}
+
+// qa.mjs docs check: the repository's docs check on the worktree as it stands, the command chosen from the base branch.
+export function docsCheck({ root, base = baseFor(root), setting = null }) {
+	const command = docsCheckFor(root, setting, base);
+	if (!command) return { ok: true, command: null };
+	const failed = runDocsCheck(root, command);
+	if (failed) throw new QaError(failed);
+	return { ok: true, command };
 }
 
 export function promoteCheck({ root, base = baseFor(root), cap = 15, keys = true, docsCheck = null, patterns = [] }) {
@@ -1693,18 +1732,10 @@ export function promoteCheck({ root, base = baseFor(root), cap = 15, keys = true
 		for (const x of scrubFindings(added, patterns).slice(0, 10)) problems.push(`${f.path}: an added line holds a ${x.rule} (${x.sample})`);
 	}
 	// a repository that checks its own docs (budgets, banned task keys) fails its CI on a promotion that breaks them: run it here first
-	const command = problems.length ? null : docsCheckCommand(root, docsCheck, base);
+	const command = problems.length ? null : docsCheckFor(root, docsCheck, base);
 	if (command) {
-		const r = spawnSync('sh', ['-c', command], {
-			cwd: root,
-			encoding: 'utf8',
-			timeout: 300_000,
-			env: { PATH: process.env.PATH, HOME: process.env.HOME },
-		});
-		if (r.status !== 0) {
-			const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split('\n').slice(-15).join('\n');
-			problems.push(`the repository's docs check (${command}) failed${r.error ? `: ${r.error.message}` : ''}:\n${out}`);
-		}
+		const failed = runDocsCheck(root, command);
+		if (failed) problems.push(failed);
 	}
 	if (problems.length) throw new QaError(`promote check failed: ${problems.join('; ')}`);
 	return { ok: true, files: names.length, docsCheck: command };
@@ -1850,6 +1881,7 @@ const READS_TREE = new Set([
 	'verify',
 	'learnings',
 	'promote',
+	'docs',
 	'review',
 	'debug',
 	'show',
@@ -1954,6 +1986,10 @@ async function main() {
 			case 'learnings':
 				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs learnings check --key KEY');
 				result = learningsCheck({ root, key: a.key, bodyFile: a['body-file'] });
+				break;
+			case 'docs':
+				if (a._[0] !== 'check') throw new QaError('usage: qa.mjs docs check');
+				result = docsCheck({ root, setting: cfg().improvement?.docsCheck ?? null });
 				break;
 			case 'promote':
 				if (a._[0] === 'audit') {
@@ -2091,7 +2127,7 @@ async function main() {
 				break;
 			default:
 				console.error(
-					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|scrub|debug|ticket (see header of this file)',
+					'usage: qa.mjs start|retries|bench|record|done|mark-na|verify|build-ready|show|review|learnings|promote|docs|scrub|debug|ticket (see header of this file)',
 				);
 				process.exit(3);
 		}

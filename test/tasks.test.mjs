@@ -443,3 +443,21 @@ test('tasks.mjs assumed counts the open tasks carrying the confirm label against
 	assert.equal(JSON.parse(cli('assumed', '--except', 'TASK-2', '--pass', '1').stdout).atCap, true);
 	assert.equal(cli('assumed', '--pass', 'x').status, 3);
 });
+
+// The adopt task is filed for a person to queue: with --labels it carries only the labels given, so no pass picks it up.
+test('create --labels replaces the factory label, and an empty list files a task no pass picks up', () => {
+	const { cli, file } = repo();
+	cli('init');
+	const body = file('b.md', '## Acceptance criteria\n- works\n');
+	const adopt = JSON.parse(cli('create', '--title', 'Adopt the project-architecture standard', '--file', body, '--labels', 'factory-adopt').stdout);
+	const bare = JSON.parse(cli('create', '--title', 'Bare', '--file', body, '--labels', '').stdout);
+	const queued = JSON.parse(cli('create', '--title', 'Queued', '--file', body).stdout);
+	const ready = JSON.parse(cli('list', '--state', 'ready').stdout).map((t) => t.key);
+	assert.deepEqual(ready, [queued.key], 'only the task with the factory label is in the queue');
+	const found = JSON.parse(cli('list', '--only-label', 'factory-adopt').stdout);
+	assert.deepEqual(
+		found.map((t) => [t.key, t.labels]),
+		[[adopt.key, ['factory-adopt']]],
+	);
+	assert.ok(bare.key);
+});

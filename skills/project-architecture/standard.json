@@ -1,0 +1,10 @@
+{
+	"standardVersion": 1,
+	"checkerVersion": 1,
+	"limits": {
+		"root": { "lines": 150, "bytes": 16000, "lineLength": 1200 },
+		"component": { "lines": 200, "bytes": 20000, "lineLength": 1200 },
+		"feature": { "lines": 300, "bytes": 30000, "lineLength": 0 }
+	},
+	"variants": ["web", "firmware", "other"]
+}

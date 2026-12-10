@@ -25,6 +25,7 @@ One file per topic, so an agent reads only the one it needs.
 -   [Environments](reference/environments.md): The environment a task is tested against: compose stacks, ports, remote QA, QA accounts, clean-up and the QA bench.
 -   [QA evidence](reference/qa.md): How QA evidence is recorded and verified, and the peer review step.
 -   [Rules and guards](reference/guards.md): The rules an agent works under, with their reasons, and the read-only telemetry rules.
+-   [Agent docs layout](reference/architecture.md): The project-architecture standard, the docs check, adopting it, and feature plans.
 -   [Self-improvement](reference/improvement.md): Run records, learnings, promotion into `AGENTS.md`, and improving the factory itself.
 -   [Layout](reference/layout.md): Where each part of the plugin lives.
 -   [Troubleshooting](reference/troubleshooting.md): Common failures and their fixes, and the known limits.
