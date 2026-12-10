@@ -3,6 +3,10 @@
 #   type none      no environment: up/verify/down only record that, for repositories whose tests run on the host
 #   type compose   a docker compose project named df-<key>: build, up, the `setup` commands inside `service`, a
 #                  readiness poll of `pingUrl`, and an optional `processCheck` command that must exit 0
+#   type idf, pio  the same compose project, from a compose file this script writes (.dev-factory/compose.fw.yml): one service,
+#                  fw, running the pinned toolchain image (`config.mjs firmware-image`) with the worktree mounted at /project.
+#                  Builds and host tests run there, so they never depend on a tool install or export script on this machine.
+#                  Nothing is built and no port is published; verify also checks the toolchain answers (idf: the pinned version)
 #
 #   e2e-env.sh up     [--worktree DIR] --key KEY [--ports canonical|direct|none] [--device]   start and verify
 #   e2e-env.sh verify [--worktree DIR]                        re-check the environment contract
@@ -55,10 +59,14 @@ fi
 # one value of the environment block; empty when unset
 cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }
 ENV_TYPE="$(cfg type)"; ENV_TYPE="${ENV_TYPE:-none}"
+# a firmware toolchain environment: its one service is always fw, and it serves nothing a ping could reach
+FW=""; case "$ENV_TYPE" in idf|pio) FW="$ENV_TYPE" ;; esac
 COMPOSE_REL="$(cfg composeFile)"; COMPOSE_REL="${COMPOSE_REL:-.devcontainer/docker-compose.yml}"
 SERVICE="$(cfg service)"; SERVICE="${SERVICE:-app}"
+[ -n "$FW" ] && SERVICE=fw
 SERVICE_USER="$(cfg user)"
 PING_URL="${DF_PING_URL:-$(cfg pingUrl)}"
+[ -n "$FW" ] && PING_URL=""
 WEB_BASE_URL="$(cfg webBaseUrl)"
 PROCESS_CHECK="$(cfg processCheck)"
 # seconds to wait for a fresh stack to answer: DF_READY_TIMEOUT, else environment.readyTimeout, else 900 (a first start installs dependencies)
@@ -114,6 +122,12 @@ while [ $# -gt 0 ]; do
 done
 # --device keeps the canonical ports (the app has them baked in) unless --ports direct asks for the stack's own address, in either order
 if [ "$DEVICE" = 1 ] && [ "$PORTS_FLAG" != direct ]; then PORTS=canonical; fi
+# a toolchain container serves nothing: no ports to publish or lock, and no app for a device lane
+if [ -n "$FW" ] && [ -z "$REMOTE" ]; then
+  [ "$DEVICE" = 1 ] && die "environment.type $FW has no device lane: --device is for a mobile app"
+  [ "$PORTS" != none ] && log "environment.type $FW publishes no ports: --ports $PORTS is ignored"
+  PORTS=none
+fi
 
 # the remote environment and account name reach variable names and config paths: letters, digits, - and _ only
 if [ -n "$REMOTE" ] && ! printf '%s' "$REMOTE" | grep -Eq '^[A-Za-z0-9_-]+$'; then die "--remote must be an environment name (letters, digits, - and _)"; fi
@@ -126,6 +140,8 @@ RUN_DIR="$WORKTREE/.dev-factory"
 ENV_JSON="$RUN_DIR/env.json"
 COMPOSE_FILE="$WORKTREE/$COMPOSE_REL"
 OVERRIDE="$RUN_DIR/compose.override.yml"
+[ -n "$FW" ] && COMPOSE_FILE="$RUN_DIR/compose.fw.yml"
+FW_IMAGE=""
 
 project_for() { echo "df-$(echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g')"; }
 # Values reach node as arguments and environment, never as text inside the program: a path or a setting with a quote in it must not
@@ -139,11 +155,13 @@ write_env() {
 valid_project() { printf '%s' "$1" | grep -Eq '^df-[a-z0-9_-]+$'; }
 env_get_path() { ENV_JSON="$ENV_JSON" node -e "try{const j=JSON.parse(require('fs').readFileSync(process.env.ENV_JSON,'utf8'));process.stdout.write(String(process.argv[1].split('.').reduce((o,k)=>o==null?undefined:o[k],j)??''))}catch(e){}" "$1"; }
 
+# the -f arguments: the compose file, and the override when there is one (a firmware stack's file is written whole, so a
+# leftover override from a compose type is never laid over it)
+compose_files() { COMPOSE_ARGS=(-f "$COMPOSE_FILE"); [ -z "$FW" ] && [ -f "$OVERRIDE" ] && COMPOSE_ARGS+=(-f "$OVERRIDE"); return 0; }
 compose() { # compose <args...> using the recorded project
   local project="$1"; shift
-  local files=(-f "$COMPOSE_FILE")
-  [ -f "$OVERRIDE" ] && files+=(-f "$OVERRIDE")
-  docker compose "${files[@]}" -p "$project" "$@"
+  compose_files
+  docker compose "${COMPOSE_ARGS[@]}" -p "$project" "$@"
 }
 
 # direct_env_lines DIRECT_URL: the YAML lines (under the service's `environment:`) for environment.directEnv, with {host} (the direct
@@ -213,6 +231,40 @@ write_override() { # write_override [DIRECT_URL]
   } > "$OVERRIDE"
 }
 
+# The compose file of a firmware stack, written whole: one service, fw, on the pinned image (pulled by up, so compose never
+# fetches another), kept running by `tail -f /dev/null` in place of the image's entrypoint (a tool's entrypoint, such as pio,
+# would exit at once), with init so it stops at once. The worktree is mounted at /project, the working directory, and the same
+# owner and worktree labels as the override's let a sweep from any state folder tell who owns it. An idf image's tools are put
+# on PATH by /opt/esp/entrypoint.sh, which every command runs through (FW_ENTRY); IDF_GIT_SAFE_DIR lets its git read the mount.
+write_fw_compose() {
+  mkdir -p "$RUN_DIR"
+  local owner wt
+  owner="${DF_OWNER_PID:-$PPID}"
+  wt="$(printf '%s' "$WORKTREE" | sed -e 's/\$/$$/g' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  {
+    echo "# written by dev-factory (scripts/e2e-env.sh) for environment.type $FW; changed only through the settings"
+    echo "services:"
+    echo "  fw:"
+    echo "    image: \"$FW_IMAGE\""
+    echo "    pull_policy: never"
+    echo "    entrypoint: [\"tail\", \"-f\", \"/dev/null\"]"
+    echo "    init: true"
+    echo "    working_dir: /project"
+    echo "    volumes:"
+    echo "      - type: bind"
+    echo "        source: \"$wt\""
+    echo "        target: /project"
+    if [ "$FW" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
+    echo "    labels:"
+    echo "      dev-factory: \"1\""
+    echo "      dev-factory.owner: \"$owner\""
+    echo "      dev-factory.worktree: \"$wt\""
+  } > "$COMPOSE_FILE"
+  rm -f "$OVERRIDE"
+}
+# what a command inside fw runs through: the idf image's entrypoint, which sources export.sh; nothing for pio
+FW_ENTRY=""; [ "$FW" = idf ] && FW_ENTRY=/opt/esp/entrypoint.sh
+
 live_projects() { # one per line: projects with a live owner file whose pid is alive
   [ -d "$STATE_DIR/live" ] || return 0
   for f in "$STATE_DIR"/live/*; do
@@ -250,11 +302,11 @@ ping_in_service() { compose "$1" "${EXEC_ARGS[@]}" sh -c "$PING_SH" ping "$PING_
 # run_check PROJECT OUTFILE: one run of environment.processCheck inside the service, its output in OUTFILE, bounded by
 # environment.checkTimeout where a `timeout` command exists (macOS has none unless coreutils is installed). Returns its exit code.
 run_check() {
-  local project="$1" out="$2" t files=(-f "$COMPOSE_FILE")
-  [ -f "$OVERRIDE" ] && files+=(-f "$OVERRIDE")
+  local project="$1" out="$2" t
+  compose_files
   t="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
-  if [ -n "$t" ]; then "$t" "$CHECK_TIMEOUT" docker compose "${files[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1
-  else docker compose "${files[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1; fi
+  if [ -n "$t" ]; then "$t" "$CHECK_TIMEOUT" docker compose "${COMPOSE_ARGS[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1
+  else docker compose "${COMPOSE_ARGS[@]}" -p "$project" "${EXEC_ARGS[@]}" bash -c "$PROCESS_CHECK" </dev/null >"$out" 2>&1; fi
 }
 
 # wait_verified PROJECT: until the stack is ready or READY_TIMEOUT passes. Ready is the ping inside the service (as the stack's own
@@ -367,6 +419,30 @@ do_verify_remote() {
   log "verify ok: remote $(env_get_path remote.env)"
 }
 
+# fw_check: the problems with the toolchain in fw, one per line, nothing when it answers. idf: `idf.py --version` reports the
+# release environment.idf.version pins (a leading v is ignored, and a suffix such as -dirty after it is the same release); pio:
+# `pio --version` answers. Read again on every verify: the image is the settings', not what env.json says.
+fw_check() {
+  local project="$1" out rc want got
+  if [ "$FW" = idf ]; then
+    out="$(compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" idf.py --version </dev/null 2>&1)"; rc=$?
+    want="$(cfg idf.version)"; want="${want#v}"
+    got="$(printf '%s\n' "$out" | sed -n 's/.*ESP-IDF v\{0,1\}\([0-9][0-9A-Za-z.+-]*\).*/\1/p' | tail -n 1)"
+    if [ "$rc" != 0 ]; then
+      echo "idf.py --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    elif [ -z "$got" ]; then
+      echo "idf.py --version in fw printed no ESP-IDF version: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    else
+      case "$got" in "$want"|"$want"-*) ;; *) echo "the toolchain in fw is ESP-IDF v$got, but environment.idf.version pins v$want (image $(fw_image_shown))" ;; esac
+    fi
+  else
+    out="$(compose "$project" "${EXEC_ARGS[@]}" pio --version </dev/null 2>&1)"; rc=$?
+    [ "$rc" = 0 ] || echo "pio --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+  fi
+  return 0
+}
+fw_image_shown() { node "$SELF_DIR/config.mjs" firmware-image 2>/dev/null || echo unknown; }
+
 do_verify() {
   if [ "$(env_get mode)" = remote ]; then do_verify_remote; return $?; fi
   if [ "$ENV_TYPE" = none ]; then
@@ -401,6 +477,10 @@ do_verify() {
   fi
   if [ -n "$PING_URL" ]; then
     ping_in_service "$project" || add "ping failed: $(url_shown "$PING_URL")"
+  fi
+  if [ -n "$FW" ]; then
+    local fw_problems; fw_problems="$(fw_check "$project")"
+    [ -n "$fw_problems" ] && add "$fw_problems"
   fi
   # the direct address is worked out again from the settings, never read back from env.json, which the run can write
   if [ "$(env_get mode)" = direct ] || [ "$(env_get ports)" = direct ]; then
@@ -561,7 +641,11 @@ do_up() {
   UP_RUNNING=1; STEP=settings
   [ -n "$REMOTE" ] && { STEP=remote; do_up_remote; return 0; }
   [ "$ENV_TYPE" = none ] && { do_up_none; return 0; }
-  [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
+  if [ -n "$FW" ]; then
+    FW_IMAGE="$(node "$SELF_DIR/config.mjs" firmware-image 2>&1)" || die "${FW_IMAGE#config: }"
+  else
+    [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
+  fi
   local project; project="$(project_for "$KEY")"
   local direct="" rc
   if [ "$PORTS" = direct ]; then
@@ -623,11 +707,19 @@ do_up() {
     echo "${DF_OWNER_PID:-$PPID}" > "$PORTS_DIR/ports.lock/owner"
   fi
 
-  write_override "$direct"
   local web=""
-  case "$PORTS" in canonical) web="$WEB_BASE_URL" ;; direct) web="$direct" ;; esac
-  write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$COMPOSE_FILE" override="$OVERRIDE" \
-    mode="$(want_mode)" ports="$PORTS" webBaseUrl="$web"
+  if [ -n "$FW" ]; then
+    write_fw_compose
+    # the command a builder runs a build or a host test with, as the skill and the guard's refusal name it
+    write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$COMPOSE_FILE" override="" \
+      mode="$(want_mode)" ports="$PORTS" webBaseUrl="" type="$FW" image="$FW_IMAGE" service=fw \
+      exec="docker compose -f $(printf '%q' "$COMPOSE_FILE") -p $project exec -T${SERVICE_USER:+ -u $(printf '%q' "$SERVICE_USER")} fw${FW_ENTRY:+ $FW_ENTRY}"
+  else
+    write_override "$direct"
+    case "$PORTS" in canonical) web="$WEB_BASE_URL" ;; direct) web="$direct" ;; esac
+    write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$COMPOSE_FILE" override="$OVERRIDE" \
+      mode="$(want_mode)" ports="$PORTS" webBaseUrl="$web"
+  fi
   mark_live "$project"
 
   local ok=0
@@ -638,9 +730,19 @@ do_up() {
   init_submodules || die "could not populate the submodules listed in environment.submodules"
   log "starting $project (ports $PORTS$([ "$DEVICE" = 1 ] && echo ", device"))"
   local out="$RUN_DIR/compose.out"
-  STEP=build
-  compose "$project" build 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
-  [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose build failed ($(exit_meaning "$rc"))"; }
+  if [ -n "$FW" ]; then
+    # nothing to build: the pinned image is pulled once, when this machine does not have it yet
+    STEP=pull
+    if ! docker image inspect "$FW_IMAGE" >/dev/null 2>&1; then
+      log "pulling $FW_IMAGE"
+      docker pull "$FW_IMAGE" 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
+      [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "could not pull $FW_IMAGE ($(exit_meaning "$rc")): check the name and tag, or run docker pull $FW_IMAGE"; }
+    fi
+  else
+    STEP=build
+    compose "$project" build 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose build failed ($(exit_meaning "$rc"))"; }
+  fi
   STEP=up
   compose "$project" up -d 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
   [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose up failed ($(exit_meaning "$rc"))"; }
@@ -719,6 +821,7 @@ do_down() {
   [ "$(env_get mode)" = "device" ] && bash "$SELF_DIR/mobile-env.sh" down --worktree "$WORKTREE"
   do_down_quiet "$project"
   rm -f "$ENV_JSON"
+  [ -n "$FW" ] && rm -f "$COMPOSE_FILE"
   log "down: $project"
 }
 

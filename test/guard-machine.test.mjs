@@ -387,6 +387,21 @@ test('the sealed-build-file record is run state: a ticket cannot seal its own ed
 	allowed('cat .dev-factory/env-sealed.json');
 });
 
+test('the compose file of a firmware stack is run state: a ticket cannot change the image or the mount its builds run in', () => {
+	denied('echo "services: {}" > .dev-factory/compose.fw.yml');
+	denied('sed -i s/v5.4.1/latest/ .dev-factory/compose.fw.yml');
+	const e = evaluateEdit({
+		filePath: '.dev-factory/compose.fw.yml',
+		root: '/work/app',
+		active: true,
+		run: { role: 'builder', key: 'APP-1' },
+		home: HOME,
+		stateDir: STATE,
+	});
+	assert.equal(e.deny, true);
+	allowed('cat .dev-factory/compose.fw.yml');
+});
+
 // ---- a read-only role may read one setting ----
 
 test('reviewers, debuggers and researchers may run config.mjs get for one setting, and nothing else of it', async () => {

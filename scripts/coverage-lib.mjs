@@ -151,7 +151,15 @@ const inside = (root, raw) => {
 // coverage.lcovPath as files: a path, a glob, or a list of them -> the lcov files that exist, repository-relative and sorted. A plain
 // path is looked up directly; a glob is matched against a walk that starts at the glob's fixed folder (`list(start)` stands in for
 // the walk in a test). Why something was not read (outside the repository, the walk's cap) is pushed onto notes.
-export function lcovFiles({ root, patterns, list, notes = [], maxEntries = MAX_WALK_ENTRIES }) {
+export function lcovFiles({
+	root,
+	patterns,
+	list,
+	notes = [],
+	maxEntries = MAX_WALK_ENTRIES,
+	setting = 'coverage.lcovPath',
+	what = 'coverage reports',
+}) {
 	const found = new Set();
 	const budget = { left: maxEntries, hit: false };
 	const walks = new Map();
@@ -181,8 +189,7 @@ export function lcovFiles({ root, patterns, list, notes = [], maxEntries = MAX_W
 			}
 		}
 	}
-	if (budget.hit)
-		notes.push(`the search for coverage reports stopped after ${maxEntries} entries: name the reports, or a narrower glob, in coverage.lcovPath`);
+	if (budget.hit) notes.push(`the search for ${what} stopped after ${maxEntries} entries: name the reports, or a narrower glob, in ${setting}`);
 	return [...found].sort();
 }
 
@@ -237,10 +244,172 @@ export const ranges = (lines) => {
 	return out.join(', ');
 };
 
-export function classifyTestFile(file, { unitGlobs = [], functionalGlobs = [] } = {}) {
+// testGlobs are more files that count as unit tests, added to unitGlobs rather than replacing them, so a repository whose tests
+// have no .test. in their name (a Unity test in test/test_foo.c, a pytest-embedded pytest_foo.py) names them without restating
+// the defaults.
+export function classifyTestFile(file, { unitGlobs = [], functionalGlobs = [], testGlobs = [] } = {}) {
 	if (functionalGlobs.map(globToRegExp).some((re) => re.test(file))) return 'functional';
-	if (unitGlobs.map(globToRegExp).some((re) => re.test(file))) return 'unit';
+	if ([...unitGlobs, ...testGlobs].map(globToRegExp).some((re) => re.test(file))) return 'unit';
 	return null;
+}
+
+// ---- JUnit XML: test results a runner wrote, rather than counts the builder typed ----
+// pytest (--junitxml, pytest-embedded included), PlatformIO (pio test --junit-output-path) and ctest (--output-junit) all write
+// it. A small reader over the tags, with no dependency: comments, CDATA, the declaration and DOCTYPE are dropped first (a
+// failure's CDATA can hold text that looks like a tag), then every tag is read in order and the nesting is checked, so a
+// truncated file, which is what a crashed run leaves, is not read as a shorter passing one.
+
+const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+export const xmlText = (s) =>
+	String(s).replace(/&(#x[0-9A-Fa-f]+|#\d+|[A-Za-z]+);/g, (m, e) => {
+		if (e[0] === '#') {
+			const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+			try {
+				return String.fromCodePoint(n);
+			} catch {
+				return m;
+			}
+		}
+		return ENTITIES[e] ?? m;
+	});
+
+const ATTR = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const attrsOf = (text) => {
+	const out = {};
+	for (const m of text.matchAll(ATTR)) out[m[1]] = xmlText(m[2] ?? m[3]);
+	return out;
+};
+const TAG = /<(\/?)([A-Za-z_][\w:.-]*)((?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
+const count = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 0);
+
+// -> { suites, tests, failures, errors, skipped, failing: [name], declared: {failures, errors} } counted from the <testcase>
+// elements, or null when the text is not a JUnit report (no <testsuites> or <testsuite> root, a tag left open, stray markup).
+// A test case is an error when it holds <error>, else failed when it holds <failure>, else skipped when it holds <skipped>.
+// declared is what the innermost suites' own failures and errors attributes say, kept to catch a suite that counts a failure
+// none of its cases shows.
+export function parseJunit(text) {
+	const body = String(text)
+		.replace(/^\uFEFF/, '')
+		.replace(/<!--[\s\S]*?-->/g, '')
+		.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
+		.replace(/<\?[\s\S]*?\?>/g, '')
+		.replace(/<!DOCTYPE[^>]*>/gi, '');
+	const stack = [];
+	const out = { suites: 0, tests: 0, failures: 0, errors: 0, skipped: 0, failing: [], declared: { failures: 0, errors: 0 } };
+	let root = null;
+	let last = 0;
+	let tc = null;
+	const suites = [];
+	const allSuites = [];
+	for (const m of body.matchAll(TAG)) {
+		// between two tags there may be text, never another '<': one that is left means markup this reader did not take as a tag
+		if (body.slice(last, m.index).includes('<')) return null;
+		last = m.index + m[0].length;
+		const [, close, name, attrText, selfClose] = m;
+		if (close) {
+			if (selfClose || stack.pop() !== name) return null;
+			if (name === 'testcase' && tc) {
+				const label = [tc.classname, tc.name].filter(Boolean).join('.') || '(unnamed)';
+				if (tc.state === 'error') out.errors++;
+				else if (tc.state === 'failure') out.failures++;
+				else if (tc.state === 'skipped') out.skipped++;
+				if (tc.state === 'error' || tc.state === 'failure') out.failing.push(label);
+				tc = null;
+			}
+			if (name === 'testsuite') suites.pop();
+			continue;
+		}
+		if (!root) {
+			if (name !== 'testsuites' && name !== 'testsuite') return null;
+			root = name;
+		} else if (!stack.length) return null; // a second root element
+		const attrs = attrsOf(attrText);
+		if (name === 'testsuite') {
+			out.suites++;
+			// inner: holds no suite of its own; only those suites' counts are summed, so a parent's totals are not counted twice
+			const s = { attrs, inner: true };
+			if (suites.length) suites.at(-1).inner = false;
+			allSuites.push(s);
+			if (!selfClose) suites.push(s);
+		} else if (name === 'testcase') {
+			if (tc) return null; // a test case inside a test case
+			out.tests++;
+			tc = { name: attrs.name, classname: attrs.classname, state: null };
+			if (selfClose) tc = null;
+		} else if (tc && (name === 'error' || name === 'failure' || name === 'skipped')) {
+			const rank = { skipped: 1, failure: 2, error: 3 };
+			if (!tc.state || rank[name] > rank[tc.state]) tc.state = name;
+		}
+		if (!selfClose) stack.push(name);
+	}
+	if (!root || stack.length || /</.test(body.slice(last))) return null;
+	for (const s of allSuites)
+		if (s.inner) {
+			out.declared.failures += count(s.attrs.failures);
+			out.declared.errors += count(s.attrs.errors);
+		}
+	return out;
+}
+
+const MAX_FAILING_NAMED = 10;
+
+// The JUnit files of one run as evidence: [{ file, text }] -> { files, totals, passing, failing, note }. It is passing only when
+// every file found is a report, at least one test ran (not skipped), none failed or errored, and no suite declares a failure its
+// cases do not show. A file that is not a report counts against it rather than being left out, because a crashed run leaves
+// exactly that.
+export function junitResults(reports, { patterns = [] } = {}) {
+	const files = [];
+	const totals = { suites: 0, tests: 0, failures: 0, errors: 0, skipped: 0 };
+	const failing = [];
+	let declaredOver = false;
+	for (const { file, text } of reports) {
+		const r = parseJunit(text);
+		if (!r || !r.tests) {
+			files.push({ path: file, evidence: false, why: r ? 'no test cases' : 'not a JUnit report' });
+			continue;
+		}
+		const { suites, tests, failures, errors, skipped } = r;
+		files.push({ path: file, evidence: true, suites, tests, failures, errors, skipped });
+		for (const k of Object.keys(totals)) totals[k] += r[k];
+		failing.push(...r.failing);
+		if (r.declared.failures + r.declared.errors > r.failures + r.errors) declaredOver = true;
+	}
+	const bad = files.filter((f) => !f.evidence);
+	const ran = totals.tests - totals.skipped;
+	let note = null;
+	const where = [patterns].flat().join(', ');
+	if (!reports.length)
+		note = `no JUnit results were found at ${where}: run the tests with JUnit output (pytest --junitxml, pio test --junit-output-path, ctest --output-junit), or check coverage.junitPath`;
+	else if (bad.length)
+		note = `${bad.map((f) => `${f.path} (${f.why})`).join(', ')} ${bad.length === 1 ? 'is' : 'are'} not evidence, and may be a run that stopped before it finished`;
+	else if (!ran) note = 'every test case was skipped, so no test ran';
+	else if (declaredOver) note = 'a suite declares more failures or errors than its test cases show';
+	const passing = reports.length > 0 && !bad.length && ran > 0 && !totals.failures && !totals.errors && !declaredOver;
+	return {
+		source: 'junit',
+		files,
+		totals,
+		passing,
+		failing: failing.slice(0, MAX_FAILING_NAMED),
+		moreFailing: Math.max(0, failing.length - MAX_FAILING_NAMED),
+		note,
+	};
+}
+
+export function resultsSummary(r) {
+	const out = [];
+	const t = r.totals;
+	const read = r.files.filter((f) => f.evidence).length;
+	if (read) {
+		const verdict = r.passing ? 'passing' : 'not passing';
+		out.push(
+			`test results (JUnit, read from ${read} file${read === 1 ? '' : 's'}): ${t.tests} tests in ${t.suites} suite(s), ${t.failures} failed, ${t.errors} errors, ${t.skipped} skipped: ${verdict}`,
+		);
+	}
+	if (r.failing.length) out.push(`  failed: ${r.failing.join(', ')}${r.moreFailing ? ` and ${r.moreFailing} more` : ''}`);
+	if (r.note) out.push(r.note);
+	if (!read && !r.note) out.push('no JUnit results were read');
+	return out.join('\n');
 }
 
 // lcovText (one report) or lcov (reports merged by mergeLcov); sources names the reports read, for the reader.
@@ -253,7 +422,9 @@ export function report({
 	lcovPath = 'coverage/lcov.info',
 	unitGlobs = [],
 	functionalGlobs = [],
+	testGlobs = [],
 	tests = null,
+	results = null,
 	warnings = [],
 }) {
 	const changed = addedLines(diff);
@@ -261,7 +432,7 @@ export function report({
 	const where = [lcovPath].flat().join(', ');
 	const changedTests = { unit: 0, functional: 0 };
 	for (const f of changed.keys()) {
-		const k = classifyTestFile(f, { unitGlobs, functionalGlobs });
+		const k = classifyTestFile(f, { unitGlobs, functionalGlobs, testGlobs });
 		if (k) changedTests[k]++;
 	}
 	const files = [];
@@ -304,6 +475,7 @@ export function report({
 		totals,
 		changedTests,
 		tests,
+		results,
 		note,
 		warnings,
 		sources: sources ?? (lcov && lcovText != null ? [{ path: where, files: lcov.size }] : []),
@@ -318,6 +490,7 @@ export function summary(r) {
 				out.push(
 					`${k} tests: ${r.tests[k].tests ?? '?'} in ${r.tests[k].suites ?? '?'} suite(s), ${r.tests[k].failed ?? 0} failed (reported by the builder)`,
 				);
+	if (r.results) out.push(resultsSummary(r.results));
 	out.push(`test files changed: ${r.changedTests.unit} unit, ${r.changedTests.functional} functional`);
 	if (r.note) out.push(r.note);
 	for (const w of r.warnings ?? []) out.push(w);

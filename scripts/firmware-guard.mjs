@@ -47,11 +47,34 @@ const PIO_FLASH_TARGET = /^(upload\w*|erase\w*|program\w*)$/;
 const PIO_HOST_ENV = /native|host|linux|desktop/i;
 const PYTHON = /^python[\d.]*$|^pypy[\d.]*$/;
 
-// The program a segment really runs past `python -m x`, `python path/x.py`, `uv run x` and `pio pkg exec -- x`, and its words.
+// Options of `docker compose`, its `exec`, and `docker exec` that take a value, so the word after them is not the service or command.
+const COMPOSE_VALUE = new Set([
+	'-f',
+	'--file',
+	'-p',
+	'--project-name',
+	'--env-file',
+	'--profile',
+	'--project-directory',
+	'--ansi',
+	'--progress',
+	'--parallel',
+]);
+const EXEC_VALUE = new Set(['-u', '--user', '-w', '--workdir', '-e', '--env', '--env-file', '--index', '--detach-keys']);
+const pastOptions = (words, valued) => {
+	let i = 0;
+	while (i < words.length && words[i].startsWith('-')) i += valued.has(words[i]) ? 2 : 1;
+	return i;
+};
+
+// The program a segment really runs past `python -m x`, `python path/x.py`, `uv run x`, `pio pkg exec -- x`, a container exec
+// (`docker compose ... exec -T fw x`, `docker exec c x`), the idf image's entrypoint (`/opt/esp/entrypoint.sh x`) and a timeout
+// inside them, and its words. timed: a timeout was among the wrappers, so a monitor there ends on its own.
 function program(cmd, args) {
 	let c = tool(cmd);
 	let a = args;
-	for (let i = 0; i < 4; i++) {
+	let timed = false;
+	for (let i = 0; i < 8; i++) {
 		if (PYTHON.test(c)) {
 			const j = a.findIndex((w) => !w.startsWith('-'));
 			if (a[0] === '-m' && a[1]) [c, a] = [tool(a[1]), a.slice(2)];
@@ -65,9 +88,29 @@ function program(cmd, args) {
 		} else if ((c === 'pio' || c === 'platformio') && a[0] === 'pkg' && a[1] === 'exec' && a.includes('--')) {
 			const rest = a.slice(a.indexOf('--') + 1);
 			[c, a] = [tool(rest[0]), rest.slice(1)];
+		} else if ((c === 'docker' && (a[0] === 'compose' || a[0] === 'exec')) || c === 'docker-compose') {
+			// a command run in the toolchain container is the same command: the container is where the builds run
+			let rest = c === 'docker' ? a.slice(1) : a;
+			if (c === 'docker-compose' || a[0] === 'compose') {
+				const sub = pastOptions(rest, COMPOSE_VALUE);
+				if (rest[sub] !== 'exec') break;
+				rest = rest.slice(sub + 1);
+			}
+			// past exec's options and the service (or container) name
+			const inner = rest.slice(pastOptions(rest, EXEC_VALUE) + 1);
+			if (!inner.length) break;
+			[c, a] = [tool(inner[0]), inner.slice(1)];
+		} else if (c === 'entrypoint.sh' && a.length) {
+			[c, a] = [tool(a[0]), a.slice(1)];
+		} else if ((c === 'timeout' || c === 'gtimeout') && a.length) {
+			let j = pastOptions(a, new Set(['-k', '--kill-after', '-s', '--signal']));
+			if (/^\d/.test(a[j] ?? '')) j++;
+			if (j >= a.length) break;
+			timed = true;
+			[c, a] = [tool(a[j]), a.slice(j + 1)];
 		} else break;
 	}
-	return { prog: c, words: a };
+	return { prog: c, words: a, timed };
 }
 
 // The value of an option written as `-x v`, `--long v` or `--long=v`.
@@ -132,10 +175,11 @@ function imageConfigs(image) {
 	return out;
 }
 
-// -> { kind: 'efuse'|'sign'|'flash'|'monitor', configs: [paths] } for a firmware command that is gated, else null.
+// -> { kind: 'efuse'|'sign'|'flash'|'monitor', configs: [paths], timed } for a firmware command that is gated, else null.
 export function classify(cmd, args, cwd = process.cwd()) {
-	const { prog, words } = program(cmd, args);
+	const { prog, words, timed } = program(cmd, args);
 	const at = (p) => path.resolve(cwd, p);
+	const monitor = timed ? { kind: 'monitor', timed } : { kind: 'monitor' };
 	if (prog === 'espefuse') {
 		const sub = words.find((w) => !w.startsWith('-') && ESPEFUSE_DENY.test(w));
 		return sub ? { kind: 'efuse' } : null;
@@ -162,12 +206,12 @@ export function classify(cmd, args, cwd = process.cwd()) {
 			const build = optionValue(words, ['-B', '--build-dir']);
 			return { kind: 'flash', configs: projectConfigs(dir, build) };
 		}
-		if (actions.includes('monitor')) return { kind: 'monitor' };
+		if (actions.includes('monitor')) return monitor;
 		return null;
 	}
 	if (prog === 'pio' || prog === 'platformio') {
 		const dir = at(optionValue(words, ['-d', '--project-dir']) ?? '.');
-		if (words[0] === 'device' && words[1] === 'monitor') return { kind: 'monitor' };
+		if (words[0] === 'device' && words[1] === 'monitor') return monitor;
 		if (words[0] === 'run') {
 			const targets = [];
 			for (let i = 1; i < words.length; i++) {
@@ -177,7 +221,7 @@ export function classify(cmd, args, cwd = process.cwd()) {
 			}
 			if (targets.some((t) => PIO_FLASH_TARGET.test(t)) || words.some((w) => w === '--upload-port' || w.startsWith('--upload-port=')))
 				return { kind: 'flash', configs: projectConfigs(dir) };
-			if (targets.includes('monitor')) return { kind: 'monitor' };
+			if (targets.includes('monitor')) return monitor;
 			return null;
 		}
 		// pio test uploads the test firmware to a board, unless it runs on the host or is told not to upload
@@ -214,6 +258,7 @@ export function denyFirmware(inv, ctx = {}, cwd = process.cwd(), readFile = read
 	if (found.kind === 'efuse') return EFUSE_WHY;
 	if (found.kind === 'sign') return SIGNING_WHY;
 	if (found.kind === 'monitor') {
+		if (found.timed) return null;
 		const at = tokens.findIndex((t) => base(t) === cmd || tool(t) === tool(cmd));
 		return timed(tokens.slice(0, Math.max(at, 0))) ? null : MONITOR_WHY;
 	}

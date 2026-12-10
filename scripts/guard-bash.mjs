@@ -62,7 +62,9 @@ function judge(evt, factory) {
 	} catch {
 		/* no readable config: fall back to the strictest reading below */
 	}
-	const containerOnly = environment.type === 'compose';
+	// a compose stack, or a firmware toolchain container (idf, pio) whose one service is fw: builds and tests run there
+	const firmware = environment.type === 'idf' || environment.type === 'pio';
+	const containerOnly = environment.type === 'compose' || firmware;
 	// the mobile app has no container: the device lane installs its dependencies on this machine (mobile.install), so its tests run here
 	let hostDirs = [];
 	try {
@@ -101,7 +103,7 @@ function judge(evt, factory) {
 		role: factory && run ? judgedRole(run) : run?.role,
 		containerOnly,
 		hostDirs,
-		service: environment.service,
+		service: firmware ? 'fw' : environment.service,
 		noAttribution,
 		takeover: takeoverOn(),
 	});

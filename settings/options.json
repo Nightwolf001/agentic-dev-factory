@@ -632,6 +632,24 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"environment.idf.version": {
+			"group": "Environment",
+			"title": "ESP-IDF version of the toolchain image",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.idf.image": {
+			"group": "Environment",
+			"title": "ESP-IDF image (instead of espressif/idf)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.pio.image": {
+			"group": "Environment",
+			"title": "PlatformIO toolchain image",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"environments": {
 			"group": "Environment",
 			"title": "Telemetry environments",
@@ -894,6 +912,24 @@
 		"coverage.functionalGlobs": {
 			"group": "Review and QA",
 			"title": "Functional test globs",
+			"type": "list",
+			"scopeHint": "project"
+		},
+		"coverage.testGlobs": {
+			"group": "Review and QA",
+			"title": "More test file globs (counted as unit tests)",
+			"type": "list",
+			"scopeHint": "project"
+		},
+		"coverage.results": {
+			"group": "Review and QA",
+			"title": "Where test results come from (lcov or junit)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"coverage.junitPath": {
+			"group": "Review and QA",
+			"title": "JUnit XML result files (paths or globs)",
 			"type": "list",
 			"scopeHint": "project"
 		},

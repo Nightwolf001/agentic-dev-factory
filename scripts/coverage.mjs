@@ -7,14 +7,16 @@
 //                    of the lines the change added, how many a test run reached (from the lcov files), and which it did not
 //
 // Settings: coverage.command (what produces the lcov file, run in the environment), coverage.lcovPath (a path or glob, or a list of
-// them: every report found is merged, hits summed), coverage.unitGlobs,
-// coverage.functionalGlobs (which changed files count as unit and functional tests).
+// them: every report found is merged, hits summed), coverage.unitGlobs, coverage.testGlobs (added to the unit ones),
+// coverage.functionalGlobs (which changed files count as unit and functional tests), coverage.results (lcov: the test counts are
+// the ones the builder reports; junit: they are read from the JUnit XML files coverage.junitPath finds, and a run with a failure
+// or an error, or a file that is not a report, is not passing evidence).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { baseFor, repoRoot } from '../bin/qa.mjs';
 import { get, load } from './config.mjs';
-import { lcovFiles, mergeLcov, parseLcov, report, summary } from './coverage-lib.mjs';
+import { junitResults, lcovFiles, mergeLcov, parseLcov, report, summary } from './coverage-lib.mjs';
 import { isMain } from './is-main.mjs';
 import { workRoot } from './run-context.mjs';
 
@@ -63,6 +65,15 @@ export function build({ root, base, lcov, cfg = load() }) {
 	const files = lcovFiles({ root, patterns: lcovPath, notes: warnings });
 	const reports = files.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') }));
 	const merged = reports.length ? mergeLcov(reports, { root }) : null;
+	let results = null;
+	if ((get('coverage.results', { config: cfg }) ?? 'lcov') === 'junit') {
+		const patterns = get('coverage.junitPath', { config: cfg }) ?? [];
+		const found = lcovFiles({ root, patterns, notes: warnings, setting: 'coverage.junitPath', what: 'test results' });
+		results = junitResults(
+			found.map((file) => ({ file, text: fs.readFileSync(path.join(root, file), 'utf8') })),
+			{ patterns },
+		);
+	}
 	return report({
 		diff,
 		lcov: merged,
@@ -71,7 +82,9 @@ export function build({ root, base, lcov, cfg = load() }) {
 		lcovPath,
 		unitGlobs: get('coverage.unitGlobs', { config: cfg }) ?? [],
 		functionalGlobs: get('coverage.functionalGlobs', { config: cfg }) ?? [],
+		testGlobs: get('coverage.testGlobs', { config: cfg }) ?? [],
 		tests: readTests(root),
+		results,
 		warnings,
 	});
 }

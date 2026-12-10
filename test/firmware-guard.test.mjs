@@ -164,6 +164,45 @@ test('the flasher holding a lock is refused a build that enables Secure Boot or 
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// The toolchain container is where firmware builds run (environment.type idf or pio): a flash, an eFuse burn or a monitor sent into it
+// through docker compose exec is the same command, and is judged the same.
+test('commands run in the toolchain container are judged as the command itself', () => {
+	const idf = 'docker compose -f /w/.dev-factory/compose.fw.yml -p df-app-1 exec -T fw /opt/esp/entrypoint.sh';
+	const pio = 'docker compose -f /w/.dev-factory/compose.fw.yml -p df-app-1 exec -T -u 1000 fw';
+	for (const role of ROLES) {
+		denied(`${idf} idf.py efuse-burn FLASH_CRYPT_CNT 1`, { role, boardLock: 'b1' }, 'eFuse');
+		denied(`${idf} espefuse.py burn_efuse JTAG_DISABLE 1`, { role }, 'eFuse');
+		denied(`${idf} idf.py secure-sign-data key.pem`, { role }, 'signing');
+		denied(`docker exec df-app-1-fw-1 espsecure.py generate_signing_key k.pem`, { role }, 'signing');
+	}
+	for (const role of ROLES.filter((r) => r !== 'flasher')) {
+		for (const c of [
+			`${idf} idf.py flash`,
+			`${idf} idf.py build flash`,
+			`${idf} idf.py -p /dev/ttyUSB0 erase-flash`,
+			`${pio} pio run -t upload`,
+			`${pio} pio test -e cyd`,
+			`${idf} python -m esptool write_flash 0x0 build/app.bin`,
+			'docker-compose -p df-app-1 exec fw idf.py app-flash',
+			`docker compose --project-name df-app-1 exec --user 0 --workdir /project fw idf.py flash`,
+		])
+			denied(c, { role }, 'flasher');
+	}
+	for (const c of [`${idf} idf.py monitor`, `${pio} pio device monitor`, `${pio} pio run -t monitor`]) denied(c, {}, MONITOR_WHY.slice(0, 30));
+	for (const c of [`${idf} timeout 30 idf.py monitor`, `timeout 30 ${idf} idf.py monitor`, `${pio} timeout -k 5 20 pio device monitor`]) allowed(c);
+	for (const c of [
+		`${idf} idf.py build`,
+		`${pio} pio run -e cyd`,
+		`${pio} pio test -e native`,
+		`${idf} idf.py qemu`,
+		'docker compose -p df-app-1 ps',
+	])
+		allowed(c);
+	assert.equal(classify('docker', ['compose', '-p', 'x', 'exec', '-T', 'fw', '/opt/esp/entrypoint.sh', 'idf.py', 'flash']).kind, 'flash');
+	assert.equal(classify('docker', ['compose', '-p', 'x', 'logs', 'fw']), null);
+	assert.equal(classify('docker', ['exec', 'c']), null);
+});
+
 test('classify and enablesSecurity read the forms they are given', () => {
 	assert.equal(classify('idf.py', ['build']), null);
 	assert.equal(classify('idf.py', ['flash']).kind, 'flash');

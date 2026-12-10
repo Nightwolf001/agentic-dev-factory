@@ -7,12 +7,14 @@ import { test } from 'node:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
 	findRepoConfig,
+	firmwareImage,
 	get,
 	isLegacyConfig,
 	layers,
 	load,
 	merge,
 	notices,
+	pinnedImage,
 	requiredServers,
 	setIn,
 	sourceOf,
@@ -109,7 +111,7 @@ test('new blocks are validated', () => {
 	assert.ok(p.some((x) => /specialistAxes\.bogus/.test(x)));
 	assert.ok(p.includes('debug.maxDebugRounds must be a non-negative integer'));
 	assert.ok(p.some((x) => /invalid pattern/.test(x)));
-	assert.ok(p.includes('environment.type must be none or compose'));
+	assert.ok(p.includes('environment.type must be none, compose, idf or pio'));
 	assert.ok(p.includes('missing environments.dev'));
 });
 
@@ -117,6 +119,69 @@ test('a compose environment names its service', () => {
 	const c = load();
 	c.environment = { type: 'compose', composeFile: 'c.yml', service: null };
 	assert.ok(validate(c).includes('environment.service is required when environment.type is compose'));
+});
+
+// A firmware environment runs its builds in one pinned image: the version or the tag must say exactly which, never latest.
+test('an idf environment needs a pinned ESP-IDF version, and an idf image override must be pinned too', () => {
+	const fw = (environment) => {
+		const c = load();
+		c.environment = { ...c.environment, ...environment };
+		return validate(c);
+	};
+	for (const version of ['v5.4.1', '5.4.1', 'v6.0', '5.3']) {
+		assert.deepEqual(fw({ type: 'idf', idf: { version, image: null } }), [], version);
+		assert.equal(firmwareImage({ environment: { type: 'idf', idf: { version } } }).image, `espressif/idf:v${version.replace(/^v/, '')}`);
+	}
+	for (const version of [null, 'latest', 'v5', 'release-v5.4', 'v5.4.1-rc', 'v5.4.x', 5.4]) {
+		const p = fw({ type: 'idf', idf: { version, image: null } });
+		assert.ok(
+			p.some((x) => /^environment\.idf\.version must be an ESP-IDF release such as v5\.4\.1, 5\.4\.1 or v6\.0/.test(x)),
+			`${version}: ${p}`,
+		);
+	}
+	assert.deepEqual(fw({ type: 'idf', idf: { version: 'v5.4.1', image: 'mirror.local:5000/espressif/idf:v5.4.1' } }), []);
+	assert.ok(fw({ type: 'idf', idf: { version: 'v5.4.1', image: 'espressif/idf:latest' } }).some((x) => /environment\.idf\.image must be/.test(x)));
+	assert.ok(fw({ type: 'idf', idf: { version: 'v5.4.1', image: 'espressif/idf' } }).some((x) => /environment\.idf\.image must be/.test(x)));
+	// a value set for a type not in use is still checked, so changing the type later cannot bring in a bad one
+	assert.ok(fw({ type: 'none', idf: { version: 'latest', image: null } }).some((x) => /environment\.idf\.version must be/.test(x)));
+	// the setup steps run in fw, so they are checked as for compose
+	assert.ok(fw({ type: 'idf', idf: { version: 'v5.4.1', image: null }, setup: [42] }).some((x) => /environment\.setup must be a list/.test(x)));
+});
+
+test('a pio environment needs its own image, pinned by a tag that is not latest or by a digest', () => {
+	const fw = (image) => {
+		const c = load();
+		c.environment = { ...c.environment, type: 'pio', pio: { image } };
+		return validate(c);
+	};
+	for (const image of ['example/platformio:6.1.16', 'registry.local:5000/team/pio:2024.1', `example/pio@sha256:${'a'.repeat(64)}`])
+		assert.deepEqual(fw(image), [], image);
+	for (const image of [null, '', 'example/platformio', 'example/platformio:latest', 'registry.local:5000/pio', 'bad image:1', 'x@sha256:short']) {
+		const p = fw(image);
+		assert.ok(
+			p.some((x) => /^environment\.pio\.image must name a PlatformIO image with a tag that is not latest/.test(x)),
+			`${image}: ${p}`,
+		);
+	}
+	assert.equal(pinnedImage('host:5000/name'), false, 'a registry port is not a tag');
+	assert.equal(pinnedImage('host:5000/name:1.0'), true);
+});
+
+test('config.mjs firmware-image prints the pinned image, or the reason there is none', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fw-image-'));
+	fs.mkdirSync(path.join(dir, '.devfactory'));
+	const cli = path.join(import.meta.dirname, '..', 'scripts', 'config.mjs');
+	const at = (environment) => {
+		fs.writeFileSync(path.join(dir, '.devfactory', 'config.json'), JSON.stringify({ environment }));
+		return spawnSync(process.execPath, [cli, 'firmware-image'], { cwd: dir, encoding: 'utf8' });
+	};
+	const idf = at({ type: 'idf', idf: { version: '5.4.1' } });
+	assert.equal(idf.status, 0, idf.stderr);
+	assert.equal(idf.stdout.trim(), 'espressif/idf:v5.4.1');
+	assert.equal(at({ type: 'pio', pio: { image: 'example/platformio:6.1.16' } }).stdout.trim(), 'example/platformio:6.1.16');
+	const none = at({ type: 'none' });
+	assert.equal(none.status, 1);
+	assert.match(none.stderr, /environment\.type none has no toolchain image/);
 });
 
 test('resume cap overrides as a number', () => {

@@ -180,7 +180,14 @@
 		"seedCommand": null,
 		"submodules": [],
 		"buildFiles": [],
-		"preCommit": null
+		"preCommit": null,
+		"idf": {
+			"version": null,
+			"image": null
+		},
+		"pio": {
+			"image": null
+		}
 	},
 	"scheduler": {
 		"intervalMinutes": 5,
@@ -207,7 +214,10 @@
 		"command": null,
 		"lcovPath": ["coverage/lcov.info"],
 		"unitGlobs": ["**/*.test.*", "**/__tests__/**", "**/*.unit.*"],
-		"functionalGlobs": ["**/*.e2e.*", "**/e2e/**", "**/*.functional.*", "**/functional/**", "**/*.integration.*"]
+		"functionalGlobs": ["**/*.e2e.*", "**/e2e/**", "**/*.functional.*", "**/functional/**", "**/*.integration.*"],
+		"testGlobs": [],
+		"results": "lcov",
+		"junitPath": []
 	},
 	"alerts": {
 		"notify": false

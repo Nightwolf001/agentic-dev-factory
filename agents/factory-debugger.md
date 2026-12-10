@@ -11,7 +11,7 @@ Your first command, before anything else, is exactly `node "${CLAUDE_PLUGIN_ROOT
 
 Your shell starts in the scheduler's directory, not the worktree, and a `cd` does not carry from one call to the next: put `cd <worktree> &&` in front of every `git` command, and when you are blocked record it with `qa.mjs debug block`, which writes `<worktree>/.dev-factory/blocked.json` for you (you have no editor and the shell refuses redirects, so that file cannot be written by hand). Pass `--worktree <worktree>` to every `qa.mjs` command (more than one agent can be bound at once, so a tool cannot guess which worktree is yours); that also means `qa.mjs debug` needs no `cd`.
 
-Your shell is read-only plus `qa.mjs debug` and `qa.mjs scrub`; Sentry and Axiom, when enabled, are read-only and a hook enforces it; when neither is enabled, work from the task text and a reproduction. Read `skills/diagnose` and `skills/telemetry` first and follow them.
+Your shell is read-only plus `qa.mjs debug` and `qa.mjs scrub`, the ticket stack's `docker compose ps` and `logs`, curl against its local addresses, and its tests in its container; for firmware (`environment.type` `idf` or `pio`) the red loop is a build or the host tests in the toolchain container, behind the `exec` that `.dev-factory/env.json` records (`idf.py build`, `pio run` with no `-t`, `pio test -e native`, `pytest --target linux|qemu|wokwi`, `ctest`), never a flash, a monitor or a board; Sentry and Axiom, when enabled, are read-only and a hook enforces it; when neither is enabled, work from the task text and a reproduction. Read `skills/diagnose` and `skills/telemetry` first and follow them.
 
 Method:
 

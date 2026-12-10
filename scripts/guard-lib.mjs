@@ -1058,11 +1058,105 @@ const REVIEWER_ALLOWED = [
 	/^find\b(?!.*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b)/,
 ];
 
+// Firmware builds and host tests a read-only role may run, in the ticket's toolchain container only (the env.json `exec`:
+// `docker compose -f <file> -p <project> exec -T fw`, plus /opt/esp/entrypoint.sh for idf): on the host they would use whatever
+// toolchain its user exported. Each form builds or runs tests without a board; flashing, monitoring and eFuse commands are refused
+// earlier, by firmware-guard.mjs, for every role, and any other action, target or word keeps the command off this list.
+const FW_EXEC =
+	/^docker\s+compose\s+(-f\s+\S+\s+)*(-p\s+\S+\s+)?exec\s+-T\s+(-u\s+\S+\s+)?(-w\s+\S+\s+)?[A-Za-z][\w.-]*\s+(\/opt\/esp\/entrypoint\.sh\s+)?(.+)$/;
+const FW_WORD = /^[\w./:=@%+,-]+$/;
+const IDF_READ_ACTIONS = new Set(['build', 'size', 'size-components', 'size-files', 'clang-check']);
+const PYTEST_HOST_TARGETS = new Set(['linux', 'qemu', 'wokwi']);
+
+// The words of a command as options with values (`-e x`, `--env=x`), flags and other words, or null when a word is not one the list
+// knows. valued: options that take a value; flags: options that take none.
+function fwWords(words, valued, flags) {
+	const opts = [];
+	const rest = [];
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		const eq = w.indexOf('=');
+		if (w.startsWith('--') && eq > 0 && valued.has(w.slice(0, eq))) opts.push([w.slice(0, eq), w.slice(eq + 1)]);
+		else if (valued.has(w)) {
+			if (i + 1 >= words.length) return null;
+			opts.push([w, words[++i]]);
+		} else if (flags.has(w)) opts.push([w, true]);
+		else if (w.startsWith('-')) return null;
+		else rest.push(w);
+	}
+	return { opts, rest };
+}
+
+function firmwareReadOnly(words) {
+	const [cmd, ...args] = words;
+	if (cmd === 'idf.py') {
+		const p = fwWords(args, new Set(['-C', '--project-dir', '-B', '--build-dir']), new Set(['-v', '--verbose', '--no-hints']));
+		return Boolean(p) && p.rest.length === 1 && IDF_READ_ACTIONS.has(p.rest[0]);
+	}
+	if ((cmd === 'pio' || cmd === 'platformio') && args[0] === 'run') {
+		// no -t/--target (upload, monitor) and no --upload-port: a plain build
+		const p = fwWords(
+			args.slice(1),
+			new Set(['-e', '--environment', '-d', '--project-dir', '-j', '--jobs']),
+			new Set(['-s', '--silent', '-v', '--verbose']),
+		);
+		return Boolean(p) && p.rest.length === 0;
+	}
+	if ((cmd === 'pio' || cmd === 'platformio') && args[0] === 'test') {
+		const p = fwWords(
+			args.slice(1),
+			new Set(['-e', '--environment', '-d', '--project-dir', '-f', '--filter', '-i', '--ignore']),
+			new Set(['-v', '-vv', '-vvv', '--verbose', '--without-uploading', '--without-testing']),
+		);
+		if (!p || p.rest.length) return false;
+		const envs = p.opts.filter(([o]) => o === '-e' || o === '--environment').map(([, v]) => v);
+		// the native env runs on the container itself; any other env only with --without-uploading, which never reaches a board
+		return p.opts.some(([o]) => o === '--without-uploading') || (envs.length > 0 && envs.every((e) => e === 'native'));
+	}
+	const py = /^python3?$/.test(cmd) && args[0] === '-m' && args[1] === 'pytest';
+	if (cmd === 'pytest' || py) {
+		// pytest-embedded: linux, qemu and wokwi run without a board; an esp32* target needs one
+		const rest = py ? args.slice(2) : args;
+		const targets = [];
+		for (let i = 0; i < rest.length; i++) {
+			if (rest[i] === '--target') targets.push(rest[++i]);
+			else if (rest[i].startsWith('--target=')) targets.push(rest[i].slice(9));
+			else if (/^--(port|flash|erase|skip-autoflash)/.test(rest[i])) return false;
+		}
+		return targets.length > 0 && targets.every((t) => PYTEST_HOST_TARGETS.has(t));
+	}
+	if (cmd === 'ctest') {
+		const p = fwWords(
+			args,
+			new Set(['--test-dir', '-R', '--tests-regex', '-E', '--exclude-regex', '-j', '--parallel']),
+			new Set(['--output-on-failure', '-V', '--verbose']),
+		);
+		return Boolean(p) && p.rest.length === 0;
+	}
+	return false;
+}
+
+// A matcher in the shape of the regexes beside it (.test(seg)), for the read-only allowlists.
+const FIRMWARE_IN_CONTAINER = {
+	test(seg) {
+		const m = FW_EXEC.exec(seg.trim());
+		if (!m) return false;
+		// errors to the output, as the other test commands may: the pipe after it is a segment of its own
+		const words = m[m.length - 1]
+			.replace(/\s+2>&1$/, '')
+			.trim()
+			.split(/\s+/);
+		return words.every((w) => FW_WORD.test(w)) && firmwareReadOnly(words);
+	},
+};
+
 // A reviewer also runs the repository's tests, so a review rests on a run and not only on the builder's word.
 const REVIEWER_EXTRA = [
 	// the repository's own test runners and type check, on this machine or in the ticket's devcontainer. Jest never writes snapshots here (--ci is added by the agent file; -u is refused).
 	/^(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))(npx\s+(jest|vitest(\s+run)?|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|jest|vitest))(\s|$)/,
 	/^docker\s+compose\s+(-f\s+\S+\s+)*(-p\s+\S+\s+)?exec\s+-T\s+(-u\s+\S+\s+)?(-w\s+\S+\s+)?[A-Za-z][\w.-]*\s+(npx\s+(vitest|jest|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|vitest|jest))\b(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))/,
+	// firmware: a rebuild, a size report, a static check or the host tests, in the toolchain container
+	FIRMWARE_IN_CONTAINER,
 ];
 
 // A debugger also reads the ticket's own stack (compose ps and logs, pm2 logs and process list, curl against
@@ -1074,6 +1168,8 @@ const DEBUGGER_EXTRA = [
 	// the red loop: a test runner or curl inside the ticket's own devcontainer
 	/^docker\s+compose\s+(-f\s+\S+\s+)*(-p\s+\S+\s+)?exec\s+-T\s+(-u\s+\S+\s+)?(-w\s+\S+\s+)?[A-Za-z][\w.-]*\s+(npx\s+(vitest|jest|playwright\s+test)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|vitest|jest))\b/,
 	// the whole segment must be one plain URL: a trailing $(...) or second URL is not a read of the ticket stack
+	// the firmware red loop: a build or the host tests in the toolchain container
+	FIRMWARE_IN_CONTAINER,
 	/^curl\s+(-[ksfSLI]+\s+)*https?:\/\/(localhost|127\.0\.0\.1|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(local|localhost|test))(:\d+)?(\/[\w\-./?=%:,+@]*)?$/,
 ];
 const CURL_WRITE = /\s(-X|--request|-d|--data\S*|-F|--form|-T|--upload-file|-o|--output|-O)\b/;
@@ -1104,9 +1200,9 @@ function denyForReadOnly(seg, extra = []) {
 	)
 		return 'uniq may not write an output file';
 	if ([...REVIEWER_ALLOWED, ...extra].some((re) => re.test(seg))) return null;
-	return extra.length
-		? 'a debugger may only read the diff, the ticket stack logs and record through qa.mjs debug'
-		: 'a reviewer may only read the diff and record its review (git diff/log/show, grep, ls, cat, qa.mjs review)';
+	return extra === DEBUGGER_EXTRA
+		? 'a debugger may only read the diff and the ticket stack logs, run its tests in its container (firmware builds and host tests in the toolchain container) and record through qa.mjs debug'
+		: 'a reviewer may only read the diff, run the repository tests (firmware builds and host tests in the toolchain container) and record its review (git diff/log/show, grep, ls, cat, qa.mjs review)';
 }
 
 // The words qa.mjs reads as commands, the way its own parser does: every word up to `--` that is not an option (`--x`) or the value
@@ -1146,6 +1242,14 @@ function qaReviewWords(cmd, args) {
 // words without a shell, so this is exactly what runs).
 const quoteWord = (w) => (/^[A-Za-z0-9_\-.,/:=@%+]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
 
+// Where the claim of `qa.mjs review run ... -- <claim>` starts among a segment's words (its `--`), or -1 when it cannot be told apart.
+function claimStart(tokens, review) {
+	const dash = review.indexOf('--');
+	if (dash < 0) return -1;
+	const at = tokens.length - (review.length - dash - 1) - 1;
+	return at > 0 && tokens[at] === '--' ? at : -1;
+}
+
 // Whether a reviewer may run this one command as a claim of the peer step (qa.mjs review run -- <command>): one plain command its own
 // shell rules allow (reads and the repository's tests), never the recorder itself.
 export function reviewerMayRun(command) {
@@ -1153,7 +1257,9 @@ export function reviewerMayRun(command) {
 	if (!c || /(^|[\s/'"])qa\.mjs\b/.test(c)) return false;
 	try {
 		const segs = segments(c, 0, {});
-		return segs.length === 1 && denyForReadOnly(segs[0], REVIEWER_EXTRA) === null;
+		if (segs.length !== 1) return false;
+		const { cmd, tokens } = invocation(segs[0]);
+		return denyCommon(segs[0], tokens, cmd, {}, 'reviewer') === null && denyForReadOnly(segs[0], REVIEWER_EXTRA) === null;
 	} catch {
 		return false;
 	}
@@ -1923,9 +2029,13 @@ function judge(command, ctx) {
 		const deny = (why) => ({ deny: true, reason: `dev-factory guard: ${why} [${seg.slice(0, 80)}]` });
 		// the message of a commit or of PR text is prose: ".env" or "rm" in it is not a command touching a file
 		const prose = writesText(cmd, args);
+		// the claim of `qa.mjs review run -- <claim>` is a command of its own, which qa.mjs runs without a shell; it is judged on its
+		// own below (reviewerMayRun, these common rules included), so `docker compose -p <project>` there is not `node -p`
+		const review = qaReviewWords(cmd, args);
+		const claimAt = review && review[0] === 'run' ? claimStart(tokens, review) : -1;
 		const common = denyCommon(
-			prose ? stripMessages(cmd, tokens).join(' ') : seg,
-			prose ? stripMessages(cmd, tokens) : tokens,
+			prose ? stripMessages(cmd, tokens).join(' ') : claimAt >= 0 ? inv.raw.slice(0, claimAt).join(' ') : seg,
+			prose ? stripMessages(cmd, tokens) : claimAt >= 0 ? tokens.slice(0, claimAt) : tokens,
 			cmd,
 			st.vars,
 			ctx.role,
@@ -1959,7 +2069,6 @@ function judge(command, ctx) {
 			return deny('run-context.mjs is run only by the scheduler; a factory agent binds with the exact bind command and nothing else');
 		// the peer step: a skip stands in for a review, so only the scheduler records one; a claim a reviewer runs through the recorder
 		// is judged by the reviewer's own rules, as if typed here
-		const review = qaReviewWords(cmd, args);
 		if (review && FACTORY_ROLES.has(ctx.role) && review[0] === 'skip')
 			return deny("qa.mjs review skip is the scheduler's: only it records that the peer step did not run");
 		if (review && review[0] === 'run') {
@@ -2037,14 +2146,22 @@ function judge(command, ctx) {
 		) {
 			reason = `dependencies are installed and tests run inside the ticket's environment container, not on the host (docker compose exec ... ${ctx.service || '<service>'} ...)`;
 		}
+		// a firmware build or host test on this machine would use whatever toolchain its user exported, not the pinned one
+		if (!reason && ctx.containerOnly && !runsInContainer(index) && !inHostDir(st.cwd, ctx.hostDirs) && HOST_FIRMWARE.test(body)) {
+			const project = ctx.key ? ownProject(ctx.key) : 'df-<key>';
+			reason = `firmware builds and tests run inside the ticket's toolchain container, not on the host (docker compose -p ${project} exec -T ${ctx.service || 'fw'} ...)`;
+		}
 		if (reason) return deny(reason);
 	}
 	return { deny: false };
 }
 
+// Firmware builds and host test runners: idf.py, pio or platformio run and test, pytest (bare or as python -m) and ctest.
+const HOST_FIRMWARE = /^(idf\.py\b|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(python3?\s+-m\s+)?pytest\b|ctest\b)/;
+
 // Shell writes to the factory directory (its own QA cases aside), run state, evidence and review records, hook wiring and husky are refused.
 const PROTECTED_BASH =
-	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.override\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
+	/\.factory\/tasks\/|\.dev-factory\/(review|qa|evidence|debug)(\/|\s|$)|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|(^|[\s/'"])dev-factory\/(?!qa\/cases\/)|\.dev-factory\/compose\.(override|fw)\.yml|(^|[\s/'"])dev-factory\.config\.json|\.claude\/|\.github\/workflows|\.husky\//;
 // Besides redirects and the commands that write the files they name, an option that names where a command writes counts too:
 // `-o FILE` and `--output FILE` (git archive, curl, sort, cc, zip; grep's and rg's -o only prints), wget's -O and -P, tar's -C and
 // --directory, unzip's -d, rsync and --target-directory. Without them `git archive -o .dev-factory/qa/run-1.json HEAD` rewrote a
@@ -2210,7 +2327,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	// the installed plugin is outside the worktree, in the plugin cache: no ticket edits it by absolute path
 	if (/(^|\/)\.claude\/plugins\//i.test(abs)) return { deny: true, reason: 'dev-factory guard: the installed plugin is not edited by a ticket' };
 	const protectedPath =
-		/^(dev-factory\.config\.json$|\.factory\/(tasks|qa\/cases)\/|dev-factory\/|\.claude\/|\.github\/|\.husky\/|\.dev-factory\/(review|qa|evidence|debug)\/|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|\.dev-factory\/compose\.override\.yml)/i.test(
+		/^(dev-factory\.config\.json$|\.factory\/(tasks|qa\/cases)\/|dev-factory\/|\.claude\/|\.github\/|\.husky\/|\.dev-factory\/(review|qa|evidence|debug)\/|\.dev-factory\/((run|env|env-failure|env-sealed|env-prechanged)\.json|(metro|emulator)\.pid)|\.dev-factory\/compose\.(override|fw)\.yml)/i.test(
 			rel,
 		);
 	if (protectedPath && !ownCase) {
