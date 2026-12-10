@@ -10,6 +10,8 @@
 //   wokwi-run.mjs token [--worktree DIR]                       exit 0 when the token is there to pass, 1 when not (never prints it)
 //   wokwi-run.mjs minutes [--json | --lines]                   the minutes the ledger holds for the last 30 days against the budget
 //
+// With qa.firmware.heapMinFreeBytes set, a wokwi-cli run gets `--heap-min-free <n>` (wokwi-cli 0.29 or later), so the simulator
+// watches the free heap and fails the run below it.
 // `run` exits with the command's own status, so wokwi-cli's 42 (its timeout) reaches `qa.mjs record --exit-code 42`, a timeout
 // and never a pass; a signal is 128 plus its number. The ledger line: {key, run, role, project, tool, seconds, exit, at}.
 import { spawn } from 'node:child_process';
@@ -77,6 +79,21 @@ export function plan({ worktree, command, cfg = load(undefined, { from: worktree
 	// 42 is how a run that ran out of time is told from one that failed or passed: another code would hide it
 	if (command.some((a) => /^--timeout-exit-code(=|$)/.test(a)))
 		throw new WokwiError('--timeout-exit-code is not changed: exit 42 is what marks a Wokwi run that ran out of time (a timeout, never a pass)');
+	// qa.firmware.heapMinFreeBytes: wokwi-cli's heap monitor fails the run (exit 1, `free heap N dropped below M bytes`) under it, and
+	// its samples land in the transcript, where qa.mjs judges them. A limit given by hand may be stricter, never looser.
+	const heapMin = get('qa.firmware.heapMinFreeBytes', { config: cfg });
+	let cmd = command;
+	if (tool === 'wokwi-cli' && Number.isInteger(heapMin)) {
+		const i = command.findIndex((a) => /^--heap-min-free(=|$)/.test(a));
+		if (i < 0) cmd = [first, '--heap-min-free', String(heapMin), ...rest];
+		else {
+			const v = command[i].includes('=') ? command[i].split('=')[1] : command[i + 1];
+			if (!/^\d+$/.test(String(v)) || Number(v) < heapMin)
+				throw new WokwiError(
+					`--heap-min-free ${v} is looser than qa.firmware.heapMinFreeBytes ${heapMin}; leave it out and the runner passes the setting`,
+				);
+		}
+	}
 	const projectDir = get('environment.wokwi.projectDir', { config: cfg }) || '.';
 	const workdir = tool === 'wokwi-cli' ? path.posix.join('/project', projectDir.split(path.sep).join('/')) : '/project';
 	const user = get('environment.user', { config: cfg });
@@ -96,7 +113,7 @@ export function plan({ worktree, command, cfg = load(undefined, { from: worktree
 		workdir,
 		'fw',
 		...entry,
-		...command,
+		...cmd,
 	];
 	return {
 		argv,

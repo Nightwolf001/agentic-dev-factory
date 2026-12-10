@@ -45,6 +45,12 @@
 		"enabled": true,
 		"presets": ["esp", "wokwi"]
 	},
+	"qa": {
+		"firmware": {
+			"sizeBudget": { "flashBytes": 16384, "dramBytes": 2048, "iramBytes": 1024 },
+			"heapMinFreeBytes": 60000
+		}
+	},
 	"coverage": {
 		"testGlobs": ["**/test/**/*.c", "**/test/**/*.cpp", "**/pytest_*.py"],
 		"results": "junit",

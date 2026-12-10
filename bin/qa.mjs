@@ -7,7 +7,9 @@
 //                                                        or once one failure (same case, same normalised assertion) is in 3 runs
 //   qa.mjs record  --run N --case SLUG --status pass|fail --assertion TEXT [--screenshot FILE] [--video FILE] [--log FILE] [--kind worker --evidence-file FILE] [--step N]
 //                  [--serial FILE [--exit-code N]] [--junit FILE]   a fw case: the serial log judged against its Expect and Fail lines
-//                  and the crash signatures (exit 124 or 42 is a timeout), and the JUnit XML pytest-embedded wrote
+//                  and the crash signatures (exit 124 or 42 is a timeout) and qa.firmware.heapMinFreeBytes, and the JUnit XML pytest-embedded wrote
+//                  [--size FILE]   idf.py size --diff output judged against qa.firmware.sizeBudget (verify requires one when the budget is set)
+//                  [--backtrace FILE] [--coredump FILE]   decoded crash evidence for a failed fw case; never passes one
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
 //   qa.mjs done    --run N
 //   qa.mjs bench   --run N   with qa.bench on: time each probe and case of the run against the same steps at the merge base
@@ -477,28 +479,63 @@ export const MAX_SERIAL_KEEP_BYTES = 32 * 1024;
 export const MAX_JUNIT_BYTES = 1024 * 1024;
 
 // The lines a fw case names under `## Expect` (each must appear in the serial log) and `## Fail` (none may), one per list item,
-// matched as a literal piece of a line; backticks around an item are taken off.
+// matched as a literal piece of a line; backticks around an item are taken off. `## Heap` may hold one item,
+// `not measured: <reason>`, for a case whose capture cannot report the heap (the linux target has no ESP heap): `heapOff` is the reason.
 export function fwCaseLines(text) {
-	const out = { expect: [], fail: [] };
+	const out = { expect: [], fail: [], heapOff: null };
 	let into = null;
 	for (const line of String(text).split('\n')) {
 		const h = /^#{1,6}\s+(.+?)\s*$/.exec(line);
 		if (h) {
 			const t = h[1].toLowerCase();
-			into = t === 'expect' ? 'expect' : t === 'fail' ? 'fail' : null;
+			into = ['expect', 'fail', 'heap'].includes(t) ? t : null;
 			continue;
 		}
 		const item = into && /^\s*[-*]\s+(.+?)\s*$/.exec(line);
 		if (!item) continue;
 		const v = item[1].replace(/^`(.+)`$/, '$1');
-		if (v.trim()) out[into].push(v);
+		if (into === 'heap') {
+			const off = /^not measured:\s*(.+)$/i.exec(v.trim());
+			if (off && off[1].trim().length >= MIN_HEAP_OFF_CHARS) out.heapOff = off[1].trim();
+		} else if (v.trim()) out[into].push(v);
 	}
 	return out;
 }
 
+// ---- Firmware heap: the lowest free heap a capture reports ----
+// ESP-IDF prints no heap line of its own, so the firmware (or its pytest-embedded test) prints this marker with the value of
+// esp_get_minimum_free_heap_size(), the lowest free heap since boot; the smallest marker in a capture is its reading. A Wokwi run
+// that monitors the heap (wokwi-cli --heap-min-free, which wokwi-run.mjs passes) prints its own samples and summary, and those
+// count too. The judge reads text only, so a serial log from QEMU, Wokwi or a board on the bench is judged the same way.
+export const HEAP_MARKER = 'DF_HEAP_MIN_FREE';
+const HEAP_MARKER_LINE = new RegExp(`\\b${HEAP_MARKER}=(\\d+)\\b`);
+// wokwi-cli's sample line `[heap esp] 8.000s free=348944 min=347916` and its failure `free heap 348944 dropped below 350000 bytes`:
+// Wokwi fails a run on the sampled free heap, so `free=` is what is judged, the same figure the simulator judges.
+const WOKWI_HEAP_SAMPLE = /\[heap [^\]]*\][^\n]*?\bfree=(\d+)/;
+const WOKWI_HEAP_BELOW = /free heap (\d+) dropped below (\d+) bytes/;
+export const MIN_HEAP_OFF_CHARS = 8;
+
+// -> { lowest, source: 'marker'|'wokwi', readings } or null when the capture reports no heap figure.
+export function heapReading(text) {
+	const marker = [];
+	const wokwi = [];
+	for (const l of String(text).split(/\r?\n/)) {
+		const m = HEAP_MARKER_LINE.exec(l);
+		if (m) marker.push(Number(m[1]));
+		const w = WOKWI_HEAP_SAMPLE.exec(l) ?? WOKWI_HEAP_BELOW.exec(l);
+		if (w) wokwi.push(Number(w[1]));
+	}
+	const all = [...marker, ...wokwi];
+	if (!all.length) return null;
+	return { lowest: Math.min(...all), source: marker.length ? 'marker' : 'wokwi', readings: all.length };
+}
+
 // The verdict of one serial log: pass, fail or timeout, with the reasons. A crash or a forbidden line fails it even when the capture
 // also ran out of time (it is the more precise answer); a timeout is never a pass; an expected line that is missing fails it.
-export function serialVerdict(text, { expect = [], fail = [], exitCode = null } = {}) {
+// With `heapMinFree` (qa.firmware.heapMinFreeBytes) the capture must also report the heap: a reading below it fails, and none at
+// all fails as a missing heap marker (a Wokwi server without heap monitoring passes the run with only a warning, so silence is no
+// answer). `heapOff` is the case's reason for not measuring it.
+export function serialVerdict(text, { expect = [], fail = [], exitCode = null, heapMinFree = null, heapOff = null } = {}) {
 	const lines = String(text).split(/\r?\n/);
 	const reasons = [];
 	const crashes = [];
@@ -512,6 +549,12 @@ export function serialVerdict(text, { expect = [], fail = [], exitCode = null } 
 	for (const c of crashes) reasons.push(`crash signature ${c.signature}: ${c.line}`);
 	const forbidden = fail.filter((f) => lines.some((l) => l.includes(f)));
 	for (const f of forbidden) reasons.push(`forbidden line seen: ${f}`);
+	const heapOn = Number.isInteger(heapMinFree) && !heapOff;
+	const heap = heapOn ? heapReading(text) : null;
+	if (heap && heap.lowest < heapMinFree)
+		reasons.push(
+			`heap below the limit: the lowest free heap is ${heap.lowest} bytes (${heap.source === 'marker' ? HEAP_MARKER : 'wokwi-cli heap monitor'}), under qa.firmware.heapMinFreeBytes ${heapMinFree}`,
+		);
 	const missing = expect.filter((e) => !lines.some((l) => l.includes(e)));
 	const timedOut = (exitCode != null && Object.hasOwn(TIMEOUT_EXIT_CODES, String(exitCode))) || lines.some((l) => TIMEOUT_TEXT.test(l));
 	let verdict = 'pass';
@@ -528,11 +571,25 @@ export function serialVerdict(text, { expect = [], fail = [], exitCode = null } 
 		if (verdict === 'pass') verdict = 'fail';
 		for (const e of missing) reasons.push(`expected line missing: ${e}`);
 	}
+	if (heapOn && !heap) {
+		if (verdict === 'pass') verdict = 'fail';
+		reasons.push(
+			`missing heap marker: qa.firmware.heapMinFreeBytes is ${heapMinFree} and the capture reports no heap (print ${HEAP_MARKER}=<esp_get_minimum_free_heap_size()>, or run Wokwi through wokwi-run.mjs, which turns its heap monitor on)`,
+		);
+	}
 	if (verdict === 'pass' && exitCode != null && Number(exitCode) !== 0) {
 		verdict = 'fail';
 		reasons.push(`the capture exited ${exitCode}`);
 	}
-	return { verdict, reasons, crashes, missing, forbidden, resets: resets.length };
+	return {
+		verdict,
+		reasons,
+		crashes,
+		missing,
+		forbidden,
+		resets: resets.length,
+		heap: heapOn ? { lowest: heap?.lowest ?? null, source: heap?.source ?? null, min: heapMinFree } : heapOff ? { off: heapOff } : null,
+	};
 }
 
 // The newest part of a log, whole lines only, with personal data and secrets replaced. Redacted first (over the newest 64 KB,
@@ -617,7 +674,7 @@ const notRegistered = (m, text, what) => {
 
 // The serial log of a fw case, judged on the whole capture against the case's Expect and Fail lines and the crash signatures; the
 // newest MAX_SERIAL_KEEP_BYTES are kept, redacted, with the verdict and its reasons beside them in the manifest.
-function serialEvidence({ root, m, c, caseSlug, step, file, exitCode, patterns, secrets }) {
+function serialEvidence({ root, m, c, caseSlug, step, file, exitCode, patterns, secrets, heapMinFree = null }) {
 	const st = freshFile(m, file, 'serial log');
 	if (st.size > MAX_SERIAL_READ_BYTES)
 		throw new QaError(`serial log is ${st.size} bytes; capture this case's run alone (at most ${MAX_SERIAL_READ_BYTES} bytes)`);
@@ -627,11 +684,11 @@ function serialEvidence({ root, m, c, caseSlug, step, file, exitCode, patterns, 
 	const lines = fwCaseLines(fs.existsSync(caseFile) ? fs.readFileSync(caseFile, 'utf8') : '');
 	if (!lines.expect.length)
 		throw new QaError(`case ${caseSlug} names no line under "## Expect"; a fw case lists at least one line its serial log must show`);
-	const v = serialVerdict(text, { ...lines, exitCode: exitCode == null ? null : Number(exitCode) });
+	const v = serialVerdict(text, { ...lines, exitCode: exitCode == null ? null : Number(exitCode), heapMinFree });
 	const kept = logTail(text, patterns, secrets, MAX_SERIAL_KEEP_BYTES);
 	notRegistered(m, kept.text, 'serial log');
 	const red = (t) => redactText(t, { extraPatterns: patterns, secrets }).text;
-	return registerText({
+	const entry = registerText({
 		root,
 		m,
 		caseSlug,
@@ -645,8 +702,26 @@ function serialEvidence({ root, m, c, caseSlug, step, file, exitCode, patterns, 
 			reasons: v.reasons.map(red),
 			exitCode: exitCode == null ? null : Number(exitCode),
 			redactions: kept.redactions,
+			...(v.heap ? { heap: v.heap } : {}),
 		},
 	});
+	// a crash keeps its panic block beside the log, decoded or not: the frames are what a person reads first
+	const block = v.crashes.length ? crashBlock(text) : null;
+	if (!block) return [entry];
+	const keptBlock = keepHead(block.text, patterns, secrets, MAX_BACKTRACE_BYTES);
+	return [
+		entry,
+		registerText({
+			root,
+			m,
+			caseSlug,
+			step,
+			type: 'backtrace',
+			name: `${caseSlug}-${step}.serial-backtrace.txt`,
+			text: keptBlock.text,
+			extra: { decoded: block.decoded, source: 'serial', redactions: keptBlock.redactions },
+		}),
+	];
 }
 
 // The JUnit XML of a fw case's test run, judged by the same reader as coverage.results junit: a failure or an error fails it, and a
@@ -671,6 +746,239 @@ function junitEvidence({ root, m, caseSlug, step, file, patterns, secrets }) {
 	});
 }
 
+// ---- Firmware crash evidence: the backtrace and the core dump ----
+// A decoded frame: `0x400d1234: app_main at /project/main/app.c:12`, as addr2line -pfiaC, pytest-embedded and idf.py monitor
+// (which prefixes `--- `) print it. A raw `Backtrace: 0x...:0x...` line names addresses only, and an address says nothing to a
+// person without the ELF it came from.
+export const DECODED_FRAME = /0x[0-9a-f]{8}:\s+\S.*\bat\s+\S+:\d+/i;
+const CRASH_START = /Guru Meditation|\babort\(\)|\bBacktrace\b|CPU halted|assert failed|Stack smashing/;
+const CRASH_LINE =
+	/Guru Meditation|\babort\(\)|\bBacktrace\b|CPU halted|assert failed|Stack smashing|ELF file SHA256|Rebooting|Core\s+\d+ register dump|^\s*[A-Z][A-Z0-9]{1,9}\s*:\s*0x[0-9a-f]{8}/i;
+export const MAX_CRASH_LINES = 120;
+export const MAX_BACKTRACE_BYTES = 64 * 1024;
+export const MAX_COREDUMP_READ_BYTES = 4 * 1024 * 1024;
+export const MAX_COREDUMP_KEEP_BYTES = 128 * 1024;
+// What espcoredump's info_corefile (idf.py coredump-info) prints: its banner, the crashed task or the current thread.
+const COREDUMP_TEXT = /CORE DUMP START|CRASHED TASK|CURRENT THREAD/i;
+
+// The panic block of a serial log: from its first crash line to its last crash or decoded-frame line, at most MAX_CRASH_LINES
+// lines, so the frames are kept whole even when the newest 32 KB of the log the serial evidence keeps has scrolled past them.
+// -> { text, decoded } or null when the log holds no crash.
+export function crashBlock(text) {
+	const lines = String(text).split(/\r?\n/);
+	const first = lines.findIndex((l) => CRASH_START.test(l));
+	if (first < 0) return null;
+	let last = first;
+	for (let i = first; i < Math.min(lines.length, first + MAX_CRASH_LINES); i++)
+		if (CRASH_LINE.test(lines[i]) || DECODED_FRAME.test(lines[i])) last = i;
+	const block = lines.slice(first, last + 1);
+	return { text: block.join('\n') + '\n', decoded: block.some((l) => DECODED_FRAME.test(l)) };
+}
+
+// Keeps the head of a text (a core dump report opens with the crashed task and its frames), whole lines only, redacted first.
+function keepHead(text, patterns, secrets, cap) {
+	const red = redactText(text, { extraPatterns: patterns, secrets });
+	let out = red.text;
+	if (Buffer.byteLength(out) > cap) {
+		out = Buffer.from(out).subarray(0, cap).toString('utf8');
+		out = out.slice(0, out.lastIndexOf('\n') + 1);
+	}
+	return { text: out, redactions: red.redactions };
+}
+
+// A crash file the builder produced: a text file, fresh, not empty, and not bytes of a binary (a raw core dump or an ELF).
+function crashText(m, file, what, maxBytes) {
+	const st = freshFile(m, file, what);
+	if (st.size > maxBytes) throw new QaError(`${what} is ${st.size} bytes; at most ${maxBytes}`);
+	const buf = fs.readFileSync(file);
+	if (buf.includes(0))
+		throw new QaError(
+			`${what} is a binary file; record the decoded text (${what === 'core dump' ? 'the output of idf.py coredump-info or esp-coredump info_corefile' : 'addr2line or the monitor decoder'}), never the raw dump`,
+		);
+	const text = buf.toString('utf8');
+	if (!text.trim()) throw new QaError(`${what} is empty`);
+	return text;
+}
+
+function backtraceEvidence({ root, m, caseSlug, step, file, patterns, secrets }) {
+	const text = crashText(m, file, 'backtrace', MAX_BACKTRACE_BYTES);
+	if (!text.split(/\r?\n/).some((l) => DECODED_FRAME.test(l)))
+		throw new QaError(
+			'backtrace holds no decoded frame (`0x400d1234: app_main at main/app.c:12`); decode the addresses against the build ELF in fw first (see the QA skill)',
+		);
+	const kept = keepHead(text, patterns, secrets, MAX_BACKTRACE_BYTES);
+	notRegistered(m, kept.text, 'backtrace');
+	return registerText({
+		root,
+		m,
+		caseSlug,
+		step,
+		type: 'backtrace',
+		name: `${caseSlug}-${step}.backtrace.txt`,
+		text: kept.text,
+		extra: { decoded: true, source: 'file', redactions: kept.redactions },
+	});
+}
+
+function coredumpEvidence({ root, m, caseSlug, step, file, patterns, secrets }) {
+	const text = crashText(m, file, 'core dump', MAX_COREDUMP_READ_BYTES);
+	if (!COREDUMP_TEXT.test(text))
+		throw new QaError(
+			'core dump is not an info_corefile report (no CORE DUMP START, CRASHED TASK or CURRENT THREAD); record what idf.py coredump-info printed',
+		);
+	const kept = keepHead(text, patterns, secrets, MAX_COREDUMP_KEEP_BYTES);
+	notRegistered(m, kept.text, 'core dump');
+	return registerText({
+		root,
+		m,
+		caseSlug,
+		step,
+		type: 'coredump',
+		name: `${caseSlug}-${step}.coredump.txt`,
+		text: kept.text,
+		extra: { decoded: DECODED_FRAME.test(kept.text), redactions: kept.redactions },
+	});
+}
+
+// ---- Firmware size: the growth of each memory region against qa.firmware.sizeBudget ----
+// `idf.py size --diff` reports the growth and has no budget of its own, so the factory judges it. The regions a budget names, and
+// the memory types of esp-idf-size that count towards each: every `Flash ...` type (Flash Code, Flash Data) to flash, DRAM to dram,
+// IRAM to iram, and DIRAM (the shared RAM of the S3, C3 and later chips) split by section: a section whose name holds `iram`
+// (`.iram0.text`) to iram, the rest (`.dram0.data`, `.dram0.bss`) to dram. A DIRAM row without its sections counts to both, which is
+// the stricter reading.
+export const SIZE_REGIONS = { flash: 'flashBytes', dram: 'dramBytes', iram: 'iramBytes' };
+export const MAX_SIZE_READ_BYTES = 32 * 1024 * 1024;
+const regionOf = (name) =>
+	/^flash\b/i.test(name) ? 'flash' : /^dram\b/i.test(name) ? 'dram' : /^iram\b/i.test(name) ? 'iram' : /^diram\b/i.test(name) ? 'diram' : null;
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+// The memory types of a size report -> [{ name, used, diff, sections: [{ name, diff }] }], from the raw dictionary
+// (`--format raw`: memory_types with used and used_diff), json2 (`--format json2`: layout, read when it carries a diff field) or the
+// text table (`--format text`, the default: the Used column holds the size and, with --diff, the signed difference after it).
+export function parseSizeDiff(text) {
+	const t = String(text).trim();
+	if (t.startsWith('{')) {
+		let j;
+		try {
+			j = JSON.parse(t);
+		} catch (e) {
+			throw new QaError(`size report is not valid JSON: ${e.message}`);
+		}
+		if (j && typeof j.memory_types === 'object' && j.memory_types) {
+			if ('project_path_diff' in j && !j.project_path_diff)
+				throw new QaError('size report compares the build with nothing: run idf.py size with --diff <the base build map file>');
+			const types = Object.entries(j.memory_types).map(([name, v]) => ({
+				name,
+				used: num(v?.used),
+				diff: num(v?.used_diff),
+				sections: Object.entries(v?.sections ?? {}).map(([sn, sv]) => ({ name: sn, diff: num(sv?.size_diff) })),
+			}));
+			if (!types.some((x) => x.diff != null)) throw new QaError('size report has no used_diff: run idf.py size with --diff');
+			return { format: 'raw', types };
+		}
+		if (j && Array.isArray(j.layout)) {
+			const diffOf = (v) => num(v?.used_diff) ?? num(v?.diff) ?? num(v?.size_diff);
+			const types = j.layout.map((v) => ({
+				name: String(v?.name ?? ''),
+				used: num(v?.used),
+				diff: diffOf(v),
+				sections: Object.entries(v?.parts ?? {}).map(([sn, sv]) => ({ name: sn, diff: diffOf(sv) })),
+			}));
+			if (!types.some((x) => x.diff != null))
+				throw new QaError('this json2 report carries no difference: record --format raw (or the text table) of idf.py size --diff');
+			return { format: 'json2', types };
+		}
+		throw new QaError('size report is JSON but neither esp-idf-size raw (memory_types) nor json2 (layout)');
+	}
+	// the text table: │ DRAM │ 11236   +120 │ 6.22 +0.07 │ ... (rich draws it with box characters, or plain bars)
+	const types = [];
+	let diffSeen = /CURRENT\s*-\s*REFERENCE/i.test(t);
+	for (const line of t.split(/\r?\n/)) {
+		const cells = line.split(/[│┃|]/).map((c) => c.trim());
+		if (cells.length < 3) continue;
+		const [name, usedCell] = cells.slice(1);
+		const u = /^(\d+)(?:\s+([+-]?\d+))?$/.exec(usedCell ?? '');
+		if (!name || !u) continue;
+		const diff = u[2] == null ? null : Number(u[2]);
+		if (diff != null) diffSeen = true;
+		if (name.startsWith('.')) types.at(-1)?.sections.push({ name, diff });
+		else types.push({ name, used: Number(u[1]), diff, sections: [] });
+	}
+	if (!types.length) throw new QaError('size report is neither esp-idf-size JSON nor its table: record the output of idf.py size --diff');
+	if (!diffSeen) throw new QaError('size report has no difference column: run idf.py size with --diff <the base build map file>');
+	return { format: 'text', types };
+}
+
+// The growth of each region in bytes (null when the report holds no type of it) and the verdict against the budget: a region with a
+// budget grows at most that much; a region with a budget the report does not show fails, as nothing proves it stayed inside.
+export function judgeSize(parsed, budget = {}) {
+	const deltas = { flash: null, dram: null, iram: null };
+	const add = (r, v) => {
+		if (v == null) return;
+		deltas[r] = (deltas[r] ?? 0) + v;
+	};
+	for (const ty of parsed.types) {
+		const r = regionOf(ty.name);
+		if (!r) continue;
+		if (r !== 'diram') {
+			add(r, ty.diff ?? 0);
+			continue;
+		}
+		const secs = ty.sections.filter((x) => x.diff != null);
+		if (!secs.length) {
+			add('dram', ty.diff ?? 0);
+			add('iram', ty.diff ?? 0);
+			continue;
+		}
+		for (const sec of secs) add(/iram/i.test(sec.name) ? 'iram' : 'dram', sec.diff);
+	}
+	const over = [];
+	const reasons = [];
+	for (const [r, k] of Object.entries(SIZE_REGIONS)) {
+		const limit = budget?.[k];
+		if (!Number.isInteger(limit)) continue;
+		if (deltas[r] == null) {
+			over.push({ region: r, delta: null, budget: limit });
+			reasons.push(`${r}: the size report shows no ${r} figure, so qa.firmware.sizeBudget.${k} cannot be checked`);
+		} else if (deltas[r] > limit) {
+			over.push({ region: r, delta: deltas[r], budget: limit });
+			reasons.push(`${r} grew by ${deltas[r]} bytes, over qa.firmware.sizeBudget.${k} ${limit}`);
+		}
+	}
+	return { ok: !over.length, deltas, over, reasons };
+}
+
+export const sizeBudgetSet = (budget) => Object.values(SIZE_REGIONS).some((k) => Number.isInteger(budget?.[k]));
+
+// The size report of a fw case's build: parsed and judged, and kept as the figures it was judged on (a raw report runs to
+// megabytes of symbols, which nobody reads in a ticket).
+function sizeEvidence({ root, m, caseSlug, step, file, budget }) {
+	const st = freshFile(m, file, 'size report');
+	if (st.size > MAX_SIZE_READ_BYTES) throw new QaError(`size report is ${st.size} bytes; at most ${MAX_SIZE_READ_BYTES}`);
+	const parsed = parseSizeDiff(fs.readFileSync(file, 'utf8'));
+	const v = judgeSize(parsed, budget);
+	const budgetKept = Object.fromEntries(Object.values(SIZE_REGIONS).map((k) => [k, Number.isInteger(budget?.[k]) ? budget[k] : null]));
+	const summary = {
+		format: parsed.format,
+		deltas: v.deltas,
+		budget: budgetKept,
+		ok: v.ok,
+		reasons: v.reasons,
+		types: parsed.types.map(({ name, used, diff }) => ({ name, used, diff })),
+	};
+	const text = JSON.stringify(summary, null, 2) + '\n';
+	return registerText({
+		root,
+		m,
+		caseSlug,
+		step,
+		type: 'size',
+		name: `${caseSlug}-${step}.size.json`,
+		text,
+		extra: { ok: v.ok, verdict: v.ok ? 'pass' : 'fail', deltas: v.deltas, reasons: v.reasons },
+	});
+}
+
 export function record({
 	root,
 	run,
@@ -685,6 +993,11 @@ export function record({
 	serial,
 	exitCode = null,
 	junit,
+	size,
+	backtrace,
+	coredump,
+	sizeBudget = null,
+	heapMinFree = null,
 	step = 1,
 	secrets = [],
 	patterns = [],
@@ -705,6 +1018,10 @@ export function record({
 		throw new QaError(`case ${caseSlug} is a ${c.kind ?? 'ui'} case; worker evidence belongs to a .worker.md case`);
 	if ((serial || junit) && c.kind !== 'fw')
 		throw new QaError(`case ${caseSlug} is a ${c.kind ?? 'ui'} case; serial and JUnit evidence belong to a .fw.md case`);
+	if ((size || backtrace || coredump) && c.kind !== 'fw')
+		throw new QaError(`case ${caseSlug} is a ${c.kind ?? 'ui'} case; size, backtrace and core dump evidence belong to a .fw.md case`);
+	if ((backtrace || coredump) && status === 'pass')
+		throw new QaError('a backtrace or a core dump records a crash: it goes with --status fail, never with a pass');
 	if (exitCode != null && !serial) throw new QaError('--exit-code is the exit status of the command that captured --serial');
 	if (exitCode != null && !/^\d+$/.test(String(exitCode))) throw new QaError('--exit-code is a whole number');
 	if (evidenceFile || (status === 'pass' && c.kind === 'worker')) {
@@ -783,8 +1100,11 @@ export function record({
 			}),
 		);
 	}
-	if (serial) added.push(serialEvidence({ root, m, c, caseSlug, step, file: serial, exitCode, patterns, secrets }));
+	if (serial) added.push(...serialEvidence({ root, m, c, caseSlug, step, file: serial, exitCode, patterns, secrets, heapMinFree }));
 	if (junit) added.push(junitEvidence({ root, m, caseSlug, step, file: junit, patterns, secrets }));
+	if (size) added.push(sizeEvidence({ root, m, caseSlug, step, file: size, budget: sizeBudget }));
+	if (backtrace) added.push(backtraceEvidence({ root, m, caseSlug, step, file: backtrace, patterns, secrets }));
+	if (coredump) added.push(coredumpEvidence({ root, m, caseSlug, step, file: coredump, patterns, secrets }));
 	m.evidence.push(...added);
 	if (status === 'pass') {
 		// an image, a probe or the worker's output; a video or a log alone shows that something ran, not what it did
@@ -802,16 +1122,16 @@ export function record({
 		}
 		if (!proof.some((e) => e.type !== 'probe' || e.ok))
 			throw new QaError('the probes for this case did not get the expected answer; a pass needs one that did');
-		// firmware that crashed or timed out once in this run did not pass, whatever another capture showed
-		const bad = proof.filter((e) => ['serial', 'junit'].includes(e.type) && !e.ok);
+		// firmware that crashed, timed out or outgrew its size budget once in this run did not pass, whatever another capture showed
+		const bad = m.evidence.filter((e) => e.case === caseSlug && ['serial', 'junit', 'size'].includes(e.type) && !e.ok);
 		if (bad.length) {
 			// kept before refusing, so a crash stays on record for the run and a second, luckier capture cannot pass the case
 			writeJson(manifestPath(root, run), m);
 			throw new QaError(
-				`a fw case passes only when all its serial and JUnit evidence passed; ${bad
+				`a fw case passes only when all its serial, JUnit and size evidence passed; ${bad
 					.map(
 						(e) =>
-							`${path.basename(e.file)}: ${e.type === 'serial' ? `${e.verdict}, ${(e.reasons ?? []).slice(0, 3).join('; ')}` : e.note ?? `${e.totals?.failures ?? 0} failed, ${e.totals?.errors ?? 0} errors`}`,
+							`${path.basename(e.file)}: ${e.type === 'junit' ? e.note ?? `${e.totals?.failures ?? 0} failed, ${e.totals?.errors ?? 0} errors` : `${e.verdict}, ${(e.reasons ?? []).slice(0, 3).join('; ')}`}`,
 					)
 					.join(' | ')}`,
 			);
@@ -831,7 +1151,19 @@ export function record({
 		const seen = repeatedFailures(root, m.key).get(c.fingerprint);
 		if (seen && seen.runs >= MAX_SAME_FAILURE_RUNS) throw new QaError(repeatsMessage(caseSlug, seen.runs), 4);
 	}
-	return { case: c, evidence: added[0] ?? null, evidenceAdded: added.map((e) => ({ type: e.type, file: e.file })) };
+	// a crash whose frames are only addresses: say how to decode them, while the build that crashed is still there
+	const notes = added
+		.filter((e) => e.type === 'backtrace' && e.source === 'serial' && !e.decoded)
+		.map(
+			() =>
+				'the crash backtrace in the serial log is not decoded: decode its addresses against the build ELF in fw (addr2line, see the QA skill) and record the result with --backtrace',
+		);
+	return {
+		case: c,
+		evidence: added[0] ?? null,
+		evidenceAdded: added.map((e) => ({ type: e.type, file: e.file })),
+		...(notes.length ? { notes } : {}),
+	};
 }
 
 // Sends the request of an API case and registers the answer as evidence for it. See scripts/probe-lib.mjs for the rules.
@@ -1695,7 +2027,7 @@ export function runForKey(root, key, head, base = null) {
 // HEAD (or the change is recorded as not applicable), and the file names the commit QA was made at. The file existing proves none of
 // that, and a premature one costs review rounds and is caught only at ship. Returns the problems, empty when the build is ready.
 // noAttribution is what ship checks too (git.agentAttribution off): a commit ship would refuse is not ready for review either.
-export function buildReadiness({ root, key, doneText = '', base = baseFor(root), noAttribution = false }) {
+export function buildReadiness({ root, key, doneText = '', base = baseFor(root), noAttribution = false, sizeBudget = null }) {
 	const problems = [];
 	const dirty = dirtyFiles(root);
 	if (dirty.length) problems.push(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
@@ -1703,7 +2035,7 @@ export function buildReadiness({ root, key, doneText = '', base = baseFor(root),
 	let qaHead = null;
 	if (key) {
 		try {
-			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD' }).head;
+			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD', sizeBudget }).head;
 		} catch (e) {
 			if (!(e instanceof QaError)) throw e;
 			problems.push(e.message);
@@ -1737,6 +2069,7 @@ export function buildReadyProblems({ root }) {
 			key: run.key,
 			doneText: fs.readFileSync(file, 'utf8'),
 			noAttribution: config.git?.agentAttribution !== true,
+			sizeBudget: config.qa?.firmware?.sizeBudget ?? null,
 		});
 		if (run.kind === 'bug' && !debugLib.status(root).hasRootCause)
 			problems.push('this is a bug ticket and no root cause is recorded (qa.mjs debug status)');
@@ -1781,6 +2114,7 @@ export function verify({
 	headName = 'the PR head',
 	prTitle,
 	peer = null,
+	sizeBudget = null,
 }) {
 	if (!head) throw new QaError('verify needs --head');
 	// a draft opened for a blocked task (blocked.publishPartial) is not a finished PR, whatever its QA says
@@ -1820,6 +2154,15 @@ export function verify({
 	} catch (e) {
 		if (!(e instanceof QaError)) throw e;
 		problems.push(e.message);
+	}
+	// qa.firmware.sizeBudget set and the diff changing firmware: the run must hold a size check of this build within the budget, as
+	// growth past it is invisible to every other check (the firmware still boots, until the day a partition is full)
+	if (manifest.verdict !== 'not_applicable' && sizeBudgetSet(sizeBudget)) {
+		const fw = firmwareChanges(root, manifest.profile, base);
+		if (fw.length && !(manifest.evidence ?? []).some((e) => e.type === 'size' && e.ok))
+			problems.push(
+				`the diff changes firmware (${fw.slice(0, 3).join(', ')}) and qa.firmware.sizeBudget is set, so the run needs a size check within the budget: record idf.py size --diff output on a fw case with --size`,
+			);
 	}
 	for (const e of manifest.evidence ?? []) {
 		const f = path.join(root, e.file);
@@ -2168,6 +2511,11 @@ async function main() {
 					serial: a.serial,
 					exitCode: a['exit-code'] ?? null,
 					junit: a.junit,
+					size: a.size,
+					backtrace: a.backtrace,
+					coredump: a.coredump,
+					sizeBudget: cfg().qa?.firmware?.sizeBudget ?? null,
+					heapMinFree: cfg().qa?.firmware?.heapMinFreeBytes ?? null,
 					step: num(a.step) ?? 1,
 					patterns: scrubPatterns(),
 					secrets: qaSecrets(root),
@@ -2222,6 +2570,7 @@ async function main() {
 					noAttribution: settings.git?.agentAttribution !== true,
 					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
 					peer: settings.review?.peer,
+					sizeBudget: settings.qa?.firmware?.sizeBudget ?? null,
 				});
 				break;
 			}

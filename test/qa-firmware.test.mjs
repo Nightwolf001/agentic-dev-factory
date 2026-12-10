@@ -99,7 +99,7 @@ test('a .fw.md case is a fw case, and fw is a case kind', () => {
 		{ slug: 'link-job.worker', kind: 'worker' },
 		{ slug: 'ping.fw', kind: 'fw' },
 	]);
-	assert.deepEqual(fwCaseLines(FW_CASE), { expect: ['screen_link: ready', 'pong 1'], fail: ['decode mismatch'] });
+	assert.deepEqual(fwCaseLines(FW_CASE), { expect: ['screen_link: ready', 'pong 1'], fail: ['decode mismatch'], heapOff: null });
 });
 
 test('the firmware profile is shipped, and a repository qa.yaml may declare it with its own globs', () => {
@@ -200,7 +200,7 @@ test('a fw case does not pass on a failed, crashed or timed-out serial log, and 
 	const m = start({ root, key: 'FW-1', profile: 'firmware' });
 	refused(
 		() => pass(root, m.run, { serial: file(root, 'a.log', `${GOOD}Guru Meditation Error: Core 0 panic'ed\n`) }),
-		/all its serial and JUnit evidence passed.*fail, crash signature Guru Meditation/,
+		/all its serial, JUnit and size evidence passed.*fail, crash signature Guru Meditation/,
 	);
 	refused(
 		() => pass(root, m.run, { serial: file(root, 'b.log', `${BOOT}I (320) screen_link: ready\n`), exitCode: '124', step: 2 }),
@@ -209,7 +209,7 @@ test('a fw case does not pass on a failed, crashed or timed-out serial log, and 
 	// the crashed capture stays on record for this run: a later clean log does not pass the case
 	refused(
 		() => pass(root, m.run, { serial: file(root, 'c.log', `${GOOD}I (900) app: idle\n`), step: 3 }),
-		/all its serial and JUnit evidence passed/,
+		/all its serial, JUnit and size evidence passed/,
 	);
 	const f = record({
 		root,
@@ -265,7 +265,10 @@ test('junit evidence: passing tests pass a fw case, failures fail it, an empty o
 		() => pass(root, m.run, { junit: file(root, 'none.xml', '<testsuites><testsuite name="p" tests="0"></testsuite></testsuites>') }),
 		/no test cases/,
 	);
-	refused(() => pass(root, m.run, { junit: file(root, 'f.xml', junitXml({ failures: 1 })) }), /all its serial and JUnit evidence passed.*1 failed/);
+	refused(
+		() => pass(root, m.run, { junit: file(root, 'f.xml', junitXml({ failures: 1 })) }),
+		/all its serial, JUnit and size evidence passed.*1 failed/,
+	);
 
 	const ok = fwRepo();
 	const m2 = start({ root: ok, key: 'FW-1', profile: 'firmware' });
@@ -343,7 +346,7 @@ test('the CLI records serial and junit evidence with --serial, --exit-code and -
 		'2',
 	);
 	assert.equal(ok.status, 1, 'the timed-out capture of this run still counts against the case');
-	assert.match(ok.stderr, /all its serial and JUnit evidence passed/);
+	assert.match(ok.stderr, /all its serial, JUnit and size evidence passed/);
 });
 
 test('a firmware run verifies only with intact evidence', () => {

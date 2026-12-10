@@ -243,7 +243,15 @@
 		"accounts": [],
 		"bench": false,
 		"benchThreshold": 1.25,
-		"playwrightPath": null
+		"playwrightPath": null,
+		"firmware": {
+			"sizeBudget": {
+				"flashBytes": null,
+				"dramBytes": null,
+				"iramBytes": null
+			},
+			"heapMinFreeBytes": null
+		}
 	},
 	"mobile": {
 		"appDir": null,

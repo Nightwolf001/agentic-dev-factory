@@ -908,6 +908,20 @@ export function validate(config, { env = process.env } = {}) {
 	const benchThreshold = dig(config, 'qa.benchThreshold');
 	if (benchThreshold !== undefined && !(typeof benchThreshold === 'number' && Number.isFinite(benchThreshold) && benchThreshold >= 1))
 		problems.push('qa.benchThreshold must be a number of at least 1 (1.25: a step 25% slower than at the merge base is a regression)');
+	// the firmware quality gates: a byte count each, or null for no limit (a negative growth budget would refuse every build)
+	for (const k of ['flashBytes', 'dramBytes', 'iramBytes']) {
+		const v = dig(config, `qa.firmware.sizeBudget.${k}`);
+		if (v != null && !(Number.isInteger(v) && v >= 0))
+			problems.push(
+				`qa.firmware.sizeBudget.${k} must be a whole number of bytes, 0 or more (how much the region may grow), or null for no limit`,
+			);
+	}
+	const sizeBudget = dig(config, 'qa.firmware.sizeBudget');
+	if (sizeBudget !== undefined && sizeBudget !== null && (typeof sizeBudget !== 'object' || Array.isArray(sizeBudget)))
+		problems.push('qa.firmware.sizeBudget must be an object of flashBytes, dramBytes and iramBytes');
+	const heapMin = dig(config, 'qa.firmware.heapMinFreeBytes');
+	if (heapMin != null && !(Number.isInteger(heapMin) && heapMin >= 0))
+		problems.push('qa.firmware.heapMinFreeBytes must be a whole number of bytes, 0 or more, or null to leave the heap unchecked');
 	const buildFiles = dig(config, 'environment.buildFiles');
 	if (buildFiles !== undefined && !(Array.isArray(buildFiles) && buildFiles.every((g) => typeof g === 'string' && g)))
 		problems.push('environment.buildFiles must be a list of globs');

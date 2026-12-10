@@ -903,6 +903,30 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"qa.firmware.sizeBudget.flashBytes": {
+			"group": "Review and QA",
+			"title": "Firmware flash growth budget (bytes)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"qa.firmware.sizeBudget.dramBytes": {
+			"group": "Review and QA",
+			"title": "Firmware DRAM growth budget (bytes)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"qa.firmware.sizeBudget.iramBytes": {
+			"group": "Review and QA",
+			"title": "Firmware IRAM growth budget (bytes)",
+			"type": "number",
+			"scopeHint": "project"
+		},
+		"qa.firmware.heapMinFreeBytes": {
+			"group": "Review and QA",
+			"title": "Firmware lowest free heap (bytes)",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"report.publish": {
 			"group": "Review and QA",
 			"title": "Where the QA report is published",
