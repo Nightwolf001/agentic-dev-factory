@@ -493,3 +493,67 @@ test('the debugger may decode a panic and a stored core dump in the container, r
 			dbg,
 		);
 });
+
+// The pin-map linter and the hardware checklist's kicad-cli commands (skills/review/firmware.md, skills/review/hardware.md) must pass
+// the reviewer's read-only shell, with every report going to the run's scratch folder and nothing written anywhere else.
+test('the pin-lint and kicad-cli commands the review checklists give pass the reviewer guard, and only those', async () => {
+	const { PLUGIN_ROOT } = await import('../scripts/plugin-root.mjs');
+	const reviewer = { role: 'reviewer', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const lint = `node "${PLUGIN_ROOT}/scripts/pin-lint.mjs"`;
+	for (const c of [
+		`${lint} --worktree /work/fw`,
+		`${lint} --worktree /work/fw --header firmware/main/include/io.h --chip esp32s3`,
+		`${lint} --worktree /work/fw --netlist .dev-factory/fw/main.net --chip esp32s3 --psram octal --wifi --usb`,
+		'kicad-cli version',
+		'cd /work/fw && mkdir -p .dev-factory/fw',
+		'cd /work/fw && kicad-cli sch erc --format json --severity-error --output .dev-factory/fw/main.erc.json hw/main/main.kicad_sch',
+		'cd /work/fw && kicad-cli pcb drc --format json --severity-error --schematic-parity --output .dev-factory/fw/main.drc.json hw/main/main.kicad_pcb',
+		'cd /work/fw && kicad-cli pcb drc --format json --severity-warning -o .dev-factory/fw/main.drc-warn.json hw/main/main.kicad_pcb',
+		'cd /work/fw && kicad-cli sch export netlist --format kicadsexpr --output .dev-factory/fw/main.net hw/main/main.kicad_sch',
+		'cd /work/fw && git diff --name-only origin/main...HEAD -- "*.kicad_*"',
+	])
+		allowed(c, reviewer);
+	for (const c of [
+		// no --output: kicad-cli writes the report beside the input, in the worktree
+		'kicad-cli sch erc --format json --severity-error hw/main/main.kicad_sch',
+		'kicad-cli sch erc --format json --output hw/main/erc.json hw/main/main.kicad_sch',
+		'kicad-cli sch erc --format json --output .dev-factory/review/erc.json hw/main/main.kicad_sch',
+		'kicad-cli sch erc --format json --output .dev-factory/fw/../run.json hw/main/main.kicad_sch',
+		'kicad-cli sch erc --format json --output /tmp/erc.json hw/main/main.kicad_sch',
+		'kicad-cli sch erc --format json --output .dev-factory/fw/a.json --output hw/b.json hw/main/main.kicad_sch',
+		'kicad-cli pcb drc --save-board --refill-zones --output .dev-factory/fw/drc.json hw/main/main.kicad_pcb',
+		'kicad-cli pcb drc --output .dev-factory/fw/drc.json hw/main/main.kicad_sch',
+		'kicad-cli pcb export gerbers --output .dev-factory/fw/gerbers hw/main/main.kicad_pcb',
+		'kicad-cli sch export netlist --format spice --output .dev-factory/fw/main.cir hw/main/main.kicad_sch',
+		'kicad-cli sch erc --output .dev-factory/fw/erc.json hw/main/main.kicad_sch > hw/out.txt',
+		'mkdir -p .dev-factory/review',
+		'mkdir -p hw/out',
+		`${lint} --worktree /work/fw > .dev-factory/fw/pins.json`,
+		`${lint} --worktree $(pwd)`,
+		`${lint} --worktree /work/fw --write x`,
+		'node /work/fw/scripts/pin-lint.mjs --worktree /work/fw',
+	])
+		denied(c, reviewer);
+	const firmware = fs.readFileSync(new URL('../skills/review/firmware.md', import.meta.url), 'utf8');
+	assert.ok(firmware.includes('node "${CLAUDE_PLUGIN_ROOT}/scripts/pin-lint.mjs" --worktree <worktree>'));
+	const hardware = fs.readFileSync(new URL('../skills/review/hardware.md', import.meta.url), 'utf8');
+	for (const t of [
+		'kicad-cli sch erc --format json --severity-error --output .dev-factory/fw/<name>.erc.json <path>.kicad_sch',
+		'kicad-cli pcb drc --format json --severity-error --output .dev-factory/fw/<name>.drc.json <path>.kicad_pcb',
+		'kicad-cli sch export netlist --format kicadsexpr --output .dev-factory/fw/<name>.net <path>.kicad_sch',
+		'node "${CLAUDE_PLUGIN_ROOT}/scripts/pin-lint.mjs" --worktree <worktree> --netlist .dev-factory/fw/<name>.net',
+		'mkdir -p .dev-factory/fw',
+		'kicad-cli version',
+	])
+		assert.ok(hardware.includes(t), t);
+	// each command exactly as the checklists write it, with the placeholders filled in
+	const fill = (t) =>
+		t
+			.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, PLUGIN_ROOT)
+			.replace(/<worktree>/g, '/work/fw')
+			.replace(/<name>/g, 'main')
+			.replace(/<path>/g, 'hw/main/main');
+	for (const line of `${firmware}\n${hardware}`.split('\n'))
+		for (const [, cmd] of line.matchAll(/`((?:cd <worktree> && )?(?:kicad-cli|mkdir|node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/pin-lint)[^`]*)`/g))
+			allowed(fill(cmd), reviewer);
+});

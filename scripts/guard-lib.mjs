@@ -1206,8 +1206,74 @@ const FIRMWARE_DECODE_IN_CONTAINER = {
 	},
 };
 
+// The pin-map linter only reads (pinmux files, platformio.ini, pin headers, a netlist) and prints: the firmware and hardware review
+// checklists run it. Its options take one plain word each; nothing else may follow.
+const PIN_LINT = pluginScript(
+	'pin-lint.mjs',
+	'(?:--(?:worktree|pinmux|ini|header|netlist|sdkconfig|chip|psram)\\s+[\\w./~@:+-]+\\s*|--(?:wifi|usb)(?:\\s+|$))+$',
+);
+
+// KiCad's own checks for the hardware review step, on the host where kicad-cli is: ERC on a schematic, DRC on a board, and the netlist
+// export pin-lint reads. kicad-cli writes its report beside the input when no --output is given, so an --output into the run's
+// scratch folder (.dev-factory/fw/, relative to the worktree the reviewer has moved into) is required, and an option the list does
+// not know (one that saves the board, say) keeps the command off it.
+const KICAD_OUTPUT = /^(?:\.\/)?\.dev-factory\/fw\/(?!\.\.?$)[\w.-]+$/;
+const KICAD_FORMS = {
+	'sch erc': {
+		input: /\.kicad_sch$/,
+		formats: ['json', 'report'],
+		flags: ['--severity-all', '--severity-error', '--severity-warning', '--severity-exclusions', '--exit-code-violations'],
+	},
+	'pcb drc': {
+		input: /\.kicad_pcb$/,
+		formats: ['json', 'report'],
+		flags: [
+			'--severity-all',
+			'--severity-error',
+			'--severity-warning',
+			'--severity-exclusions',
+			'--exit-code-violations',
+			'--all-track-errors',
+			'--schematic-parity',
+		],
+	},
+	'sch export netlist': { input: /\.kicad_sch$/, formats: ['kicadsexpr'], flags: [] },
+};
+function kicadReadOnly(words) {
+	if (words[0] !== 'kicad-cli') return false;
+	if (words.length === 2 && (words[1] === 'version' || words[1] === '--version')) return true;
+	const form = Object.keys(KICAD_FORMS).find((f) => words.slice(1, 1 + f.split(' ').length).join(' ') === f);
+	if (!form) return false;
+	const spec = KICAD_FORMS[form];
+	const p = fwWords(words.slice(1 + form.split(' ').length), new Set(['-o', '--output', '--format', '-f', '--units']), new Set(spec.flags));
+	if (!p || p.rest.length !== 1 || !spec.input.test(p.rest[0]) || p.rest[0].includes('.dev-factory/')) return false;
+	const outputs = p.opts.filter(([o]) => o === '-o' || o === '--output');
+	if (outputs.length !== 1 || !KICAD_OUTPUT.test(outputs[0][1])) return false;
+	return p.opts.every(
+		([o, v]) =>
+			o === '-o' ||
+			o === '--output' ||
+			spec.flags.includes(o) ||
+			((o === '--format' || o === '-f') && spec.formats.includes(v)) ||
+			(o === '--units' && form !== 'sch export netlist' && ['mm', 'in', 'mils'].includes(v)),
+	);
+}
+const KICAD_ON_HOST = {
+	test(seg) {
+		const words = seg
+			.trim()
+			.replace(/\s+2>&1$/, '')
+			.split(/\s+/);
+		return words.every((w) => FW_WORD.test(w)) && kicadReadOnly(words);
+	},
+};
+
 // A reviewer also runs the repository's tests, so a review rests on a run and not only on the builder's word.
 const REVIEWER_EXTRA = [
+	// the pin-map linter, kicad-cli's checks into the scratch folder, and that folder made when it is not there yet
+	PIN_LINT,
+	KICAD_ON_HOST,
+	/^mkdir\s+-p\s+(?:\.\/)?\.dev-factory\/fw\/?$/,
 	// the repository's own test runners and type check, on this machine or in the ticket's devcontainer. Jest never writes snapshots here (--ci is added by the agent file; -u is refused).
 	/^(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))(npx\s+(jest|vitest(\s+run)?|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|jest|vitest))(\s|$)/,
 	/^docker\s+compose\s+(-f\s+\S+\s+)*(-p\s+\S+\s+)?exec\s+-T\s+(-u\s+\S+\s+)?(-w\s+\S+\s+)?[A-Za-z][\w.-]*\s+(npx\s+(vitest|jest|tsc\s+--noEmit)|npm\s+(test|run\s+test\S*)|node\s+--test|yarn\s+(test|vitest|jest))\b(?!.*\s(-u|--updateSnapshot|--update)(\s|=|$))/,

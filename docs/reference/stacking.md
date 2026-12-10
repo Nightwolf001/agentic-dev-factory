@@ -44,7 +44,7 @@ A PR that is neither is left for a person, silently.
 **The gates.** These are fixed and none of them is a setting. Every one must hold, or the PR is not merged:
 
 -   The PR is open, and its branch is not under `ai-tooling/`: the factory's own changes, including improver and promoter PRs, always go to a person.
--   QA verify and both review steps are clean at the PR's current head commit, and no specialist review step (data, infra, security, firmware) was triggered for it.
+-   QA verify and both review steps are clean at the PR's current head commit, and no specialist review step (data, infra, security, firmware, hardware) was triggered for it.
 -   No review asked for changes, and the task is not parked (`tasks.blockedLabel` or `tasks.questionLabel`).
 -   With `review.bugbot` on, Bugbot has run at the PR's head (a Bugbot check is there), has no unresolved thread and no check still running. When it has not run yet, or its state cannot be read, the PR waits.
 -   A stacked PR waits until its blocker PR is merged, so it never lands on the blocker's branch; the tick then rebases and retargets it onto the real base as usual. After the blocker merged, a PR whose base is still the blocker's branch is refused ("base is a merged branch; rebase first"; it compares its base with the branch the blocker merged into), and so is any PR whose base branch is gone from origin or is still the head of a merged PR. A trunk, `release/*`, `git.baseBranch`, merge target or `pr.sharedBranches` branch is not asked about; a base that cannot be read waits. A blocker closed without merging blocks the task (see [Stacked PRs](#stacked-prs)).

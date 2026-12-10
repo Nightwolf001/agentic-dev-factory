@@ -10,7 +10,7 @@ This folder is the architecture of the device, written by `/dev-factory:plan --d
 | [adr/](adr/)                               | Two controllers linked by a UART; COBS framing with a CRC-16                   |
 | [architecture.md](architecture.md)         | The main and display boards, the people and the update server                  |
 | [power_budget.yaml](power_budget.yaml)     | A 2000 mAh cell, three rails, seven consumers                                  |
-| [pinmux.yaml](pinmux.yaml)                 | The main board (ESP32-S3)                                                      |
+| [pinmux.yaml](pinmux.yaml)                 | The main board (ESP32-S3, octal PSRAM, Wi-Fi, USB console); lints clean        |
 | [pinmux.display.yaml](pinmux.display.yaml) | The display board (ESP32)                                                      |
 | [icd/screen-link.md](icd/screen-link.md)   | `IF-LINK`, the UART between the two boards                                     |
 | [threat-model.md](threat-model.md)         | STRIDE threats to the link, the updates, the microphone and the stored secrets |

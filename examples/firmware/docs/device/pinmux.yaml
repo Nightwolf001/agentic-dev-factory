@@ -4,7 +4,10 @@
 #   signal:    the net name the ICDs use for the pin (optional, unique on the board)
 board: main
 chip: esp32s3
-module: ESP32-S3-WROOM-1-N16R8 # octal PSRAM: GPIO 35-37 are taken
+module: ESP32-S3-WROOM-1-N16R8
+psram: octal # GPIO 33-37 are taken
+wifi: true
+usb: true # the USB Serial/JTAG console: GPIO 19 and 20 are taken
 pins:
   4:
     function: I2S0_BCLK

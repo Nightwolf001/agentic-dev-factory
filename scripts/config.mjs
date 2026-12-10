@@ -193,7 +193,7 @@ const SOURCE_NEEDS = {
 };
 const STATE_KEYS = ['ready', 'inProgress', 'inReview', 'reviewed', 'done'];
 
-const AXES = ['data', 'infra', 'security', 'firmware'];
+const AXES = ['data', 'infra', 'security', 'firmware', 'hardware'];
 const NUMERIC = [
 	'caps.maxBugbotRounds',
 	'caps.maxQaFixAttempts',

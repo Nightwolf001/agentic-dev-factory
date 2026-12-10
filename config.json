@@ -359,7 +359,8 @@
 				"**/*_pins.h",
 				"**/board*.h",
 				"**/pinmap*.h"
-			]
+			],
+			"hardware": ["**/*.kicad_*"]
 		}
 	},
 	"mcp": {

@@ -101,6 +101,16 @@ test('environment overrides keep the base type', () => {
 	assert.equal(get('models.builder', { config, env: {} }), 'sonnet');
 });
 
+test('the hardware review axis is a known specialist axis, triggered only by KiCad files', () => {
+	const c = load();
+	assert.deepEqual(c.review.specialistAxes.hardware, ['**/*.kicad_*']);
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.hardware = [];
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.hardware = '*.kicad_sch';
+	assert.ok(validate(c).includes('review.specialistAxes.hardware must be a list of globs'));
+});
+
 test('the firmware review axis is a known specialist axis with shipped globs', () => {
 	const c = load();
 	assert.ok(c.review.specialistAxes.firmware.includes('**/sdkconfig*'));

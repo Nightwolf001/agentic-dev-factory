@@ -5,6 +5,9 @@
 board: main
 chip: FILL-IN esp32s3 | esp32 | esp32c3 | esp32c6
 module: FILL-IN the module and its flash/PSRAM variant
+psram: none # octal | quad | none: the pins the PSRAM takes are checked against it
+wifi: false # true when the firmware uses Wi-Fi: ADC2 is then checked
+usb: false # true when the USB console or TinyUSB is on: the USB pins are then taken
 pins:
   17:
     function: FILL-IN peripheral function (UART1_TX, I2S_BCLK, GPIO)

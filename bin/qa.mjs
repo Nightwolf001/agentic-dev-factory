@@ -26,7 +26,7 @@
 //          [--title T | --title-file F]          refuse when the PR title starts with [WIP] (a draft of a blocked task)
 //   qa.mjs build-ready   exit 0 only when .dev-factory/build.done is a hand-off the stop gate accepts; prints one JSON line {ready, head|problems}
 //   qa.mjs show    --run N
-//   qa.mjs review record --axis spec|standards|data|infra|security|firmware|peer --head SHA --summary TEXT --findings JSON   only as the reviewer
+//   qa.mjs review record --axis spec|standards|data|infra|security|firmware|hardware|peer --head SHA --summary TEXT --findings JSON   only as the reviewer
 //                                                run.json names for that axis; peer only in the recheck stage, after find and verify
 //   qa.mjs review skip --axis peer --head SHA --reason TEXT   the scheduler's record that the peer step did not run (its prompts could
 //                                                not be read); refused to every factory agent by the guard
@@ -1458,7 +1458,7 @@ export function markNa({ root, key, profile, reason, base = baseFor(root) }) {
 // same commit. Counts are derived from the findings, never reported separately.
 export const AXES = ['spec', 'standards'];
 // Extra steps that run after standards when the diff touches matching paths (config review.specialistAxes).
-export const SPECIALIST_AXES = ['data', 'infra', 'security', 'firmware'];
+export const SPECIALIST_AXES = ['data', 'infra', 'security', 'firmware', 'hardware'];
 // The peer step (review.peer) runs after them and is its own axis, never a specialist one: nothing in the diff triggers it.
 export const PEER_AXIS = 'peer';
 const ALL_AXES = [...AXES, ...SPECIALIST_AXES, PEER_AXIS];
@@ -2391,14 +2391,14 @@ function cfg() {
 		return {};
 	}
 }
-// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra, security and firmware
+// verify decides which review steps a branch needs from the settings: one it cannot read would drop the data, infra, security, firmware and hardware
 // steps without a word, so verify refuses instead of passing on the defaults.
 function cfgOrRefuse() {
 	try {
 		return loadConfig();
 	} catch (e) {
 		throw new QaError(
-			`verify cannot read the settings (${e?.message ?? e}), so the data, infra, security and firmware steps cannot be known; fix the file and run it again`,
+			`verify cannot read the settings (${e?.message ?? e}), so the data, infra, security, firmware and hardware steps cannot be known; fix the file and run it again`,
 		);
 	}
 }

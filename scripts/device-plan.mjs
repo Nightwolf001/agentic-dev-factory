@@ -1,7 +1,8 @@
 // The device plan of `/dev-factory:plan --device`: the template under templates/device-plan/ copied into a repository, and the
 // checks a filled plan must pass before it is opened as a draft PR for a person's sign-off (plan.signOffLabel, which auto-merge
-// refuses). The checks are structural and cross-file only (ids, references, sums), so a plan whose files disagree with each other
-// is caught before a person spends time on it; whether the architecture is right is the person's call, never this script's.
+// refuses). The checks are structural and cross-file only (ids, references, sums), plus the pin rules of scripts/pin-lint.mjs on
+// each pinmux file, so a plan whose files disagree with each other or that puts a signal on a pin the chip reserves is caught
+// before a person spends time on it; whether the architecture is right is the person's call, never this script's.
 //
 //   device-plan.mjs copy --to DIR     copy the template into DIR (refuses a file that is already there); prints {"copied":[...]}
 //   device-plan.mjs check --dir DIR   check a filled plan; prints {"ok","problems","summary"}
@@ -12,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMain } from './is-main.mjs';
+import { lintPins, readPinmux } from './pin-lint.mjs';
 
 export const TEMPLATE_DIR = path.resolve(import.meta.dirname, '../templates/device-plan');
 export const VERIFICATION = ['host-test', 'qemu', 'wokwi', 'hil', 'person'];
@@ -251,6 +253,7 @@ export function checkPlan(dir) {
 
 	// pinmux.yaml and pinmux.<board>.yaml: one board each, its pins keyed by GPIO number
 	const boards = new Map();
+	const pinNotes = [];
 	const pinFiles = filesIn(dir, /^pinmux(\.[\w-]+)?\.yaml$/);
 	if (!pinFiles.length) say('pinmux.yaml', 'missing');
 	for (const f of pinFiles) {
@@ -272,11 +275,19 @@ export function checkPlan(dir) {
 			}
 		}
 		if (text(doc.board) && !boards.has(doc.board)) boards.set(doc.board, { file: f, chip: doc.chip, pins: pins ?? {} });
+		// the pins against the chip's rules (scripts/pin-lint.mjs): a High finding (a strapping pin driven at reset, a flash or PSRAM
+		// pin, a GPIO the chip lacks) is a problem, as in the review; a Medium or Low one is listed for the person signing off
+		if (pins && !PLACEHOLDER.test(String(doc.chip))) {
+			const { ctx, assigns } = readPinmux(read(f) ?? '', f);
+			for (const x of lintPins(assigns, ctx))
+				if (x.severity === 'High') say(f, `GPIO ${x.pin}: ${x.message} (${x.rule}; ${x.fix})`);
+				else pinNotes.push(`${f}: ${x.severity}: ${x.message} (${x.rule})`);
+		}
 	}
 
 	// power_budget.yaml
 	const power = yaml('power_budget.yaml');
-	const summary = { requirements: reqs.size, boards: [...boards.keys()], pins: 0, adrs: 0, interfaces: [], threats: 0 };
+	const summary = { requirements: reqs.size, boards: [...boards.keys()], pins: 0, pinNotes, adrs: 0, interfaces: [], threats: 0 };
 	for (const b of boards.values()) summary.pins += Object.keys(b.pins).length;
 	if (power) {
 		const f = 'power_budget.yaml';
