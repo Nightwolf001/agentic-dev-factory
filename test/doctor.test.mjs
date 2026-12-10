@@ -1,7 +1,8 @@
 import './isolate-state.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -266,6 +267,118 @@ test('doctor fails a firmware environment clearly when docker is missing, its da
 	withFirmware(loose, { type: 'pio', pio: { image: 'example/platformio:latest' } });
 	firmwareDocker(loose);
 	assert.match(loose.run().stdout, /FAIL {2}no toolchain image: environment\.pio\.image must name a PlatformIO image/);
+});
+
+// idf: the release the toolchain has against environment.idf.version, and Espressif's support for the pinned release
+test('doctor compares the idf release of the image with the pin and fails a mismatch with the fix', () => {
+	const match = machine();
+	withFirmware(match, { type: 'idf', idf: { version: 'v6.0.1' } });
+	firmwareDocker(match, ['espressif/idf:v6.0.1']);
+	assert.match(match.run().stdout, /ok {4}ESP-IDF v6\.0\.1 \(the tag of espressif\/idf:v6\.0\.1\) matches environment\.idf\.version v6\.0\.1/);
+
+	const mirror = machine();
+	withFirmware(mirror, { type: 'idf', idf: { version: 'v6.0.1', image: 'mirror.example/idf:v5.5.1' } });
+	firmwareDocker(mirror, ['mirror.example/idf:v5.5.1']);
+	const out = mirror.run();
+	assert.match(
+		out.stdout,
+		/FAIL {2}ESP-IDF v5\.5\.1 \(the tag of mirror\.example\/idf:v5\.5\.1\) is not the v6\.0\.1 environment\.idf\.version pins/,
+	);
+	assert.notEqual(out.status, 0);
+});
+
+test('doctor reads the release from the running fw container of the checkout when there is one', () => {
+	const m = machine();
+	withFirmware(m, { type: 'idf', idf: { version: 'v6.0.1' } });
+	firmwareDocker(m, ['espressif/idf:v6.0.1']);
+	// a recorded exec whose container answers with another release than the pin
+	const exec = path.join(m.root, 'bin', 'fw-exec');
+	fs.writeFileSync(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n', { mode: 0o755 });
+	fs.mkdirSync(path.join(m.repo, '.dev-factory'));
+	fs.writeFileSync(path.join(m.repo, '.dev-factory', 'env.json'), JSON.stringify({ type: 'idf', exec }));
+	assert.match(m.run().stdout, /FAIL {2}ESP-IDF v6\.0 \(idf\.py --version in the running fw container\) is not the v6\.0\.1/);
+});
+
+test('doctor fails an idf pin that is out of Espressif support, and only warns before a pass', () => {
+	const m = machine();
+	withFirmware(m, { type: 'idf', idf: { version: 'v4.4.8' } });
+	firmwareDocker(m, ['espressif/idf:v4.4.8']);
+	assert.match(m.run().stdout, /FAIL {2}ESP-IDF v4\.4 \(environment\.idf\.version v4\.4\.8\) is out of support since 2024-07-31/);
+	assert.match(m.run('--ci').stdout, /warn {2}ESP-IDF v4\.4 \(environment\.idf\.version v4\.4\.8\) is out of support/);
+	// a pio environment has no IDF pin to check
+	const pio = machine();
+	withFirmware(pio, { type: 'pio', pio: { image: 'example/platformio:6.1.16' } });
+	firmwareDocker(pio, ['example/platformio:6.1.16']);
+	assert.doesNotMatch(pio.run().stdout, /ESP-IDF/);
+});
+
+// ---- the Context7 key ----
+
+// A stand-in for Context7 on 127.0.0.1 that answers every request with `status` and `body` and records the Authorization header.
+async function context7(status, body) {
+	const seen = [];
+	const server = http.createServer((req, res) => {
+		seen.push({ url: req.url, auth: req.headers.authorization });
+		res.writeHead(status, { 'content-type': 'application/json' });
+		res.end(body);
+	});
+	await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+	return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => new Promise((r) => server.close(r)) };
+}
+// doctor.sh while the test's own server answers: spawnSync would block the event loop the server runs on
+const runAsync = (m, ...a) =>
+	new Promise((resolve) => {
+		const p = spawn('bash', [DOCTOR, ...a], { env: m.env, cwd: m.repo });
+		let stdout = '';
+		let stderr = '';
+		p.stdout.on('data', (d) => (stdout += d));
+		p.stderr.on('data', (d) => (stderr += d));
+		p.on('close', (status) => resolve({ status, stdout, stderr }));
+	});
+
+test('doctor proves the Context7 key with one search: a refused key is a FAIL with the fix, a good one ok', async () => {
+	const refused = await context7(401, '{"message":"Invalid API key. Please check your API key."}');
+	try {
+		const m = machine();
+		withServers(m, { context7: true });
+		Object.assign(m.env, { CONTEXT7_API_KEY: 'ctx7sk-sekrit', DF_CONTEXT7_URL: refused.url });
+		const out = await runAsync(m);
+		assert.match(out.stdout, /FAIL {2}context7: Context7 refuses CONTEXT7_API_KEY \(HTTP 401: invalid API key\).*context7\.com\/dashboard/);
+		assert.notEqual(out.status, 0);
+		assert.doesNotMatch(out.stdout + out.stderr, /sekrit/);
+		assert.equal(refused.seen.length, 1, 'one request');
+		assert.equal(refused.seen[0].auth, 'Bearer ctx7sk-sekrit');
+		assert.match(refused.seen[0].url, /^\/api\/v2\/libs\/search\?/);
+		// before a pass nothing is asked: the check would spend the key's limits every few minutes
+		const ci = await runAsync(m, '--ci');
+		assert.doesNotMatch(ci.stdout, /context7:/);
+		assert.equal(refused.seen.length, 1);
+	} finally {
+		await refused.close();
+	}
+	const good = await context7(200, JSON.stringify({ results: [{ id: '/espressif/esp-idf', title: 'ESP-IDF' }] }));
+	try {
+		const m = machine();
+		withServers(m, { context7: true });
+		Object.assign(m.env, { CONTEXT7_API_KEY: 'ctx7sk-sekrit', DF_CONTEXT7_URL: good.url });
+		assert.match((await runAsync(m)).stdout, /ok {4}context7: CONTEXT7_API_KEY works \(a library search answered with 1 result\)/);
+	} finally {
+		await good.close();
+	}
+});
+
+test('doctor only warns when Context7 cannot be reached, and asks nothing when context7 is off', async () => {
+	const m = machine();
+	withServers(m, { context7: true });
+	// a closed port on loopback: the connection is refused at once, as offline
+	Object.assign(m.env, { CONTEXT7_API_KEY: 'ctx7sk-sekrit', DF_CONTEXT7_URL: 'http://127.0.0.1:9' });
+	const out = await runAsync(m);
+	assert.match(out.stdout, /warn {2}context7: could not reach Context7 to check CONTEXT7_API_KEY/);
+	assert.doesNotMatch(out.stdout, /FAIL {2}context7/);
+	const off = machine();
+	withServers(off, { jira: true });
+	Object.assign(off.env, { CONTEXT7_API_KEY: 'ctx7sk-sekrit', DF_CONTEXT7_URL: 'http://127.0.0.1:9' });
+	assert.doesNotMatch((await runAsync(off)).stdout, /context7:/);
 });
 
 // ---- models ----

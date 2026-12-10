@@ -72,9 +72,16 @@ elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ]; then
     ok "docker reachable (context ${dctx:-unknown})"
     docker compose version >/dev/null 2>&1 && ok "docker compose present" || bad "docker compose missing: update Docker"
     if fw_image="$(node "$DIR/scripts/config.mjs" firmware-image 2>&1)"; then
-      if docker image inspect "$fw_image" >/dev/null 2>&1; then ok "toolchain image $fw_image present"
+      if docker image inspect "$fw_image" >/dev/null 2>&1; then ok "toolchain image $fw_image present"; FW_IMAGE_PRESENT=1
       else bad "toolchain image $fw_image is not on this machine: docker pull $fw_image"; fi
     else bad "no toolchain image: ${fw_image#config: }"; fi
+  fi
+  # idf: the release the toolchain really has against environment.idf.version, and Espressif's support for the pinned release
+  if [ "$ENV_TYPE" = idf ]; then
+    IDF_ARGS=(--repo "$REPO"); [ "$LENIENT" = 1 ] && IDF_ARGS+=(--lenient); [ "${FW_IMAGE_PRESENT:-0}" = 1 ] && IDF_ARGS+=(--image-present)
+    while IFS= read -r line; do
+      case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
+    done < <(node "$DIR/scripts/idf-support.mjs" doctor "${IDF_ARGS[@]}" 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
   fi
 else
   ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"
@@ -167,6 +174,13 @@ done < <(DF_MCP_FILE="$MCP_FILE" node "$DIR/scripts/mcp.mjs" doctor ${MCP_ARGS[@
 while IFS= read -r line; do
   case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
 done < <(node "$DIR/scripts/mcp.mjs" secrets --lines ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
+# a Context7 key the server is started with but Context7 refuses shows as connected in claude mcp list: one library search proves
+# it. Not before a scheduled pass (--ci): a request every few minutes would spend the key's limits on checking it
+if [ "$CI" = 0 ]; then
+  while IFS= read -r line; do
+    case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
+  done < <(node "$DIR/scripts/context7-check.mjs" doctor ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
+fi
 # the first problem goes in the FAIL line itself, so a pass alert (which quotes the first FAIL) names the bad key
 vout="$(node "$DIR/scripts/config.mjs" validate 2>&1)"; vrc=$?
 vproblems="$(printf '%s\n' "$vout" | grep -v '^note: ' | grep -v '^config: ok$' | grep -v '^$')"
