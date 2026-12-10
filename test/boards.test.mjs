@@ -518,7 +518,7 @@ test('free counts the matching boards no live run holds; a hil repository is off
 	const b = bench([board('a'), board('b'), board('c3', { chip: 'esp32c3' })]);
 	assert.equal(freeCount({ chip: 'esp32s3', file: b.file, dir: b.dir, ...live }), 2);
 	claim({ worktree: b.wt('one'), key: 'FW-1', pid: process.pid, chip: 'esp32s3', file: b.file, dir: b.dir, resolve: everyPlugged, ...live });
-	assert.deepEqual(benchCount({ chip: 'esp32s3', file: b.file, dir: b.dir, ...live }), { matching: 2, free: 1 });
+	assert.deepEqual(benchCount({ chip: 'esp32s3', file: b.file, dir: b.dir, ...live }), { matching: 2, free: 1, offline: 0 });
 	assert.equal(freeCount({ chip: 'esp32s3', file: b.file, dir: b.dir, ...dead }), 2, "a dead owner's board is free");
 	const hil = { environment: { type: 'hil', hil: { chip: 'esp32s3', board: null } } };
 	const decision = { start: true, slots: 3, reason: 'room for 3 new tasks' };

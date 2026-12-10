@@ -8,6 +8,8 @@ import { test } from 'node:test';
 import { QaError, qaRetries, record, runForKey, start, done } from '../bin/qa.mjs';
 import { benchProblem, infraErrors, readVerdicts, stageVerdict, verdictCount } from '../scripts/flash-verdict.mjs';
 import { FlasherError, classifyCapture, closeWalk, status, walk } from '../scripts/flasher.mjs';
+import { claim, heldBoard } from '../scripts/boards.mjs';
+import { recoverBoard } from '../scripts/recovery.mjs';
 import { decide } from '../scripts/stop-gate-lib.mjs';
 import { handedOff, parseFor } from '../scripts/handoff.mjs';
 
@@ -135,6 +137,115 @@ test('a walk with no board held, or a board not on its port, is infra_error and 
 	assert.equal(gone.verdict, 'infra_error');
 	assert.match(gone.summary, /board missing/);
 	assert.equal(calls.length, 0, 'pytest never started');
+});
+
+// ---- the recovery ladder inside a walk ----
+
+// The held board on a bench of its own, and a recover() that climbs the real ladder against it with no real command run.
+function benchFor(root, over = {}) {
+	const machine = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'df-flasher-bench-')));
+	const file = path.join(machine, 'boards.json');
+	const dir = path.join(machine, 'boards');
+	fs.writeFileSync(
+		file,
+		JSON.stringify({ boards: [{ id: 's3-1', chip: 'esp32s3', usbSerial: 'ABC', neverProvisioned: true, hub: '1-1', hubPort: 2, ...over }] }),
+	);
+	const lockOpts = { alive: () => true, startOf: () => null };
+	assert.equal(claim({ worktree: root, key: 'FW-2', pid: process.pid, file, dir, resolve: () => BOARD.port, ...lockOpts }).ok, true);
+	const alerts = [];
+	const recover = (o) =>
+		recoverBoard({
+			...o,
+			file,
+			dir,
+			resolve: () => BOARD.port,
+			sleep: () => {},
+			...lockOpts,
+			notifyEnabled: true,
+			notify: (t) => alerts.push(t),
+		});
+	return { file, dir, recover, alerts, lockOpts };
+}
+// pytest fails to connect until uhubctl has cycled the port (or never, with heal false); esptool's chip_id answers likewise
+function stuckBoard(heal = true) {
+	const calls = [];
+	let healed = false;
+	const run = (cmd, argv, opts) => {
+		calls.push({ cmd, argv, opts });
+		if (cmd === 'uhubctl') {
+			if (heal) healed = true;
+			return { status: 0, stdout: '', stderr: '' };
+		}
+		if (argv[1] === 'esptool')
+			return healed ? { status: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' } : { status: 2, stdout: NO_CONNECT, stderr: '' };
+		return healed ? { status: 0, stdout: GOOD, stderr: '', signal: null } : { status: 2, stdout: NO_CONNECT, stderr: '', signal: null };
+	};
+	return { run, calls };
+}
+
+test('a bench problem climbs the recovery ladder once; a board that answers again gets the case once more, in the same attempt', () => {
+	const root = fwTree();
+	const b = benchFor(root);
+	const s = stuckBoard(true);
+	const out = walkIn(root, { run: s.run, recover: b.recover });
+	assert.equal(out.verdict, 'pass', out.summary);
+	assert.equal(out.recovery.recovered, true);
+	assert.equal(out.recovery.by, 'power_cycle');
+	assert.match(out.summary, /after recovery by power_cycle \(retried once, \.dev-factory\/fw\/link\.fw\.recovery\.log\)/);
+	assert.equal(s.calls.filter((c) => c.argv[1] === 'pytest').length, 2, 'the case ran twice: before and after the ladder');
+	assert.equal(fs.readFileSync(path.join(root, out.log), 'utf8'), GOOD, 'the case log is the capture the verdict was judged on');
+	const rec = fs.readFileSync(path.join(root, out.recovery.evidence), 'utf8');
+	assert.match(rec, /Failed to connect/);
+	assert.match(rec, /soft_reset: failed, probe failed\npower_cycle: ok, probe ok/);
+	// one case result, one walk: the retry is not a second infra attempt
+	const v = closeWalk(root, { key: 'FW-2' });
+	assert.equal(v.verdict, 'pass');
+	assert.equal(infraErrors(root), 0);
+	assert.equal(heldBoard({ worktree: root, dir: b.dir, ...b.lockOpts }).id, 's3-1', 'the board is still held');
+});
+
+test('when the ladder fails the case is infra_error, the board is offline and released, and the case is not run again', () => {
+	const root = fwTree();
+	const b = benchFor(root);
+	const s = stuckBoard(false);
+	const out = walkIn(root, { run: s.run, recover: b.recover });
+	assert.equal(out.verdict, 'infra_error');
+	assert.equal(out.recovery.offline, true);
+	assert.equal(out.recovery.alerted, true);
+	assert.match(
+		out.summary,
+		/bench problem \(esptool could not connect\).*recovery failed \(soft_reset failed, power_cycle ok, force_download skipped, erase_golden skipped\): s3-1 is offline/,
+	);
+	assert.equal(s.calls.filter((c) => c.argv[1] === 'pytest').length, 1);
+	assert.equal(b.alerts.length, 1);
+	assert.match(b.alerts[0], /Board s3-1 is offline/);
+	assert.ok(JSON.parse(fs.readFileSync(b.file, 'utf8')).boards[0].offline);
+	assert.equal(heldBoard({ worktree: root, dir: b.dir, ...b.lockOpts }), null);
+	assert.equal(closeWalk(root, { key: 'FW-2' }).verdict, 'infra_error');
+	assert.equal(infraErrors(root), 1, 'one infra attempt');
+});
+
+test('a board missing from its port is climbed for too; a busy port and missing host tools are not', () => {
+	const root = fwTree();
+	const b = benchFor(root);
+	const s = stuckBoard(true);
+	let there = false;
+	const healing = (cmd, argv, opts) => {
+		if (cmd === 'uhubctl') there = true;
+		return s.run(cmd, argv, opts);
+	};
+	const out = walkIn(root, { run: healing, recover: b.recover, portExists: () => there });
+	assert.equal(out.verdict, 'pass', out.summary);
+	assert.equal(out.recovery.by, 'power_cycle');
+	for (const [text, extra] of [
+		[BUSY, {}],
+		['', { error: Object.assign(new Error('nope'), { code: 'ENOENT' }) }],
+	]) {
+		let climbed = 0;
+		const r = walkIn(root, { run: ran(text, 2, extra).run, recover: () => (climbed++, { attempted: true }) });
+		assert.equal(r.verdict, 'infra_error');
+		assert.equal(climbed, 0, text || 'no python');
+	}
 });
 
 test('a walk that runs out of time is a timeout; a host with no Python is infra_error', () => {

@@ -3,8 +3,11 @@
 //
 //   boards.mjs list [--json]                                 the registry, with who holds each board now
 //   boards.mjs add --id ID --chip CHIP --usb-serial SERIAL --never-provisioned [--role LABEL] [--port PATH] [--projects a,b]
-//                  [--efuse-summary FILE]                    a person registers a board (dev-factory boards add)
+//                  [--efuse-summary FILE] [--hub LOC --hub-port N] [--relay-command TEMPLATE] [--golden-image FILE [--golden-offset HEX]]
+//                                                            a person registers a board (dev-factory boards add); the last four are what
+//                                                            the recovery ladder (scripts/recovery.mjs) may use on it
 //   boards.mjs remove --id ID                                a person takes one off the bench (refused while a live run holds it)
+//   boards.mjs online --id ID                                a person brings back a board the recovery ladder took offline
 //   boards.mjs claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME]
 //                                                            e2e-env.sh up: a free matching board that is plugged in, locked for W.
 //                                                            Prints {ok, board, port, ...}; exit 0 held, 75 none free (retry on a
@@ -28,12 +31,16 @@
 // for longer than the winner of the mkdir needs to write one. Taking over is one process at a time, under boards/<id>.lock.reclaim,
 // and the stale lock is renamed aside before it is removed, so two claimers that both saw a dead owner never both take it.
 //
+// A board the recovery ladder could not bring back is marked offline in the registry (`offline: {at, reason, log}`): no claim hands it
+// out and no free count counts it until a person has looked at it and run `dev-factory boards online`.
+//
 // A board is found by its USB serial number, never by a port name alone: a port name is whatever the system gave the device plugged
 // in last. Linux lists /dev/serial/by-id, whose names carry the serial; macOS has no such folder, so `ioreg` is read for the device
 // with that serial and the /dev/cu.* port (IOCalloutDevice) under it.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { enablesSecurity, imageConfigs } from './firmware-guard.mjs';
 import { isMain } from './is-main.mjs';
 import { machineDir } from './state-env.mjs';
 import { isAlive, ownerPid, startOf } from './walk-lock.mjs';
@@ -43,6 +50,12 @@ const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const SERIAL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const PORT = /^\/dev\/(cu\.[A-Za-z0-9._-]+|tty(USB|ACM)\d+|serial\/by-id\/[A-Za-z0-9._:+-]+)$/;
 const GRACE_MS = 10000;
+// uhubctl's hub location (1-1, 20-2.1) and one port of it
+const HUB = /^\d{1,3}(-\d{1,3}(\.\d{1,3}){0,6})?$/;
+// A word of the relay command once its placeholders are filled: no quotes, globs, variables or shell syntax, because it is run
+// without a shell, word by word, and a person reading the registry should see exactly what runs.
+const RELAY_WORD = /^[A-Za-z0-9_./:=,@+%-]+$/;
+const OFFSET = /^0x[0-9a-f]{1,8}$/i;
 
 export const registryFile = (env = process.env) => path.join(machineDir(env), 'boards.json');
 export const locksDir = (env = process.env) => path.join(machineDir(env), 'boards');
@@ -139,8 +152,57 @@ export function efuseProblems(summary) {
 	return out;
 }
 
+// The words of a relay command template for a board and an action (download or run), or null when the template is not one.
+export function relayWords(template, { board = 'board', action = 'download' } = {}) {
+	if (typeof template !== 'string' || !template.trim() || template.length > 300) return null;
+	const words = template
+		.trim()
+		.split(/\s+/)
+		.map((w) => w.replaceAll('{board}', board).replaceAll('{action}', action));
+	return words.every((w) => RELAY_WORD.test(w)) ? words : null;
+}
+
+// Why a golden image may not be written to a board, [] when it may: it must be a file, and the build configuration beside it (the
+// sdkconfig or config/sdkconfig.json in its folder or up to three folders above, as the guard reads an esptool image) must be there
+// and enable neither Secure Boot nor Flash Encryption. An image that cannot be shown to be a plain development build is refused,
+// because writing one that turns either on burns eFuses that cannot be undone.
+export function goldenProblems(golden, { readFile = (p) => fs.readFileSync(p, 'utf8'), isFile = (p) => fs.statSync(p).isFile() } = {}) {
+	if (!golden) return [];
+	const out = [];
+	const { image, offset } = golden;
+	if (!(typeof image === 'string' && path.isAbsolute(image))) return ['--golden-image must be an absolute path to a .bin image'];
+	let file = false;
+	try {
+		file = isFile(image);
+	} catch {
+		/* not there */
+	}
+	if (!file) out.push(`the golden image ${image} is not a file`);
+	if (!(typeof offset === 'string' && OFFSET.test(offset)))
+		out.push('--golden-offset must be a flash address in hex, like 0x0 (a merged image) or 0x10000');
+	let seen = 0;
+	for (const p of imageConfigs(image)) {
+		let text = null;
+		try {
+			text = readFile(p);
+		} catch {
+			continue;
+		}
+		seen++;
+		if (enablesSecurity(text))
+			out.push(
+				`the golden image's build configuration ${p} enables Secure Boot or Flash Encryption: only a plain development build may be written to a bench board`,
+			);
+	}
+	if (!seen)
+		out.push(
+			`no build configuration beside the golden image ${image} (sdkconfig or config/sdkconfig.json in its folder or the folders above): keep the image in its build folder, so it can be shown to enable neither Secure Boot nor Flash Encryption`,
+		);
+	return out;
+}
+
 // -> { board } or { problems: [...] }. `existing` is the registry the board would join; `efuse` a parsed summary, when given.
-export function checkBoard(input, { existing = [], efuse } = {}) {
+export function checkBoard(input, { existing = [], efuse, golden: goldenOpts } = {}) {
 	const problems = [];
 	const b = {
 		id: input.id,
@@ -151,6 +213,13 @@ export function checkBoard(input, { existing = [], efuse } = {}) {
 		projects: input.projects ?? [],
 		neverProvisioned: input.neverProvisioned,
 	};
+	// what the recovery ladder may use: a hub port to power-cycle, a relay for GPIO0/EN, a golden image (each optional)
+	if (input.hub != null || input.hubPort != null) {
+		b.hub = input.hub ?? null;
+		b.hubPort = input.hubPort == null || input.hubPort === '' ? null : Number(input.hubPort);
+	}
+	if (input.relay != null) b.relay = input.relay;
+	if (input.goldenImage != null || input.goldenOffset != null) b.golden = { image: input.goldenImage ?? null, offset: input.goldenOffset ?? '0x0' };
 	if (b.neverProvisioned !== true)
 		problems.push(
 			'only a board that was never security-provisioned joins the bench: say so with --never-provisioned (no Secure Boot, no Flash Encryption, no key burned), and check it with --efuse-summary',
@@ -165,6 +234,24 @@ export function checkBoard(input, { existing = [], efuse } = {}) {
 		problems.push('--port must be a serial device: /dev/cu.*, /dev/ttyUSB<n>, /dev/ttyACM<n> or /dev/serial/by-id/*');
 	if (!(Array.isArray(b.projects) && b.projects.every((p) => typeof p === 'string' && /^[\w.-]{1,100}$/.test(p))))
 		problems.push('--projects must be repository folder names, separated by commas');
+	if ('hub' in b) {
+		if (!(typeof b.hub === 'string' && HUB.test(b.hub)))
+			problems.push(
+				'--hub must be the location of a hub that switches power per port, as uhubctl lists it (1-1, 20-2.1), given with --hub-port',
+			);
+		if (!(Number.isInteger(b.hubPort) && b.hubPort >= 1 && b.hubPort <= 32))
+			problems.push('--hub-port must be the one port of the hub the board is on (1-32), given with --hub');
+	}
+	if ('relay' in b) {
+		const words = relayWords(b.relay);
+		if (!words)
+			problems.push(
+				'--relay-command must be a command template of plain words (no quotes, variables or shell syntax), up to 300 characters, run without a shell',
+			);
+		else if (!b.relay.includes('{action}'))
+			problems.push('--relay-command must name {action}: it is run with download (GPIO0 low through an EN pulse) and run (an EN pulse alone)');
+	}
+	if ('golden' in b) problems.push(...goldenProblems(b.golden, goldenOpts));
 	if (existing.some((e) => e.id === b.id)) problems.push(`a board named ${b.id} is registered already (remove it first)`);
 	if (existing.some((e) => e.usbSerial === b.usbSerial)) problems.push(`the board with USB serial ${b.usbSerial} is registered already`);
 	if (efuse !== undefined) for (const p of efuseProblems(efuse)) problems.push(`the eFuse summary shows a provisioned board: ${p}`);
@@ -174,9 +261,9 @@ export function checkBoard(input, { existing = [], efuse } = {}) {
 	return { board: b };
 }
 
-export function addBoard(input, { file = registryFile(), efuse } = {}) {
+export function addBoard(input, { file = registryFile(), efuse, golden } = {}) {
 	const reg = readRegistry(file);
-	const r = checkBoard(input, { existing: reg.boards, efuse });
+	const r = checkBoard(input, { existing: reg.boards, efuse, golden });
 	if (r.problems) return { ok: false, problems: r.problems };
 	writeJson(file, { boards: [...reg.boards, r.board] });
 	return { ok: true, board: r.board };
@@ -189,6 +276,25 @@ export function removeBoard(id, { file = registryFile(), dir = locksDir(), alive
 	if (owner && ownerAlive(owner, { alive, startOf: start }))
 		return { ok: false, problems: [`${id} is held by the run in ${owner.worktree} (${owner.key}): take its environment down first`] };
 	writeJson(file, { boards: reg.boards.filter((b) => b.id !== id) });
+	return { ok: true };
+}
+
+// The recovery ladder could not bring the board back: no claim hands it out until a person brings it back.
+export function setOffline(id, { reason, log = null, file = registryFile(), now = () => new Date() } = {}) {
+	const reg = readRegistry(file);
+	if (!reg.boards.some((b) => b.id === id)) return { ok: false, problems: [`no board named ${id} is registered`] };
+	const offline = { at: now().toISOString(), reason: String(reason ?? 'recovery failed').slice(0, 500), ...(log ? { log } : {}) };
+	writeJson(file, { boards: reg.boards.map((b) => (b.id === id ? { ...b, offline } : b)) });
+	return { ok: true, offline };
+}
+
+// A person's word that an offline board works again.
+export function setOnline(id, { file = registryFile() } = {}) {
+	const reg = readRegistry(file);
+	const b = reg.boards.find((x) => x.id === id);
+	if (!b) return { ok: false, problems: [`no board named ${id} is registered`] };
+	if (!b.offline) return { ok: false, problems: [`${id} is not offline`] };
+	writeJson(file, { boards: reg.boards.map((x) => (x.id === id ? Object.fromEntries(Object.entries(x).filter(([k]) => k !== 'offline')) : x)) });
 	return { ok: true };
 }
 
@@ -373,12 +479,20 @@ export function claim({
 	if (!worktree || !path.isAbsolute(worktree)) throw new Error('an absolute --worktree is required');
 	if (!(Number.isInteger(pid) && pid > 0)) throw new Error('an owner pid is required');
 	const opts = lockOptions(rest);
-	const candidates = matching(readRegistry(file).boards, { board, chip, project });
-	if (!candidates.length)
+	const registered = matching(readRegistry(file).boards, { board, chip, project });
+	if (!registered.length)
 		return {
 			ok: false,
 			code: 1,
 			reason: `no registered board matches ${wanted({ board, chip })}${project ? ` for ${project}` : ''}: a person adds one with dev-factory boards add (see the Hardware bench section of docs/reference/environments.md)`,
+		};
+	// a board the recovery ladder took offline waits for a person, whoever held it before
+	const candidates = registered.filter((b) => !b.offline);
+	if (!candidates.length)
+		return {
+			ok: false,
+			code: 75,
+			reason: `every board that matches ${wanted({ board, chip })} is offline (${registered.map((b) => b.id).join(', ')}): a person checks it and runs dev-factory boards online --id <id>`,
 		};
 	const wt = realOr(worktree);
 	const mineFirst = [...candidates].sort(
@@ -454,6 +568,16 @@ export function release({ worktree, dir = locksDir() } = {}) {
 		.map((h) => ({ id: h.id, port: h.owner.port ?? null }));
 }
 
+// After the recovery ladder power-cycled a board its port can have a new name: the lock's record follows it, so the retry and the
+// guard see where the board is now. Only the lock `worktree` holds is changed.
+export function repoint({ worktree, port, dir = locksDir() } = {}) {
+	if (!(typeof port === 'string' && PORT.test(port))) return false;
+	const h = heldLocks(worktree, dir)[0];
+	if (!h) return false;
+	writeOwner(h.lock, { ...h.owner, port });
+	return true;
+}
+
 // The board `worktree` holds while its owner is running -> { id, port, usbSerial, chip, key } | null. Read from the lock folder,
 // which a run cannot write (the machine folder), never from env.json, which it can.
 // anyOwner: the lock names the worktree, whether or not its owner still runs (e2e-env.sh verify of a resumed task, whose pass ended:
@@ -478,15 +602,17 @@ export function boardLockFor({ role, worktree, dir = locksDir(), ...rest } = {})
 export function freeCount(args = {}) {
 	return benchCount(args).free;
 }
-// -> { matching, free }: the boards the run may use, and how many of them no live run holds
+// -> { matching, free, offline }: the boards the run may use, how many of them are online and no live run holds, and how many the
+// recovery ladder took offline
 export function benchCount({ board, chip, project, file = registryFile(), dir = locksDir(), ...rest } = {}) {
 	const opts = lockOptions(rest);
 	const boards = matching(readRegistry(file).boards, { board, chip, project });
 	const free = boards.filter((b) => {
+		if (b.offline) return false;
 		const lock = lockOf(dir, b.id);
 		return !fs.existsSync(lock) || abandoned(lock, opts);
 	}).length;
-	return { matching: boards.length, free };
+	return { matching: boards.length, free, offline: boards.filter((b) => b.offline).length };
 }
 
 // The registry with each board's holder, for list.
@@ -523,7 +649,11 @@ if (isMain(import.meta.url)) {
 							b.usbSerial,
 							b.port ?? '-',
 							b.projects?.length ? b.projects.join(',') : 'all projects',
-							b.heldBy ? `held by ${b.heldBy.key ?? b.heldBy.worktree}` : 'free',
+							b.offline
+								? `offline since ${b.offline.at} (${b.offline.reason})`
+								: b.heldBy
+									? `held by ${b.heldBy.key ?? b.heldBy.worktree}`
+									: 'free',
 						].join('  '),
 					);
 		} else if (verb === 'add') {
@@ -551,6 +681,11 @@ if (isMain(import.meta.url)) {
 					port: val('port'),
 					projects,
 					neverProvisioned: argv.includes('--never-provisioned') ? true : undefined,
+					hub: val('hub'),
+					hubPort: val('hub-port'),
+					relay: val('relay-command'),
+					goldenImage: val('golden-image') === undefined ? undefined : path.resolve(val('golden-image')),
+					goldenOffset: val('golden-offset'),
 				},
 				{ efuse },
 			);
@@ -562,6 +697,10 @@ if (isMain(import.meta.url)) {
 			const r = removeBoard(val('id'));
 			if (!r.ok) fail(r.problems);
 			console.log(`boards: removed ${val('id')}`);
+		} else if (verb === 'online') {
+			const r = setOnline(val('id'));
+			if (!r.ok) fail(r.problems);
+			console.log(`boards: ${val('id')} is back on the bench`);
 		} else if (verb === 'claim') {
 			if (!val('worktree')) fail(['claim needs --worktree']);
 			const pid = ownerPid();
@@ -599,7 +738,7 @@ if (isMain(import.meta.url)) {
 			console.log(argv.includes('--json') ? JSON.stringify(n) : String(n.free));
 		} else {
 			console.error(
-				'usage: boards.mjs list [--json] | add --id ID --chip CHIP --usb-serial SERIAL --never-provisioned [--role LABEL] [--port PATH] [--projects a,b] [--efuse-summary FILE] | remove --id ID | claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME] | release --worktree W | held --worktree W [--any-owner] | free [--board LABEL] [--chip CHIP] [--project NAME] [--json]',
+				'usage: boards.mjs list [--json] | add --id ID --chip CHIP --usb-serial SERIAL --never-provisioned [--role LABEL] [--port PATH] [--projects a,b] [--efuse-summary FILE] [--hub LOC --hub-port N] [--relay-command TEMPLATE] [--golden-image FILE [--golden-offset HEX]] | remove --id ID | online --id ID | claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME] | release --worktree W | held --worktree W [--any-owner] | free [--board LABEL] [--chip CHIP] [--project NAME] [--json]',
 			);
 			process.exit(3);
 		}

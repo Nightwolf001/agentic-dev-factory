@@ -27,7 +27,7 @@ import {
 	unquote as shellUnquote,
 	triesTakeover,
 } from './guard-paths.mjs';
-import { SERIAL_WHY, denyFirmware, opensSerial } from './firmware-guard.mjs';
+import { SERIAL_WHY, denyBenchPower, denyFirmware, opensSerial } from './firmware-guard.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { PROJECT_DIR, PROJECT_FILES } from './project-dir.mjs';
 
@@ -1687,6 +1687,12 @@ const FACTORY_WRITERS = {
 		reads: (a) => ['list', 'held', 'free'].includes(a[0]),
 		what: "the hardware bench is the person's: a factory run only reads it (boards list, held, free); a board is registered or removed by a person, and claimed and given back only by e2e-env.sh and cleanup.mjs",
 	},
+	// the recovery ladder power-cycles and erases a board: flasher.mjs climbs it for the board its worktree holds, a person by hand;
+	// a factory run only reads a board's recovery log
+	'recovery.mjs': {
+		reads: (a) => a[0] === 'log',
+		what: 'the recovery ladder resets, power-cycles and erases the held board: flasher.mjs runs it in a hardware walk and a person by hand; a factory run only reads its log (recovery.mjs log)',
+	},
 	// the board runs only for the flasher: any other role reads its verdicts (status) or judges a capture (judge), and nothing else
 	'flasher.mjs': {
 		reads: (a, role) => a[0] === 'status' || a[0] === 'judge' || role === 'flasher',
@@ -2134,6 +2140,9 @@ function judge(command, ctx) {
 		if (FACTORY_ROLES.has(ctx.role)) {
 			const wokwi = denyWokwiDirect(inv, seg);
 			if (wokwi) return deny(wokwi);
+			// a hub port's power and a board's boot pins: the recovery ladder's, for the held board alone
+			const power = denyBenchPower(inv, ctx.relayCommands);
+			if (power) return deny(power);
 			const attach = denyAttach(inv);
 			if (attach) return deny(attach);
 			if (readsMaestroFolder(seg, st.vars.HOME)) return deny(MAESTRO_WHY);
@@ -2414,7 +2423,7 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 		// the factory is a folder of this repository (`dev-factory/`, the default) or the repository itself (factoryPrefix '')
 		const prefix = run.factoryPrefix ?? 'dev-factory/';
 		const enforcement = new RegExp(
-			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
+			`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(scripts/(guard-lib|guard-paths|guard-bash|edit-guard|stop-gate|stop-gate-lib|mcp-guard|mcp-guard-lib|scrub-lib|probe-lib|debug-lib|plugin-root|run-context|factory-settings|automerge|automerge-lib|handoff|takeover|mcp-scope|firmware-guard|boards|wokwi-run|flasher|flash-verdict|recovery)\\.|bin/qa\\.mjs|hooks/|settings\\.factory\\.json|config\\.json|plugins\\.json)`,
 		);
 		if (enforcement.test(rel))
 			return {

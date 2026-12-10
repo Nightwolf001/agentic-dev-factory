@@ -163,7 +163,7 @@ function projectConfigs(dir, buildDir) {
 	return out;
 }
 // For an image flashed by esptool: the configurations in its folder and up to three folders above it.
-function imageConfigs(image) {
+export function imageConfigs(image) {
 	const out = [];
 	let dir = path.dirname(image);
 	for (let i = 0; i < 4; i++) {
@@ -338,6 +338,34 @@ function subCommand(words, valued) {
 		const w = words[i];
 		if (valued.has(w)) i++;
 		else if (!w.startsWith('-')) return w;
+	}
+	return null;
+}
+
+// ---- The bench's power and boot pins ----
+// uhubctl switches the power of a hub port, and the owner's relay command drives a board's GPIO0 and EN pins. Both are the recovery
+// ladder's (scripts/recovery.mjs, which flasher.mjs runs for the board its worktree holds, with the hub port and relay the registry
+// names): uhubctl on another port would cut power to another run's board, a disk or a keyboard, and a relay is wired to one board.
+export const BENCH_POWER_WHY =
+	"power-cycling a hub port and driving a board's GPIO0/EN relay are the recovery ladder's alone (scripts/recovery.mjs, run by flasher.mjs for the board its worktree holds): uhubctl on another port would cut power to another run's board or a disk, and a relay is wired to one board";
+// Programs that run a script named by their next word: a relay command run through one of them is matched by that script too, so
+// `node relay.mjs {action}` refuses that script, not every node command.
+const RUNTIME = /^(node|nodejs|bash|sh|zsh|dash|ksh|ruby|perl|env|sudo)$/;
+// The refusal for a segment that runs uhubctl or a board's relay command (relayCommands: the registry's templates), or null.
+export function denyBenchPower(inv, relayCommands = []) {
+	const { prog, words } = program(inv.cmd, inv.args ?? []);
+	if (prog === 'uhubctl') return BENCH_POWER_WHY;
+	for (const t of relayCommands) {
+		if (typeof t !== 'string' || !t.trim()) continue;
+		const tw = t.trim().split(/\s+/);
+		const at = tw.findIndex((w) => w.includes('{'));
+		const fixed = tw.slice(0, at < 0 ? tw.length : Math.max(1, at));
+		const own = program(tw[0], fixed.slice(1));
+		if (own.prog !== prog) continue;
+		if (!RUNTIME.test(prog)) return BENCH_POWER_WHY;
+		const script = own.words.find((w) => !w.startsWith('-'));
+		const ran = words.find((w) => !w.startsWith('-'));
+		if (script && ran && base(script) === base(ran)) return BENCH_POWER_WHY;
 	}
 	return null;
 }

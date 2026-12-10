@@ -837,6 +837,7 @@ test("an improver cannot edit the files that decide a run's identity, merges, ha
 		'wokwi-run',
 		'flasher',
 		'flash-verdict',
+		'recovery',
 	])
 		for (const prefix of [undefined, '']) {
 			const v = e(name, prefix);

@@ -287,7 +287,15 @@ test('doctor fails a hil environment with no matching board of the bench, and co
 	fs.mkdirSync(some.env.DF_STATE_DIR, { recursive: true });
 	const b = (id) => ({ id, chip: 'esp32s3', usbSerial: `SN-${id}`, neverProvisioned: true });
 	fs.writeFileSync(path.join(some.env.DF_STATE_DIR, 'boards.json'), JSON.stringify({ boards: [b('a'), b('b'), { ...b('c'), chip: 'esp32c3' }] }));
-	assert.match(some.run().stdout, /ok {4}hardware bench: 2 board\(s\) match, 2 free/);
+	const fine = some.run().stdout;
+	assert.match(fine, /ok {4}hardware bench: 2 board\(s\) match, 2 free/);
+	assert.doesNotMatch(fine, /offline/);
+	// a board the recovery ladder took offline is not free, and the doctor says a person must look at it
+	const offline = { at: '2026-12-10T10:00:00.000Z', reason: 'recovery failed' };
+	fs.writeFileSync(path.join(some.env.DF_STATE_DIR, 'boards.json'), JSON.stringify({ boards: [b('a'), { ...b('b'), offline }] }));
+	const out2 = some.run().stdout;
+	assert.match(out2, /ok {4}hardware bench: 2 board\(s\) match, 1 free/);
+	assert.match(out2, /warn {2}hardware bench: 1 board\(s\) offline after a failed recovery: .*dev-factory boards online --id <id>/);
 });
 
 // idf: the release the toolchain has against environment.idf.version, and Espressif's support for the pinned release

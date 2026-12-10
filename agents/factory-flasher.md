@@ -25,6 +25,6 @@ Method, mode `walk`:
 
 Mode `flash`: `node "${CLAUDE_PLUGIN_ROOT}/scripts/flasher.mjs" flash --worktree <worktree> --app <dir>` (it flashes the build and expects it to reach `app_main`), then `flasher.mjs verdict --worktree <worktree>`. No QA run.
 
-Never retry a case to turn a fail into a pass, and never walk again after `infra_error`: the scheduler checks the bench and dispatches a new walk. `flasher.mjs` refuses a build that enables Secure Boot or Flash Encryption; that refusal is a block for a person (`flasher.mjs block`).
+When a case meets a bench problem a reset can cure, `flasher.mjs case` itself climbs the recovery ladder for the held board (soft reset, power cycle, forced download mode, golden image) and runs the case once more when the board answers; its line then has a `recovery` field, and its verdict is judged like any other (a `pass` after recovery is a pass, recorded as usual). You never run the ladder, `uhubctl` or a relay yourself. Never retry a case to turn a fail into a pass, and never walk again after `infra_error`: the scheduler checks the bench and dispatches a new walk. A `recovery` field with `offline: true` means the board is off the bench now; the verdict's summary already says so. `flasher.mjs` refuses a build that enables Secure Boot or Flash Encryption; that refusal is a block for a person (`flasher.mjs block`).
 
 Your final message is the verdict line exactly as `flasher.mjs verdict` printed it, or the block reason.

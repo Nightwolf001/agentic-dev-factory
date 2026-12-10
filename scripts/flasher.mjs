@@ -21,6 +21,12 @@
 // left listening. The host needs Python with esptool, pytest-embedded-serial-esp and pytest-embedded-idf (environment.hil.python);
 // flashing a finished build needs no ESP-IDF toolchain. ESP-IDF builds only: a PlatformIO build has no flasher_args.json to flash from.
 //
+// A bench problem a reset can cure (esptool could not connect, the chip stopped answering, the board's port went away) first climbs the
+// recovery ladder (scripts/recovery.mjs) for the held board, once per case. When the board answers again the case is run once more,
+// and that retry is part of the same attempt: one case result, one walk, one infra_error at most. When the ladder fails, the board is
+// taken offline and its lock released, and the case is infra_error. The ladder's rungs are in .dev-factory/fw/<slug>.recovery.log and
+// the verdict's recovery field; the case log keeps only the capture the verdict was judged on, so qa.mjs judges the same stream.
+//
 // Every command but status refuses in a worktree whose run.json names another role than flasher, and the shell guard refuses it to
 // every factory role but the flasher. Flashing is refused for a build that enables Secure Boot or Flash Encryption, as the guard does.
 import { spawnSync } from 'node:child_process';
@@ -34,6 +40,7 @@ import { get, load } from './config.mjs';
 import { SECURE_WHY, enablesSecurity } from './firmware-guard.mjs';
 import { benchProblem, hilDir, infraErrors, readCases, readVerdicts, stageVerdict } from './flash-verdict.mjs';
 import { isMain } from './is-main.mjs';
+import { notifyOn, recoverBoard, recoverable } from './recovery.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const BOOT_TEST = path.join(HERE, 'fw', 'test_boot.py');
@@ -117,6 +124,7 @@ export function walk({
 	cfg = load(undefined, { from: root }),
 	run = spawnSync,
 	portExists = fs.existsSync,
+	recover = recoverBoard,
 }) {
 	const head = headOf(root);
 	if (!head) throw new FlasherError(`${root} is not a git worktree`);
@@ -125,8 +133,12 @@ export function walk({
 	const log = path.join(fwDir, `${slug}.log`);
 	const junit = path.join(fwDir, `${slug}.xml`);
 	const rel = (p) => path.relative(root, p);
+	const recoveryLog = path.join(fwDir, `${slug}.recovery.log`);
+	fs.rmSync(recoveryLog, { force: true });
+	let recovery = null;
 	const finish = (verdict, reasons, exitCode = null) => {
 		const out = { verdict, log: rel(log), junit: fs.existsSync(junit) ? rel(junit) : null, exitCode, summary: summarise(reasons) };
+		if (recovery) out.recovery = recovery;
 		remember(root, head, slug, out);
 		return out;
 	};
@@ -134,10 +146,6 @@ export function walk({
 	if (!board) {
 		fs.writeFileSync(log, 'flasher: this worktree holds no board of the bench (the lock was lost or never taken)\n');
 		return finish('infra_error', ['bench problem (lock lost): this worktree holds no board; e2e-env.sh verify, then up, takes one']);
-	}
-	if (!board.port || !portExists(board.port)) {
-		fs.writeFileSync(log, `flasher: board ${board.id} is not on ${board.port ?? 'any port'}\n`);
-		return finish('infra_error', [`bench problem (board missing): ${board.id} is not plugged in at ${board.port ?? 'a known port'}`]);
 	}
 	const appDir = inside(root, app, '--app');
 	const buildAbs = path.resolve(appDir, buildDir);
@@ -156,41 +164,100 @@ export function walk({
 	const setting = get('environment.hil.python', { config: cfg }) || 'python3';
 	const python = setting.startsWith('~/') ? path.join(os.homedir(), setting.slice(2)) : setting;
 	const limit = Math.min(Math.max(Number(seconds) || DEFAULT_SECONDS, 10), MAX_SECONDS);
-	const argv = [
-		'-m',
-		'pytest',
-		test,
-		'--target',
-		board.chip,
-		'--port',
-		board.port,
-		'--embedded-services',
-		'esp,idf',
-		'--app-path',
-		appDir,
-		'--build-dir',
-		buildDir,
-		'-s',
-		'--junitxml',
-		junit,
-		...(k ? ['-k', k] : []),
-	];
-	fs.rmSync(junit, { force: true });
-	const r = run(python, argv, { cwd: root, encoding: 'utf8', timeout: limit * 1000, killSignal: 'SIGKILL', maxBuffer: MAX_LOG_BYTES });
-	let text = `${r.stdout ?? ''}${r.stderr ?? ''}`;
-	let exitCode = r.status;
-	if (r.error?.code === 'ETIMEDOUT' || (r.status === null && r.signal)) {
-		exitCode = 124;
-		text += `\n[flasher: stopped after ${limit} s]\n`;
-	} else if (r.error?.code === 'ENOENT') {
-		exitCode = 127;
-		text += `\n[flasher: ${python} could not be started: set environment.hil.python to a Python with pytest-embedded]\n`;
+	// the ladder, at most once per case: -> the port to retry on, or null
+	const tryRecover = (problem, seen) => {
+		if (recovery || !recover) return null;
+		const r = recover({
+			worktree: root,
+			problem,
+			exec: (cmd, args, opts) => run(cmd, args, { encoding: 'utf8', killSignal: 'SIGKILL', ...opts }),
+			python,
+			notifyEnabled: notifyOn(cfg),
+		});
+		if (!r?.attempted) return null;
+		recovery = {
+			recovered: r.recovered,
+			by: r.by ?? null,
+			rungs: r.rungs ?? [],
+			log: r.log,
+			...(r.offline ? { offline: true, alerted: !!r.alerted } : {}),
+		};
+		const lines = r.rungs.map((x) => `${x.rung}: ${x.result}${x.probe ? `, probe ${x.probe}` : ''}`);
+		fs.writeFileSync(
+			recoveryLog,
+			`${seen}\n[flasher: bench problem (${problem}); recovery ladder for ${board.id}]\n${lines.join('\n')}\n${r.recovered ? `recovered by ${r.by}: the case runs once more\n` : `not recovered: ${board.id} is offline and its lock released; ${r.alert ?? ''}\n`}[full log: ${r.log}]\n`,
+		);
+		recovery.evidence = rel(recoveryLog);
+		return r.recovered ? r.port ?? board.port : null;
+	};
+	const failedRecovery = () =>
+		recovery?.offline
+			? `; recovery failed (${recovery.rungs.map((x) => `${x.rung} ${x.result}`).join(', ')}): ${board.id} is offline, see ${recovery.evidence}`
+			: '';
+	let port = board.port;
+	if (!port || !portExists(port)) {
+		const text = `flasher: board ${board.id} is not on ${port ?? 'any port'}\n`;
+		const again = tryRecover('board missing', text);
+		if (!again || !portExists(again)) {
+			fs.writeFileSync(log, text);
+			return finish('infra_error', [
+				`bench problem (board missing): ${board.id} is not plugged in at ${port ?? 'a known port'}${failedRecovery()}`,
+			]);
+		}
+		port = again;
 	}
-	fs.writeFileSync(log, text);
 	const heapMinFree = get('qa.firmware.heapMinFreeBytes', { config: cfg }) ?? null;
 	const lines = { expect, fail, heapOff, heapMinFree: Number.isInteger(heapMinFree) ? heapMinFree : null };
-	const c = classifyCapture(text, { exitCode, ...lines });
-	return finish(c.verdict, c.reasons, exitCode);
+	let { text, exitCode } = capture(port);
+	let c = classifyCapture(text, { exitCode, ...lines });
+	if (c.verdict === 'infra_error') {
+		const bench = benchProblem(text, { exitCode });
+		const again = recoverable(bench) ? tryRecover(bench.signature, text) : null;
+		if (again) {
+			({ text, exitCode } = capture(again));
+			c = classifyCapture(text, { exitCode, ...lines });
+		}
+	}
+	fs.writeFileSync(log, text);
+	const reasons = [...c.reasons];
+	if (recovery?.recovered) reasons.push(`after recovery by ${recovery.by} (retried once, ${recovery.evidence})`);
+	else if (c.verdict === 'infra_error' && reasons.length) reasons[reasons.length - 1] += failedRecovery();
+	return finish(c.verdict, reasons, exitCode);
+
+	// one pytest-embedded run on the board's port -> { text, exitCode }
+	function capture(onPort) {
+		const argv = [
+			'-m',
+			'pytest',
+			test,
+			'--target',
+			board.chip,
+			'--port',
+			onPort,
+			'--embedded-services',
+			'esp,idf',
+			'--app-path',
+			appDir,
+			'--build-dir',
+			buildDir,
+			'-s',
+			'--junitxml',
+			junit,
+			...(k ? ['-k', k] : []),
+		];
+		fs.rmSync(junit, { force: true });
+		const r = run(python, argv, { cwd: root, encoding: 'utf8', timeout: limit * 1000, killSignal: 'SIGKILL', maxBuffer: MAX_LOG_BYTES });
+		let text = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+		let exitCode = r.status;
+		if (r.error?.code === 'ETIMEDOUT' || (r.status === null && r.signal)) {
+			exitCode = 124;
+			text += `\n[flasher: stopped after ${limit} s]\n`;
+		} else if (r.error?.code === 'ENOENT') {
+			exitCode = 127;
+			text += `\n[flasher: ${python} could not be started: set environment.hil.python to a Python with pytest-embedded]\n`;
+		}
+		return { text, exitCode };
+	}
 }
 
 // The fw case of the run's task: its Expect and Fail lines.

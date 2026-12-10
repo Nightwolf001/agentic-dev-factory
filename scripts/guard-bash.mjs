@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardLockFor } from './boards.mjs';
+import { boardLockFor, readRegistry } from './boards.mjs';
 import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { evaluate } from './guard-lib.mjs';
@@ -103,6 +103,15 @@ function judge(evt, factory) {
 	} catch {
 		/* an unreadable lock folder holds no board */
 	}
+	// the relay commands of the bench's boards: the guard refuses them to every factory role, as it refuses uhubctl
+	let relayCommands = [];
+	try {
+		relayCommands = readRegistry()
+			.boards.map((b) => b.relay)
+			.filter((r) => typeof r === 'string' && r);
+	} catch {
+		/* no readable registry: no relay command to refuse */
+	}
 	const verdict = evaluate(command, {
 		accountVars,
 		cwd,
@@ -112,6 +121,7 @@ function judge(evt, factory) {
 		root: resolved.root,
 		role,
 		...(boardLock ? { boardLock } : {}),
+		relayCommands,
 		containerOnly,
 		hostDirs,
 		service: firmware ? 'fw' : environment.service,
