@@ -15,9 +15,11 @@ import {
 	crashBlock,
 	done,
 	fwCaseLines,
+	fwCaseProject,
 	heapReading,
 	judgeSize,
 	parseSizeDiff,
+	qaFirmwareProjects,
 	record,
 	serialVerdict,
 	sizeBudgetSet,
@@ -523,4 +525,104 @@ test('the size, heap and crash commands the QA skill gives the builder pass its 
 		'-pfiaC -e <dir>/build/<app>.elf <addr> <addr> > .dev-factory/fw/<slug>.backtrace.txt',
 	])
 		assert.ok(skill.includes(piece), piece);
+});
+
+// ---- a mixed repository: firmware projects of environment.firmware, each judged by its own budget and heap limit ----
+const PROJECTS = [
+	{ dir: 'firmware/main', type: 'idf', paths: [], toolchain: 'idf', sizeBudget: { flashBytes: 4096 }, heapMinFree: 50000 },
+	{ dir: 'firmware/cyd', type: 'pio', paths: [], toolchain: 'pio', sizeBudget: { flashBytes: 4096 }, heapMinFree: 20000 },
+];
+const caseFor = (project) => `---\nproject: ${project}\n---\n${FW_CASE}`;
+
+test("mixed: a fw case names its project in front matter, and its evidence is that project's, judged by its heap limit", () => {
+	assert.equal(fwCaseProject(caseFor('./firmware/main/')), 'firmware/main');
+	assert.equal(fwCaseProject(FW_CASE), null);
+	assert.equal(fwCaseProject('# x\n---\nproject: firmware/main\n---\n'), null, 'only a block at the top');
+	const root = fwRepo({ 'firmware/cyd/src/main.cpp': 'int y;\n' }, caseFor('firmware/cyd'));
+	const m = start({ root, key: 'FW-2', profile: 'firmware' });
+	// the cyd limit (20000), not the main one (50000) nor qa.firmware's
+	const r = rec(root, m.run, { serial: out(root, 'c.log', `${GOOD}${HEAP_MARKER}=30000\n`), heapMinFree: 90000, firmware: PROJECTS });
+	assert.deepEqual(r.evidence.heap, { lowest: 30000, source: 'marker', min: 20000 });
+	assert.ok(manifest(root, m.run).evidence.every((e) => e.project === 'firmware/cyd'));
+});
+
+test('mixed: a case with no project in a repository of several is refused; --project names it; an undeclared one is refused', () => {
+	const root = fwRepo({ 'firmware/main/app.c': 'int x;\n' });
+	const m = start({ root, key: 'FW-2', profile: 'firmware' });
+	refused(
+		() => rec(root, m.run, { serial: out(root, 'a.log', GOOD), firmware: PROJECTS }),
+		/names no firmware project and environment\.firmware has 2.*project: <folder>/,
+	);
+	refused(() => rec(root, m.run, { serial: out(root, 'b.log', GOOD), firmware: PROJECTS, project: 'server' }), /server is not a firmware project/);
+	const ok = rec(root, m.run, { serial: out(root, 'c.log', `${GOOD}${HEAP_MARKER}=60000\n`), firmware: PROJECTS, project: 'firmware/main' });
+	assert.equal(ok.evidence.heap.min, 50000);
+	// with one project declared, a case needs no front matter
+	const one = fwRepo({ 'firmware/main/app.c': 'int x;\n' });
+	const m1 = start({ root: one, key: 'FW-2', profile: 'firmware' });
+	assert.equal(rec(one, m1.run, { serial: out(one, 'd.log', `${GOOD}${HEAP_MARKER}=60000\n`), firmware: [PROJECTS[0]] }).evidence.heap.min, 50000);
+	// a repository without environment.firmware is judged as before
+	const plain = fwRepo();
+	const m2 = start({ root: plain, key: 'FW-2', profile: 'firmware' });
+	assert.equal(rec(plain, m2.run, { serial: out(plain, 'e.log', `${GOOD}${HEAP_MARKER}=60000\n`), heapMinFree: 40000 }).evidence.heap.min, 40000);
+});
+
+test('mixed: verify wants a size check of each touched ESP-IDF project whose budget is set, recorded on that project', () => {
+	const root = fwRepo(
+		{ 'firmware/main/app.c': 'int x;\n', 'firmware/cyd/src/main.cpp': 'int y;\n', 'server/app.ts': 'x\n' },
+		caseFor('firmware/main'),
+	);
+	const head = g(root, 'rev-parse', 'HEAD');
+	const finish = (extra) => {
+		const m = start({ root, key: 'FW-2', profile: 'firmware' });
+		rec(root, m.run, { serial: out(root, `${m.run}.log`, `${GOOD}${HEAP_MARKER}=60000\n`), firmware: PROJECTS, ...extra });
+		done({ root, run: m.run });
+		return m.run;
+	};
+	const without = finish({});
+	refused(() => verify({ root, head, run: without, firmware: PROJECTS, ...base }), /firmware project firmware\/main .*size check of that project/);
+	const withSize = finish({ size: out(root, 'main.json', RAW) });
+	const v = verify({ root, head, run: withSize, firmware: PROJECTS, ...base });
+	assert.equal(v.ok, true, 'the pio project has no idf.py size --diff, so it needs none');
+	// the repository-level rule is not applied on top: qa.firmware.sizeBudget is the projects' default, not a second gate
+	assert.equal(verify({ root, head, run: withSize, firmware: PROJECTS, sizeBudget: { flashBytes: 1 }, ...base }).ok, true);
+});
+
+test('mixed: qaFirmwareProjects reads each project with its own qa block over qa.firmware', () => {
+	const c = merge(load(), {
+		environment: {
+			type: 'none',
+			idf: { version: 'v5.4.1' },
+			firmware: [
+				{ dir: 'firmware/main', type: 'idf', qa: { heapMinFreeBytes: 50000 } },
+				{ dir: 'firmware/cyd', type: 'pio', pio: { image: 'example/platformio:6.1.16' } },
+			],
+		},
+		qa: { firmware: { sizeBudget: { flashBytes: 4096 }, heapMinFreeBytes: 10000 } },
+	});
+	const [main, cyd] = qaFirmwareProjects(c);
+	assert.deepEqual([main.dir, main.toolchain, main.heapMinFree, main.sizeBudget.flashBytes], ['firmware/main', 'idf', 50000, 4096]);
+	assert.deepEqual([cyd.dir, cyd.toolchain, cyd.heapMinFree], ['firmware/cyd', 'pio', 10000]);
+	assert.deepEqual(qaFirmwareProjects(load()), []);
+});
+
+test('mixed: the Wokwi runner runs a wokwi project in its own service, from its own folder', () => {
+	const worktree = wokwiTree();
+	const cfg = merge(load(), {
+		environment: {
+			type: 'none',
+			idf: { version: 'v5.4.1' },
+			firmware: [
+				{ dir: 'firmware/sim', type: 'wokwi' },
+				{ dir: 'firmware/main', type: 'idf' },
+			],
+		},
+	});
+	const p = plan({ worktree, command: ['wokwi-cli', '--timeout', '30000'], cfg });
+	const at = p.argv.indexOf('-w');
+	assert.deepEqual(p.argv.slice(at, at + 3), ['-w', '/project/firmware/sim', 'fw-firmware-sim']);
+	assert.throws(
+		() => plan({ worktree, command: ['wokwi-cli'], project: 'firmware/main', cfg }),
+		/firmware\/main is not a wokwi project \(its type is idf\)/,
+	);
+	assert.throws(() => plan({ worktree, command: ['wokwi-cli'], project: 'server', cfg }), /server is not a firmware project/);
 });

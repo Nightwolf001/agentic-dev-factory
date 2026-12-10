@@ -35,8 +35,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FIRMWARE_GLOBS, firmwareGlobsFor, globToRegExp, noBehaviourGlobsFor } from '../bin/qa.mjs';
-import { FIRMWARE_TYPES, get, load } from './config.mjs';
+import { FIRMWARE_GLOBS, firmwareGlobsFor, fwCaseProject, globToRegExp, noBehaviourGlobsFor } from '../bin/qa.mjs';
+import { FIRMWARE_TYPES, firmwareProjects, get, load, touchedFirmwareProjects } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { pathsIn } from './stack-lib.mjs';
 
@@ -126,11 +126,14 @@ const listed = (xs) => xs.slice(0, 3).join(', ') + (xs.length > 3 ? ', …' : ''
 // the documentation, tests and formatting rules of the web and mobile profiles: a change to them alone needs no second walk
 const defaultNoBehaviour = () => [...new Set([...noBehaviourGlobsFor(null, 'web'), ...noBehaviourGlobsFor(null, 'mobile')])];
 
-// The lane of a firmware change, and the one place a firmware change picks it: on the board a hil environment claims, else the
-// simulated walk in the toolchain container.
+// The lane of a firmware change, and the one place a firmware change picks it: on the board a hil environment (or a hil project of
+// environment.firmware) claims, else the simulated walk in the toolchain container.
 function firmwareLane(reason, type) {
 	return { lane: type === 'hil' ? 'hil' : 'sim', reason };
 }
+
+// The globs that make a file one of a firmware project's: its folder, everything under it, and its own paths
+export const projectGlobs = (cfg) => firmwareProjects(cfg).flatMap((p) => [p.dir, `${p.dir}/**`, ...p.paths]);
 
 // What firmware the task touches, as a sim lane with its reason, or null
 function firmwareSignal({ cases, files, textFiles, isFirmware }) {
@@ -163,24 +166,44 @@ export function classifyLane({
 		);
 		return { ...r, lanes: [r.lane] };
 	}
-	const isFirmware = matcher(firmwareGlobs);
+	// a mixed repository (environment.firmware): each project's folder and paths are firmware too, beside the firmware globs
+	const declared = cfg ? firmwareProjects(cfg) : [];
+	const allGlobs = declared.length ? [...new Set([...firmwareGlobs, ...projectGlobs(cfg)])] : firmwareGlobs;
+	const isFirmware = matcher(allGlobs);
 	const caseList = Array.isArray(cases) ? cases : [];
 	const fileList = cleanPaths(files);
 	const namedList = cleanPaths(textFiles);
-	const fw = firmwareSignal({ cases: caseList, files: fileList, textFiles: namedList, isFirmware });
+	let fw = firmwareSignal({ cases: caseList, files: fileList, textFiles: namedList, isFirmware });
+	// which projects the task touches (the diff on a resume, else the paths the text names, and the projects its fw cases name),
+	// and the firmware files no project holds: the environment step starts the toolchain of each project and blocks the rest
+	let projectInfo = {};
+	if (declared.length) {
+		const noBehaviourFw = matcher(noBehaviourGlobs);
+		const t = touchedFirmwareProjects(cfg, fileList.length ? fileList : namedList, { isFirmware, toRegExp: globToRegExp });
+		const fromCases = caseList
+			.filter((c) => /\.fw\.md$/i.test(c.name))
+			.map((c) => fwCaseProject(c.text) ?? (declared.length === 1 ? declared[0].dir : null))
+			.filter((d) => d && declared.some((p) => p.dir === d));
+		const dirs = declared.map((p) => p.dir).filter((d) => t.projects.includes(d) || fromCases.includes(d));
+		projectInfo = { firmwareProjects: dirs, firmwareOutside: t.outside.filter((f) => !noBehaviourFw(f)) };
+		if (fw) {
+			const hil = declared.find((p) => p.type === 'hil' && dirs.includes(p.dir));
+			fw = firmwareLane(dirs.length ? `${fw.reason}, in ${dirs.join(', ')}` : fw.reason, hil ? 'hil' : null);
+		}
+	}
 	if (!fw) {
 		const r = classifyRest({ text, labels, cases: caseList, files: fileList, textFiles: namedList, cfg });
-		return { ...r, lanes: [r.lane] };
+		return { ...r, lanes: [r.lane], ...projectInfo };
 	}
 	// a mixed task: what is left once the firmware and the files that change no behaviour are taken out decides a second walk
 	const noBehaviour = matcher(noBehaviourGlobs);
 	const restCases = caseList.filter((c) => !/\.fw\.md$/i.test(c.name));
 	const restFiles = fileList.filter((f) => !isFirmware(f) && !noBehaviour(f));
 	const restNamed = fileList.length ? [] : namedList.filter((f) => !isFirmware(f) && !noBehaviour(f));
-	if (!restFiles.length && !restNamed.length && !caseSignal(restCases)) return { ...fw, lanes: [fw.lane] };
+	if (!restFiles.length && !restNamed.length && !caseSignal(restCases)) return { ...fw, lanes: [fw.lane], ...projectInfo };
 	const other = classifyRest({ text, labels, cases: restCases, files: restFiles, textFiles: restNamed, cfg });
 	const lanes = inOrder([fw.lane, other.lane]);
-	return { lane: lanes[0], reason: `${fw.reason}; also ${other.lane}: ${other.reason}`, lanes };
+	return { lane: lanes[0], reason: `${fw.reason}; also ${other.lane}: ${other.reason}`, lanes, ...projectInfo };
 }
 
 // The file names in a text that the firmware globs match: the paths pathsIn finds, and bare names such as sdkconfig.defaults or
@@ -255,8 +278,9 @@ if (isMain(import.meta.url)) {
 			: [];
 		const touched = branchFiles(worktree, run?.base);
 		// the repository's own QA profiles name its firmware and its files that change no behaviour, as they do for qa.mjs
+		const cfg = load(undefined, { from: worktree });
 		const firmwareGlobs = firmwareGlobsFor(worktree);
-		const named = firmwareNamesIn(text, firmwareGlobs);
+		const named = firmwareNamesIn(text, [...firmwareGlobs, ...projectGlobs(cfg)]);
 		const notHere = named.filter((f) => !inRepo(worktree, f));
 		const r = classifyLane({
 			text,
@@ -264,14 +288,15 @@ if (isMain(import.meta.url)) {
 			cases: readCases(worktree, run?.key),
 			files: touched,
 			textFiles: touched.length ? [] : [...new Set([...pathsIn(text), ...named])].filter((f) => !notHere.includes(f)),
-			cfg: load(),
+			cfg,
 			firmwareGlobs,
 			noBehaviourGlobs: [...new Set([...noBehaviourGlobsFor(worktree, 'web'), ...noBehaviourGlobsFor(worktree, 'mobile')])],
 		});
 		if (argv.includes('--record') && run) {
 			// written beside and renamed over: a hook reading run.json meanwhile sees the old file or the new one, never half of it
 			const tmp = `${file}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify({ ...run, lane: r.lane, laneReason: r.reason, lanes: r.lanes }) + '\n');
+			const projects = r.firmwareProjects ? { firmwareProjects: r.firmwareProjects, firmwareOutside: r.firmwareOutside } : {};
+			fs.writeFileSync(tmp, JSON.stringify({ ...run, lane: r.lane, laneReason: r.reason, lanes: r.lanes, ...projects }) + '\n');
 			fs.renameSync(tmp, file);
 		}
 		console.log(JSON.stringify(r));

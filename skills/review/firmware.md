@@ -4,6 +4,7 @@ The `firmware` specialist step reads an ESP32 change (ESP-IDF or PlatformIO) for
 
 ## Before the diff: what the change runs on
 
+-   The firmware projects, in a repository that also holds a server or an app: `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get environment.firmware` lists each project's folder, type and own settings (its `idf.version` over the repository's). Judge each changed file against the project whose folder holds it, and run a project's build or host tests behind its own `firmware["<folder>"].exec` in `.dev-factory/env.json`, naming its folder (`idf.py -C <folder> build`, `pio test -d <folder> -e native`).
 -   The pinned IDF version: `node "${CLAUDE_PLUGIN_ROOT}/scripts/config.mjs" get environment.idf.version`. When it prints `null`, read the `idf` dependency in `idf_component.yml`, or for PlatformIO the `platform = espressif32@...` line in `platformio.ini`, and say in the summary which one you judged against. With no pin anywhere, say so; that is not a finding of this step.
 -   The chip: `CONFIG_IDF_TARGET` in `sdkconfig` or `sdkconfig.defaults`, `environment.qemu.target`, or the `board` in `platformio.ini`.
 -   What `sdkconfig` turns on that the pins depend on: `grep -n "CONFIG_SPIRAM\|CONFIG_ESP_CONSOLE\|CONFIG_TINYUSB\|CONFIG_ESP_TASK_WDT" <worktree>/sdkconfig*`.

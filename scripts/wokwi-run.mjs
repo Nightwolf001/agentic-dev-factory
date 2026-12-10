@@ -7,6 +7,8 @@
 //
 //   wokwi-run.mjs run --worktree DIR -- wokwi-cli [ARG...]     in fw, from environment.wokwi.projectDir (wokwi.toml, diagram.json)
 //   wokwi-run.mjs run --worktree DIR -- pytest [ARG...]        pytest-embedded with --embedded-services ...wokwi, in fw from /project
+//   wokwi-run.mjs run --worktree DIR --project DIR -- ...      a mixed repository (environment.firmware): in that wokwi project's own
+//                                                              service, with its settings (--project may be left out when it has one)
 //   wokwi-run.mjs token [--worktree DIR]                       exit 0 when the token is there to pass, 1 when not (never prints it)
 //   wokwi-run.mjs minutes [--json | --lines]                   the minutes the ledger holds for the last 30 days against the budget
 //
@@ -18,7 +20,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { get, load } from './config.mjs';
+import { firmwareProject, firmwareProjects, get, load, projectConfig } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { machineDir, parseEnvText, stateDir } from './state-env.mjs';
 
@@ -57,7 +59,23 @@ export class WokwiError extends Error {}
 // What `run` would start -> { argv, project, key, run, role, tool }. The compose file is the one e2e-env.sh writes at a fixed place in
 // the worktree, and the project must be one it makes (df-<key>): env.json is the run's to write, so nothing else is taken from it.
 // Only wokwi-cli and pytest run here: they are what spends minutes, and the token is passed to nothing else.
-export function plan({ worktree, command, cfg = load(undefined, { from: worktree }) }) {
+export function plan({ worktree, command, project: projectName = null, cfg = load(undefined, { from: worktree }) }) {
+	// a mixed repository: the wokwi project named (or its one wokwi project) is run in its own service with its own settings
+	let service = 'fw';
+	const wokwiProjects = firmwareProjects(cfg).filter((p) => p.type === 'wokwi');
+	if (projectName != null || (get('environment.type', { config: cfg }) !== 'wokwi' && wokwiProjects.length)) {
+		const p = projectName != null ? firmwareProject(cfg, projectName) : wokwiProjects.length === 1 ? wokwiProjects[0] : null;
+		if (!p)
+			throw new WokwiError(
+				projectName != null
+					? `${projectName} is not a firmware project of environment.firmware`
+					: `name the wokwi project with --project (${wokwiProjects.map((x) => x.dir).join(', ')})`,
+			);
+		if (p.type !== 'wokwi')
+			throw new WokwiError(`the firmware project ${p.dir} is not a wokwi project (its type is ${p.type}): there is no Wokwi simulator to run`);
+		cfg = projectConfig(cfg, p);
+		service = p.service;
+	}
 	if (get('environment.type', { config: cfg }) !== 'wokwi')
 		throw new WokwiError('environment.type is not wokwi: there is no Wokwi simulator to run');
 	if (!command.length) throw new WokwiError('give the command after --: wokwi-cli [ARG...] or pytest [ARG...]');
@@ -111,7 +129,7 @@ export function plan({ worktree, command, cfg = load(undefined, { from: worktree
 		...(user ? ['-u', user] : []),
 		'-w',
 		workdir,
-		'fw',
+		service,
 		...entry,
 		...cmd,
 	];
@@ -175,13 +193,14 @@ export function minutesReport({ env = process.env, now = new Date(), budget = 50
 export async function runOnce({
 	worktree,
 	command,
+	project = null,
 	cfg = load(undefined, { from: worktree }),
 	env = process.env,
 	docker = 'docker',
 	now = () => Date.now(),
 	log = (s) => process.stderr.write(s),
 }) {
-	const p = plan({ worktree, command, cfg });
+	const p = plan({ worktree, command, project, cfg });
 	const token = readToken(env);
 	if (!token) throw new WokwiError(`${TOKEN} is not set: store it with dev-factory settings set secret:${TOKEN} (a Wokwi CI token)`);
 	const started = now();
@@ -230,7 +249,7 @@ if (isMain(import.meta.url)) {
 	const worktree = path.resolve(val('worktree') ?? process.cwd());
 	try {
 		if (cmd === 'run') {
-			process.exitCode = await runOnce({ worktree, command: dash >= 0 ? argv.slice(dash + 1) : [] });
+			process.exitCode = await runOnce({ worktree, project: val('project') ?? null, command: dash >= 0 ? argv.slice(dash + 1) : [] });
 		} else if (cmd === 'token') {
 			const has = Boolean(readToken());
 			console.log(has ? `${TOKEN} is set` : `${TOKEN} is not set`);

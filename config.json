@@ -212,7 +212,8 @@
 			"chip": null,
 			"board": null,
 			"python": "python3"
-		}
+		},
+		"firmware": []
 	},
 	"scheduler": {
 		"intervalMinutes": 5,

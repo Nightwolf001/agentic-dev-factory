@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardLockFor, readRegistry } from './boards.mjs';
-import { FIRMWARE_TYPES, get, load } from './config.mjs';
+import { FIRMWARE_TYPES, firmwareProjects, get, load } from './config.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { signingKeyNames } from './firmware-guard.mjs';
 import { evaluate } from './guard-lib.mjs';
@@ -67,6 +67,9 @@ function judge(evt, factory) {
 	// a compose stack, or a firmware toolchain container (idf, pio, qemu, wokwi) whose one service is fw: builds and tests run there
 	const firmware = FIRMWARE_TYPES.includes(environment.type);
 	const containerOnly = environment.type === 'compose' || firmware;
+	// a mixed repository's firmware projects (environment.firmware): their builds and tests go to their own toolchain services, the
+	// rest of the repository's tests run where its environment.type says
+	const projects = firmware ? [] : firmwareProjects({ environment }).map(({ dir, service }) => ({ dir, service }));
 	// the mobile app has no container: the device lane installs its dependencies on this machine (mobile.install), so its tests run here
 	let hostDirs = [];
 	try {
@@ -141,6 +144,7 @@ function judge(evt, factory) {
 		...(boardLock ? { boardLock } : {}),
 		relayCommands,
 		containerOnly,
+		...(projects.length ? { firmwareProjects: projects } : {}),
 		hostDirs,
 		service: firmware ? 'fw' : environment.service,
 		noAttribution,

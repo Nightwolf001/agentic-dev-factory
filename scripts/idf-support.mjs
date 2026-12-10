@@ -13,7 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { firmwareImage, firmwareToolchain, get, load } from './config.mjs';
+import { firmwareImage, firmwareProject, firmwareToolchain, get, load, projectConfig } from './config.mjs';
 import { isMain } from './is-main.mjs';
 
 // Espressif supports each ESP-IDF major or minor release for about 30 months from its first stable release (the support
@@ -113,7 +113,7 @@ const defaultRun = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', st
 // The release the toolchain has -> { release, from } or { problem }.
 //   image: the pinned image (present on this machine when imagePresent); repo: the checkout whose .dev-factory/env.json may
 //   name a live fw container; run(cmd, args) -> stdout, throwing on failure (injectable for tests).
-export function actualRelease({ image, imagePresent, repo, run = defaultRun }) {
+export function actualRelease({ image, imagePresent, repo, project = null, run = defaultRun }) {
 	const envFile = path.join(repo, '.dev-factory', 'env.json');
 	let rec = null;
 	try {
@@ -121,6 +121,8 @@ export function actualRelease({ image, imagePresent, repo, run = defaultRun }) {
 	} catch {
 		rec = null;
 	}
+	// a firmware project of a mixed repository: its own service's record, under env.json's firmware
+	if (project) rec = rec?.firmware && typeof rec.firmware === 'object' ? rec.firmware[project] ?? null : null;
 	if ((rec?.toolchain ?? rec?.type) === 'idf' && typeof rec.exec === 'string' && rec.exec) {
 		// the exec e2e-env.sh wrote (shell-quoted by it) with the entrypoint that puts idf.py on PATH
 		let out = null;
@@ -148,7 +150,7 @@ export function actualRelease({ image, imagePresent, repo, run = defaultRun }) {
 }
 
 // All doctor lines for an idf environment.
-export function doctorLines({ config, repo, imagePresent = false, lenient = false, now = new Date(), run = defaultRun }) {
+export function doctorLines({ config, repo, project = null, imagePresent = false, lenient = false, now = new Date(), run = defaultRun }) {
 	// idf, and qemu or wokwi on the idf image: the same pinned release
 	if (firmwareToolchain(config) !== 'idf') return [];
 	const pin = get('environment.idf.version', { config });
@@ -156,7 +158,7 @@ export function doctorLines({ config, repo, imagePresent = false, lenient = fals
 	// a missing or malformed pin is config validate's FAIL already
 	if (fw.problem || !pin) return [];
 	const lines = [supportStatus(pin, now, { lenient })];
-	const found = actualRelease({ image: fw.image, imagePresent, repo, run });
+	const found = actualRelease({ image: fw.image, imagePresent, repo, project, run });
 	if (found.problem) lines.push({ level: 'warn', text: `ESP-IDF release not checked against environment.idf.version ${pin}: ${found.problem}` });
 	else if (sameRelease(pin, found.release))
 		lines.push({ level: 'ok', text: `ESP-IDF v${found.release} (${found.from}) matches environment.idf.version ${pin}` });
@@ -171,14 +173,24 @@ export function doctorLines({ config, repo, imagePresent = false, lenient = fals
 if (isMain(import.meta.url)) {
 	const [cmd, ...rest] = process.argv.slice(2);
 	if (cmd !== 'doctor') {
-		console.error('usage: idf-support.mjs doctor [--lenient] [--image-present] [--repo DIR]');
+		console.error('usage: idf-support.mjs doctor [--lenient] [--image-present] [--repo DIR] [--project DIR]');
 		process.exit(3);
 	}
 	const at = rest.indexOf('--repo');
 	const repo = at !== -1 && rest[at + 1] ? path.resolve(rest[at + 1]) : process.cwd();
+	// --project: one firmware project of a mixed repository, its pin and image read as that project sees them
+	let config = load(undefined, { from: repo });
+	const pAt = rest.indexOf('--project');
+	const project = pAt !== -1 ? firmwareProject(config, rest[pAt + 1] ?? '') : null;
+	if (pAt !== -1 && !project) {
+		console.error(`idf-support: not a firmware project of environment.firmware: ${rest[pAt + 1] ?? ''}`);
+		process.exit(1);
+	}
+	if (project) config = projectConfig(config, project);
 	for (const l of doctorLines({
-		config: load(undefined, { from: repo }),
+		config,
 		repo,
+		project: project?.dir ?? null,
 		imagePresent: rest.includes('--image-present'),
 		lenient: rest.includes('--lenient'),
 	}))

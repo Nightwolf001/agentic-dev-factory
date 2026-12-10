@@ -557,3 +557,87 @@ test('the pin-lint and kicad-cli commands the review checklists give pass the re
 		for (const [, cmd] of line.matchAll(/`((?:cd <worktree> && )?(?:kicad-cli|mkdir|node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/pin-lint)[^`]*)`/g))
 			allowed(fill(cmd), reviewer);
 });
+
+// A mixed repository (environment.firmware): each firmware project has its own toolchain service, fw-<folder slug>, in the one
+// compose.fw.yml. The exec forms the skills and agent files give for each project pass the guard for the builder, the reviewer and
+// the debugger; host firmware builds and tests are refused, and with type none the server's own tests stay on the host.
+const MIXED_FW = [
+	{ dir: 'firmware/main-dfr1154', service: 'fw-firmware-main-dfr1154' },
+	{ dir: 'firmware/screen-cyd', service: 'fw-firmware-screen-cyd' },
+];
+const mixedCtx = (role, more = {}) => ({
+	role,
+	branch: 'task/DEV-3-x',
+	key: 'DEV-3',
+	containerOnly: false,
+	service: 'app',
+	firmwareProjects: MIXED_FW,
+	cwd: '/work/dev',
+	root: '/work/dev',
+	...more,
+});
+const execOf = (service, idf) =>
+	`docker compose -f /work/dev/.dev-factory/compose.fw.yml -p df-dev-3 exec -T ${service}${idf ? ' /opt/esp/entrypoint.sh' : ''}`;
+const MAIN = execOf('fw-firmware-main-dfr1154', true);
+const CYD = execOf('fw-firmware-screen-cyd', false);
+
+test('mixed firmware: the per-project exec forms pass for the builder; host firmware is refused, host server tests are not', () => {
+	const b = mixedCtx('builder');
+	allowed(`${MAIN} idf.py -C firmware/main-dfr1154 build 2>&1 | tee .dev-factory/fw/main-build.log`, b);
+	allowed(`${CYD} pio run -d firmware/screen-cyd -e cyd`, b);
+	allowed(`${CYD} pio test -d firmware/screen-cyd -e native`, b);
+	allowed(
+		`${MAIN} bash -c 'mkdir -p .dev-factory/fw && timeout 600 pytest firmware/main-dfr1154/test_apps --target linux -s --junitxml=.dev-factory/fw/link.xml 2>&1 | tee .dev-factory/fw/link.log; exit \${PIPESTATUS[0]}'`,
+		b,
+	);
+	allowed(`${MAIN} idf.py -C firmware/main-dfr1154 size --format raw --diff firmware/main-dfr1154/build-base > .dev-factory/fw/main.size`, b);
+	// the server's tests on the host, where type none runs them
+	allowed('pnpm --filter server test', b);
+	allowed('cd server && pnpm test', b);
+	allowed('npx jest server/test', b);
+	allowed('pytest server/tests', b);
+	// firmware on the host: the toolchain the person exported, not the project's pinned one
+	for (const c of [
+		'idf.py -C firmware/main-dfr1154 build',
+		'pio run -d firmware/screen-cyd',
+		'pytest firmware/main-dfr1154/test_apps --target linux',
+		'python3 -m pytest --embedded-services idf,qemu',
+		'ctest --test-dir firmware/main-dfr1154/build',
+	])
+		denied(c, b, 'fw-firmware-main-dfr1154 for firmware/main-dfr1154');
+	denied('pytest', mixedCtx('builder', { cwd: '/work/dev/firmware/screen-cyd' }), 'toolchain container of their firmware project');
+	// flashing stays refused in any service
+	denied(`${MAIN} idf.py -C firmware/main-dfr1154 flash`, b, 'flasher');
+	// reading the execs, and a Wokwi project run through the runner
+	allowed('cat .dev-factory/env.json', b);
+	const runner = new URL('../scripts/wokwi-run.mjs', import.meta.url).pathname;
+	allowed(`node "${runner}" run --worktree /work/dev --project firmware/screen-cyd -- wokwi-cli --timeout 30000 --expect-text 'ready'`, b);
+	denied(`${CYD} wokwi-cli --timeout 30000`, b, 'wokwi-run.mjs');
+});
+
+test('mixed firmware with a compose stack: host tests are refused as before, and host firmware names the project services', () => {
+	const b = mixedCtx('builder', { containerOnly: true, service: 'api' });
+	denied('pnpm test', b, 'docker compose exec ... api');
+	denied('idf.py -C firmware/main-dfr1154 build', b, 'fw-firmware-screen-cyd for firmware/screen-cyd');
+	allowed(`${MAIN} idf.py -C firmware/main-dfr1154 build`, b);
+	allowed('docker compose -p df-dev-3 exec -T api pnpm test', b);
+});
+
+test('mixed firmware: the reviewer and the debugger run builds and host tests in each project service', () => {
+	for (const role of ['reviewer', 'debugger']) {
+		const r = mixedCtx(role);
+		allowed(`cd /work/dev && ${MAIN} idf.py -C firmware/main-dfr1154 build`, r);
+		allowed(`${CYD} pio run -d firmware/screen-cyd -e cyd`, r);
+		allowed(`${CYD} pio test -d firmware/screen-cyd -e native`, r);
+		allowed(`${MAIN} pytest firmware/main-dfr1154/test_apps --target linux`, r);
+		allowed(`${MAIN} ctest --test-dir firmware/main-dfr1154/build/test --output-on-failure`, r);
+		denied(`${CYD} pio run -d firmware/screen-cyd -t upload`, r);
+		denied(`${MAIN} idf.py -C firmware/main-dfr1154 flash`, r);
+	}
+	const d = mixedCtx('debugger');
+	allowed(`${MAIN} xtensa-esp32s3-elf-addr2line -pfiaC -e firmware/main-dfr1154/build/app.elf 0x40375a2c 0x4200d1e4`, d);
+	// the reviewer reads the projects from the settings
+	return import('../scripts/plugin-root.mjs').then(({ PLUGIN_ROOT }) => {
+		allowed(`node "${PLUGIN_ROOT}/scripts/config.mjs" get environment.firmware`, mixedCtx('reviewer'));
+	});
+});

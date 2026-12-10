@@ -2380,7 +2380,13 @@ function judge(command, ctx) {
 		// a firmware build or host test on this machine would use whatever toolchain its user exported, not the pinned one
 		if (!reason && ctx.containerOnly && !runsInContainer(index) && !inHostDir(st.cwd, ctx.hostDirs) && HOST_FIRMWARE.test(body)) {
 			const project = ctx.key ? ownProject(ctx.key) : 'df-<key>';
-			reason = `firmware builds and tests run inside the ticket's toolchain container, not on the host (docker compose -p ${project} exec -T ${ctx.service || 'fw'} ...)`;
+			reason = firmwareProjectsOf(ctx).length
+				? mixedFirmwareWhy(ctx, project)
+				: `firmware builds and tests run inside the ticket's toolchain container, not on the host (docker compose -p ${project} exec -T ${ctx.service || 'fw'} ...)`;
+		}
+		// a mixed repository of type none: the host runs the rest of the repository's tests, and only firmware is sent to its container
+		if (!reason && !ctx.containerOnly && !runsInContainer(index) && mixedHostFirmware(body, ctx, st.cwd)) {
+			reason = mixedFirmwareWhy(ctx, ctx.key ? ownProject(ctx.key) : 'df-<key>');
 		}
 		if (reason) return deny(reason);
 	}
@@ -2408,6 +2414,32 @@ function denyWokwiDirect(inv, seg) {
 // Firmware builds and host test runners: idf.py, pio or platformio run and test, pytest (bare or as python -m) and ctest, and
 // Espressif's QEMU, which a qemu environment installs in its container and this machine may not have at all.
 const HOST_FIRMWARE = /^(idf\.py\b|qemu-system-\S+|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(python3?\s+-m\s+)?pytest\b|ctest\b)/;
+
+// The firmware projects of a mixed repository (environment.firmware), as ctx.firmwareProjects names them: [{dir, service}]
+const firmwareProjectsOf = (ctx) =>
+	(Array.isArray(ctx.firmwareProjects) ? ctx.firmwareProjects : []).filter((p) => p && typeof p.dir === 'string' && p.dir);
+function mixedFirmwareWhy(ctx, project) {
+	const services = firmwareProjectsOf(ctx)
+		.map((p) => `${p.service} for ${p.dir}`)
+		.join(', ');
+	return `firmware builds and tests run inside the toolchain container of their firmware project, not on the host (docker compose -f .dev-factory/compose.fw.yml -p ${project} exec -T <service> ..., the exec env.json records under firmware: ${services})`;
+}
+// In a repository of type none the host is where the server's tests run, so only what is surely firmware is refused there: idf.py,
+// pio, QEMU, and pytest or ctest that start in a firmware project's folder, name one, or take pytest-embedded's or ctest's build
+// options. A pytest of the server's own (in a folder of its own) stays the host's.
+function mixedHostFirmware(body, ctx, cwd) {
+	const projects = firmwareProjectsOf(ctx);
+	if (!projects.length || !HOST_FIRMWARE.test(body)) return false;
+	if (!/^((python3?\s+-m\s+)?pytest|ctest)\b/.test(body)) return true;
+	if (/(^|\s)--(target|embedded-services|app-path|build-dir|test-dir)(=|\s|$)/.test(body)) return true;
+	const words = body.split(/\s+/).map((w) => w.replace(/^['"]|['"]$/g, '').replace(/^(\.\/)+/, ''));
+	const root = typeof ctx.root === 'string' && ctx.root ? ctx.root : null;
+	return projects.some(
+		(p) =>
+			words.some((w) => w === p.dir || w.startsWith(`${p.dir}/`) || w.startsWith(`--rootdir=${p.dir}`)) ||
+			(root && cwd && (path.resolve(cwd) === path.resolve(root, p.dir) || path.resolve(cwd).startsWith(path.resolve(root, p.dir) + path.sep))),
+	);
+}
 
 // Shell writes to the factory directory (its own QA cases aside), run state, evidence and review records, hook wiring and husky are refused.
 const PROTECTED_BASH =

@@ -13,7 +13,7 @@ import { optionCatalog } from '../scripts/settings-lib.mjs';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const EXAMPLES = path.join(ROOT, 'examples');
 const defaults = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
-const STACKS = ['web', 'mobile', 'service', 'compose', 'monorepo', 'firmware'];
+const STACKS = ['web', 'mobile', 'service', 'compose', 'monorepo', 'firmware', 'mixed-device'];
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const project = (name) => readJson(path.join(EXAMPLES, name, '.devfactory/config.json'));
 const machine = () => readJson(path.join(EXAMPLES, 'machine/config.json'));
@@ -73,6 +73,7 @@ test('every example passes the QA profile reader and holds cases of the kinds it
 		compose: ['ui', 'api'],
 		monorepo: ['ui', 'api'],
 		firmware: ['fw'],
+		'mixed-device': ['api', 'fw'],
 	};
 	for (const s of STACKS) {
 		const root = path.join(EXAMPLES, s);

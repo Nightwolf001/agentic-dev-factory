@@ -13,6 +13,9 @@
 //                  [--serial FILE [--exit-code N]] [--junit FILE]   a fw case: the serial log judged against its Expect and Fail lines
 //                  and the crash signatures (exit 124 or 42 is a timeout) and qa.firmware.heapMinFreeBytes, and the JUnit XML pytest-embedded wrote
 //                  [--size FILE]   idf.py size --diff output judged against qa.firmware.sizeBudget (verify requires one when the budget is set)
+//                  [--project DIR] a mixed repository (environment.firmware): the firmware project of the fw case, when its front matter
+//                  (`project: <folder>`) does not name it; its evidence is judged by that project's budget and heap limit, and verify
+//                  wants a size check of each touched ESP-IDF project whose budget is set
 //                  [--backtrace FILE] [--coredump FILE]   decoded crash evidence for a failed fw case; never passes one
 //                  a serial log where the bench failed before the firmware ran (scripts/flash-verdict.mjs benchProblem) is refused
 //   qa.mjs probe   --run N --case SLUG --url URL [--method GET] [--header 'Name: value']... [--body-file F | --body TEXT] [--expect-status 200] [--step N]   send an API request, keep the answer as evidence
@@ -60,7 +63,8 @@
 //                                      from the base branch; exit 1 with its output when it fails
 //   qa.mjs promote audit [--ref R]     {"stale": [...]} learned rules at R (default HEAD) whose named paths are all gone
 //   qa.mjs scrub --file F     fail when F holds emails, phone numbers, tokens or long identifiers
-//   qa.mjs size --file F      {ok, deltas, over, reasons, budget}: an idf.py size --diff report judged against qa.firmware.sizeBudget
+//   qa.mjs size --file F [--project DIR]   {ok, deltas, over, reasons, budget}: an idf.py size --diff report judged against qa.firmware.sizeBudget
+//                                          (or that firmware project's budget)
 //   qa.mjs release record --sbom FILE   the firmware release check at HEAD (the sdkconfig security lint, the esp-idf-sbom JSON report,
 //                  the secure version against the base), kept in .dev-factory/qa/release/<head>.json; the builder's, or outside a run
 //   qa.mjs release status [--head SHA]  {head, recorded, ok, reasons, secureVersion}; exit 1 when no passing check is recorded there
@@ -75,7 +79,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as debugLib from '../scripts/debug-lib.mjs';
-import { get as getSetting, load as loadConfig } from '../scripts/config.mjs';
+import { cleanDir, firmwareProjects, firmwareToolchain, get as getSetting, load as loadConfig, projectConfig } from '../scripts/config.mjs';
 import { globToRegExp, readSealed, stillSealed } from '../scripts/env-build-files.mjs';
 import { isMain } from '../scripts/is-main.mjs';
 import { LEGACY_FILES, PROJECT_FILES, ensureProjectDir } from '../scripts/project-dir.mjs';
@@ -504,6 +508,32 @@ export const MAX_JUNIT_BYTES = 1024 * 1024;
 // The lines a fw case names under `## Expect` (each must appear in the serial log) and `## Fail` (none may), one per list item,
 // matched as a literal piece of a line; backticks around an item are taken off. `## Heap` may hold one item,
 // `not measured: <reason>`, for a case whose capture cannot report the heap (the linux target has no ESP heap): `heapOff` is the reason.
+// The firmware project a fw case belongs to in a mixed repository (environment.firmware): `project: <folder>` in a front matter
+// block (--- lines) at the top of the case, else null.
+export function fwCaseProject(text) {
+	const m = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(String(text ?? ''));
+	if (!m) return null;
+	const line = /^project:\s*["']?([^"'#\r\n]+?)["']?\s*(#.*)?$/m.exec(m[1]);
+	return line ? cleanDir(line[1].trim()) || null : null;
+}
+
+// The firmware projects of a mixed repository as QA judges them: each with its toolchain and its own size budget and heap limit
+// (the project's qa block over qa.firmware). Empty for any other repository, which keeps the one budget and limit it always had.
+export function qaFirmwareProjects(config) {
+	return firmwareProjects(config ?? {}).map((p) => {
+		const own = projectConfig(config, p);
+		return {
+			dir: p.dir,
+			type: p.type,
+			paths: p.paths,
+			toolchain: firmwareToolchain(own),
+			sizeBudget: own.qa?.firmware?.sizeBudget ?? null,
+			heapMinFree: own.qa?.firmware?.heapMinFreeBytes ?? null,
+		};
+	});
+}
+const inProject = (file, p) => file === p.dir || file.startsWith(`${p.dir}/`) || (p.paths ?? []).some((g) => globToRegExp(g).test(file));
+
 export function fwCaseLines(text) {
 	const out = { expect: [], fail: [], heapOff: null };
 	let into = null;
@@ -1114,6 +1144,31 @@ export function releaseFromRun(root) {
 	return { required: run?.release === true, approved: run?.secureVersionApproved === true };
 }
 
+// The project of a fw case in a mixed repository: --project, else the case's front matter, else the one project there is. A case
+// that names none in a repository of several, or names one environment.firmware does not declare, is refused: its evidence would
+// be judged by the wrong toolchain's budget.
+function resolveCaseProject({ root, m, c, project, firmware }) {
+	let named = project != null ? cleanDir(project) : null;
+	if (named == null) {
+		const dir = path.join(root, m.casesDir ?? casesDirFor(root, m.key), m.key);
+		const file = caseFilesIn(dir).find((f) => f.slug === c.slug);
+		if (file)
+			try {
+				named = fwCaseProject(fs.readFileSync(path.join(dir, file.file), 'utf8'));
+			} catch {
+				named = null;
+			}
+	}
+	if (named == null && firmware.length === 1) named = firmware[0].dir;
+	if (named == null)
+		throw new QaError(
+			`case ${c.slug} names no firmware project and environment.firmware has ${firmware.length}: add "project: <folder>" in a front matter block at the top of the case, or pass --project <folder> (${firmware.map((p) => p.dir).join(', ')})`,
+		);
+	const p = firmware.find((x) => x.dir === named);
+	if (!p) throw new QaError(`${named} is not a firmware project of environment.firmware (${firmware.map((x) => x.dir).join(', ')})`);
+	return p;
+}
+
 export function record({
 	root,
 	run,
@@ -1133,6 +1188,8 @@ export function record({
 	coredump,
 	sizeBudget = null,
 	heapMinFree = null,
+	project = null,
+	firmware = [],
 	step = 1,
 	secrets = [],
 	patterns = [],
@@ -1141,6 +1198,14 @@ export function record({
 	const m = openRun(root, run);
 	const c = m.cases.find((x) => x.slug === caseSlug);
 	if (!c) throw new QaError(`case ${caseSlug} is not part of run ${run}`);
+	if (project != null && c.kind !== 'fw') throw new QaError('--project names the firmware project of a .fw.md case');
+	// a mixed repository: the evidence of a fw case is its project's, judged by that project's budget and heap limit
+	let fwProject = null;
+	if (c.kind === 'fw' && firmware.length && (serial || junit || size || project != null)) {
+		fwProject = resolveCaseProject({ root, m, c, project, firmware });
+		sizeBudget = fwProject.sizeBudget;
+		heapMinFree = fwProject.heapMinFree;
+	}
 	if (!['pass', 'fail'].includes(status)) throw new QaError('--status must be pass or fail');
 	if (!assertion || assertion.trim().length < MIN_ASSERTION_CHARS)
 		throw new QaError(`assertion needs at least ${MIN_ASSERTION_CHARS} characters describing what was observed`);
@@ -1249,6 +1314,7 @@ export function record({
 	if (size) added.push(sizeEvidence({ root, m, caseSlug, step, file: size, budget: sizeBudget }));
 	if (backtrace) added.push(backtraceEvidence({ root, m, caseSlug, step, file: backtrace, patterns, secrets }));
 	if (coredump) added.push(coredumpEvidence({ root, m, caseSlug, step, file: coredump, patterns, secrets }));
+	if (fwProject) for (const e of added) e.project = fwProject.dir;
 	m.evidence.push(...added);
 	if (status === 'pass') {
 		// an image, a probe or the worker's output; a video or a log alone shows that something ran, not what it did
@@ -1498,12 +1564,23 @@ export const noBehaviourGlobsFor = (root, profile) => {
 };
 // The files that make a change a firmware change: the active profile's firmwareGlobs, else the firmware profile's in the same
 // file, else FIRMWARE_GLOBS.
+// In a mixed repository each project of environment.firmware is firmware too: its folder and its paths join the list.
 export const firmwareGlobsFor = (root, profile) => {
+	let globs = FIRMWARE_GLOBS;
 	for (const p of [profile, 'firmware']) {
 		const own = p ? globListFor(p, 'firmwareGlobs', root) : [];
-		if (own.length) return own;
+		if (own.length) {
+			globs = own;
+			break;
+		}
 	}
-	return FIRMWARE_GLOBS;
+	let projects = [];
+	try {
+		projects = firmwareProjects(loadConfig(undefined, { from: root ?? process.cwd() }));
+	} catch {
+		/* unreadable settings: the globs of the profile alone */
+	}
+	return projects.length ? [...new Set([...globs, ...projects.flatMap((p) => [p.dir, `${p.dir}/**`, ...p.paths])])] : globs;
 };
 // The changed files of the ticket that are firmware. When the base cannot be read, every tracked file is taken as changed, so a
 // firmware repository is still treated as one.
@@ -2172,7 +2249,16 @@ export function runForKey(root, key, head, base = null) {
 // HEAD (or the change is recorded as not applicable), and the file names the commit QA was made at. The file existing proves none of
 // that, and a premature one costs review rounds and is caught only at ship. Returns the problems, empty when the build is ready.
 // noAttribution is what ship checks too (git.agentAttribution off): a commit ship would refuse is not ready for review either.
-export function buildReadiness({ root, key, doneText = '', base = baseFor(root), noAttribution = false, sizeBudget = null, release = null }) {
+export function buildReadiness({
+	root,
+	key,
+	doneText = '',
+	base = baseFor(root),
+	noAttribution = false,
+	sizeBudget = null,
+	firmware = [],
+	release = null,
+}) {
 	const problems = [];
 	const dirty = dirtyFiles(root);
 	if (dirty.length) problems.push(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
@@ -2180,7 +2266,7 @@ export function buildReadiness({ root, key, doneText = '', base = baseFor(root),
 	let qaHead = null;
 	if (key) {
 		try {
-			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD', sizeBudget, release }).head;
+			qaHead = verify({ root, head: full, key, base, noAttribution, headName: 'HEAD', sizeBudget, firmware, release }).head;
 		} catch (e) {
 			if (!(e instanceof QaError)) throw e;
 			problems.push(e.message);
@@ -2215,6 +2301,7 @@ export function buildReadyProblems({ root }) {
 			doneText: fs.readFileSync(file, 'utf8'),
 			noAttribution: config.git?.agentAttribution !== true,
 			sizeBudget: config.qa?.firmware?.sizeBudget ?? null,
+			firmware: qaFirmwareProjects(config),
 			release: releaseFromRun(root),
 		});
 		if (run.kind === 'bug' && !debugLib.status(root).hasRootCause)
@@ -2261,6 +2348,7 @@ export function verify({
 	prTitle,
 	peer = null,
 	sizeBudget = null,
+	firmware = [],
 	release = null,
 }) {
 	if (!head) throw new QaError('verify needs --head');
@@ -2304,7 +2392,19 @@ export function verify({
 	}
 	// qa.firmware.sizeBudget set and the diff changing firmware: the run must hold a size check of this build within the budget, as
 	// growth past it is invisible to every other check (the firmware still boots, until the day a partition is full)
-	if (manifest.verdict !== 'not_applicable' && sizeBudgetSet(sizeBudget)) {
+	if (manifest.verdict !== 'not_applicable' && firmware.length) {
+		// a mixed repository: each touched ESP-IDF project whose budget is set needs its own size check (a PlatformIO build has no
+		// idf.py size --diff to judge)
+		const fw = firmwareChanges(root, manifest.profile, base);
+		for (const p of firmware) {
+			if (p.toolchain !== 'idf' || !sizeBudgetSet(p.sizeBudget)) continue;
+			const files = fw.filter((f) => inProject(f, p));
+			if (files.length && !(manifest.evidence ?? []).some((e) => e.type === 'size' && e.ok && e.project === p.dir))
+				problems.push(
+					`the diff changes the firmware project ${p.dir} (${files.slice(0, 3).join(', ')}) and its size budget is set, so the run needs a size check of that project within the budget: record its idf.py size --diff output on a fw case of the project with --size`,
+				);
+		}
+	} else if (manifest.verdict !== 'not_applicable' && sizeBudgetSet(sizeBudget)) {
 		const fw = firmwareChanges(root, manifest.profile, base);
 		if (fw.length && !(manifest.evidence ?? []).some((e) => e.type === 'size' && e.ok))
 			problems.push(
@@ -2610,7 +2710,8 @@ function debugCommand({ root, args, a }) {
 							.filter((c) => c.kind === 'fw')
 							.map((c) => c.slug)
 					: [],
-				envType: conf.environment?.type ?? null,
+				// a mixed repository with a hil project has a board to capture on, as a hil environment does
+				envType: firmwareProjects(conf).some((p) => p.type === 'hil') ? 'hil' : conf.environment?.type ?? null,
 				caps: conf.debug ?? caps,
 			});
 		}
@@ -2696,6 +2797,8 @@ async function main() {
 					coredump: a.coredump,
 					sizeBudget: cfg().qa?.firmware?.sizeBudget ?? null,
 					heapMinFree: cfg().qa?.firmware?.heapMinFreeBytes ?? null,
+					project: a.project ?? null,
+					firmware: qaFirmwareProjects(cfg()),
 					step: num(a.step) ?? 1,
 					patterns: scrubPatterns(),
 					secrets: qaSecrets(root),
@@ -2751,6 +2854,7 @@ async function main() {
 					prTitle: a['title-file'] !== undefined ? fs.readFileSync(a['title-file'], 'utf8') : a.title,
 					peer: settings.review?.peer,
 					sizeBudget: settings.qa?.firmware?.sizeBudget ?? null,
+					firmware: qaFirmwareProjects(settings),
 					release: releaseFromRun(root),
 				});
 				break;
@@ -2918,7 +3022,10 @@ async function main() {
 			case 'size': {
 				// read-only: an idf.py size --diff report judged against qa.firmware.sizeBudget, the same judgement a fw case's --size gets
 				if (!a.file || !fs.existsSync(a.file)) throw new QaError('size needs --file, the output of idf.py size --format raw --diff');
-				const budget = cfg().qa?.firmware?.sizeBudget ?? {};
+				// --project: the budget of that project of environment.firmware
+				const p = a.project != null ? qaFirmwareProjects(cfg()).find((x) => x.dir === cleanDir(a.project)) : null;
+				if (a.project != null && !p) throw new QaError(`${a.project} is not a firmware project of environment.firmware`);
+				const budget = (p ? p.sizeBudget : cfg().qa?.firmware?.sizeBudget) ?? {};
 				result = { ...judgeSize(parseSizeDiff(fs.readFileSync(a.file, 'utf8')), budget), budget };
 				break;
 			}
