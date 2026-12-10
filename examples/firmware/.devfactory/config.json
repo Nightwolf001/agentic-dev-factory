@@ -13,16 +13,43 @@
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },
 	"environment": {
-		"type": "idf",
+		"type": "qemu",
 		"idf": { "version": "v5.4.1", "image": null },
-		"pio": { "image": "your-registry/platformio:6.1.16" }
+		"pio": { "image": "your-registry/platformio:6.1.16" },
+		"qemu": { "target": "esp32s3" },
+		"wokwi": { "toolchain": "pio", "cliVersion": "0.29.1", "projectDir": "firmware/cyd", "monthlyMinutes": 500 }
 	},
 	"review": {
-		"readFirst": ["AGENTS.md"]
+		"readFirst": ["AGENTS.md"],
+		"specialistAxes": {
+			"firmware": [
+				"**/sdkconfig*",
+				"**/partitions*.csv",
+				"**/Kconfig*",
+				"**/platformio.ini",
+				"**/idf_component.yml",
+				"**/pins*.h",
+				"**/*_pins.h",
+				"**/board*.h",
+				"**/pinmap*.h",
+				"firmware/*/include/hw/*.h"
+			]
+		}
 	},
+	"context7": {
+		"libraries": ["/espressif/esp-idf/v5_4_2"]
+	},
+	"mcp": { "servers": { "platformio": true } },
+	"plugins": { "enabled": { "wokwi@wokwi-skills": true } },
 	"sandbox": {
 		"enabled": true,
-		"presets": ["esp"]
+		"presets": ["esp", "wokwi"]
+	},
+	"qa": {
+		"firmware": {
+			"sizeBudget": { "flashBytes": 16384, "dramBytes": 2048, "iramBytes": 1024 },
+			"heapMinFreeBytes": 60000
+		}
 	},
 	"coverage": {
 		"testGlobs": ["**/test/**/*.c", "**/test/**/*.cpp", "**/pytest_*.py"],

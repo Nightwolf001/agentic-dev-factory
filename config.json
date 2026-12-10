@@ -187,6 +187,15 @@
 		},
 		"pio": {
 			"image": null
+		},
+		"qemu": {
+			"target": null
+		},
+		"wokwi": {
+			"toolchain": "idf",
+			"cliVersion": "0.29.1",
+			"projectDir": ".",
+			"monthlyMinutes": 50
 		}
 	},
 	"scheduler": {
@@ -234,7 +243,15 @@
 		"accounts": [],
 		"bench": false,
 		"benchThreshold": 1.25,
-		"playwrightPath": null
+		"playwrightPath": null,
+		"firmware": {
+			"sizeBudget": {
+				"flashBytes": null,
+				"dramBytes": null,
+				"iramBytes": null
+			},
+			"heapMinFreeBytes": null
+		}
 	},
 	"mobile": {
 		"appDir": null,
@@ -319,11 +336,25 @@
 		"specialistAxes": {
 			"data": ["**/migrations/**", "**/schema.prisma"],
 			"infra": [".github/workflows/**", "Dockerfile*", "docker-compose*.yml", ".devcontainer/**", "**/*.tf"],
-			"security": ["**/auth*/**", "**/*secret*", "**/*token*"]
+			"security": ["**/auth*/**", "**/*secret*", "**/*token*"],
+			"firmware": [
+				"**/sdkconfig*",
+				"**/partitions*.csv",
+				"**/Kconfig*",
+				"**/platformio.ini",
+				"**/idf_component.yml",
+				"**/pins*.h",
+				"**/*_pins.h",
+				"**/board*.h",
+				"**/pinmap*.h"
+			]
 		}
 	},
 	"mcp": {
 		"servers": {}
+	},
+	"context7": {
+		"libraries": []
 	},
 	"plugins": {
 		"enabled": {},

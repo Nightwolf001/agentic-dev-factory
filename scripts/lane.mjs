@@ -1,13 +1,28 @@
-// Whether a task is walked on a device (the mobile lane) or in the browser, with the reason, so the environment step and the run
-// record agree on it.
+// Which walk a task needs: in the browser (web), on a simulator or emulator (device), or of its firmware in the toolchain
+// container (sim), with the reason, so the environment step, QA and the run record agree on it.
 //
 //   lane.mjs resolve --worktree W --text-file F [--labels-file L] [--record]
-//        prints {"lane": "device"|"web", "reason": "..."}. With --record, lane and laneReason go into the worktree's run.json.
+//        prints {"lane": "sim"|"device"|"web", "reason": "...", "lanes": [...]}. `lanes` is every walk the task needs, in
+//        LANE_ORDER, and `lane` is its first. With --record, lane, laneReason and lanes go into the worktree's run.json.
 //
-// With mobile.appDir unset the answer is always web. mobile.lane `hints` (the default) is the rule the factory always had: a
+// Firmware comes first, in either mobile.lane mode, because it is read from files and cases alone and says nothing for a
+// repository without firmware:
+//   -  a firmware environment.type (idf, pio, qemu, wokwi): always sim and nothing else. The toolchain container is the only environment such a
+//      repository starts, so there is no browser or device to walk.
+//   -  otherwise the task needs sim when a QA case is a `.fw.md` case, when a touched file matches the firmware globs (the firmware
+//      QA profile's firmwareGlobs, the same list qa.mjs uses to refuse worker evidence, so the lane and QA never disagree on what a
+//      firmware change is), or on a fresh run when the text names such a file that the repository has (or whose top folder it
+//      has). A documentation file under firmware/ counts, as it does for qa.mjs; QA then marks the run not applicable with
+//      --profile firmware.
+//   -  a mixed diff: the files that are neither firmware nor in the web or mobile noBehaviourGlobs (documentation, tests,
+//      formatting), and the cases that are not `.fw.md`, are classified by the rule below as a second walk. Firmware plus a web page
+//      is ["sim", "web"]; firmware plus the mobile app is ["sim", "device"] (with classify, or with a hint in hints mode);
+//      firmware plus a README at the root is ["sim"].
+//
+// The rest is the rule the lane always had. With mobile.appDir unset the answer is web. mobile.lane `hints` (the default): a
 // mobile.hints entry in the labels or the text means device. `classify` takes the first signal that decides:
 //   1. the task's QA cases (.devfactory/qa/cases/<KEY>/, dev-factory/qa/cases/<KEY>/): a Maestro flow (appId, launchApp) is
-//      device; a Playwright case (.spec.ts, goto, openLink, url:) is web; api and worker cases say nothing
+//      device; a Playwright case (.spec.ts, goto, openLink, url:) is web; api, worker and fw cases say nothing
 //   2. the touched files (the branch's diff from origin/<base> on a resume): all under mobile.appDir is device, none is web, a mix
 //      says nothing. On a fresh run the paths the text names (textFiles) can only say device (all under mobile.appDir): a text
 //      that names docs/login.md says nothing about the lane
@@ -17,9 +32,16 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { get, load } from './config.mjs';
+import { FIRMWARE_GLOBS, firmwareGlobsFor, globToRegExp, noBehaviourGlobsFor } from '../bin/qa.mjs';
+import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { pathsIn } from './stack-lib.mjs';
+
+// The walks in the order a task that needs several takes them, and the order `lane` is picked from. sim leads: while the diff
+// touches firmware, qa.mjs accepts no worker evidence for any case, so the firmware cases are the walk that cannot be stood in for,
+// and its container needs no device lock and no browser. A lane for a change that must run on a real board belongs before sim.
+export const LANE_ORDER = ['sim', 'device', 'web'];
+const inOrder = (lanes) => LANE_ORDER.filter((l) => lanes.includes(l));
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // a hint as whole words: a hyphen may join it to the next word (iOS-only, Android-specific) or stand for its space (mobile-app)
@@ -51,7 +73,7 @@ function caseSignal(cases) {
 	const list = Array.isArray(cases) ? cases : [];
 	const device = list.find((c) => /\.ya?ml$/i.test(c.name) && MAESTRO.test(c.text ?? ''));
 	if (device) return { lane: 'device', reason: `QA case ${device.name} is a Maestro flow (appId or launchApp)` };
-	const web = list.find((c) => /\.spec\.[cm]?[jt]s$/i.test(c.name) || (!/\.(?:api|worker)\.md$/i.test(c.name) && WEB_CASE.test(c.text ?? '')));
+	const web = list.find((c) => /\.spec\.[cm]?[jt]s$/i.test(c.name) || (!/\.(?:api|worker|fw)\.md$/i.test(c.name) && WEB_CASE.test(c.text ?? '')));
 	if (web) return { lane: 'web', reason: `QA case ${web.name} is a browser walk` };
 	return null;
 }
@@ -67,7 +89,7 @@ function fileSignal(files, appDir, { what = 'the touched files are', none = 'no 
 	return null;
 }
 
-export function classifyLane({ text = '', labels = [], cases = [], files = [], textFiles = [], cfg } = {}) {
+function classifyRest({ text = '', labels = [], cases = [], files = [], textFiles = [], cfg } = {}) {
 	const appDir = cfg ? get('mobile.appDir', { config: cfg }) : null;
 	if (!appDir) return { lane: 'web', reason: 'no mobile.appDir' };
 	const hints = (cfg ? get('mobile.hints', { config: cfg }) : null) ?? [];
@@ -90,6 +112,81 @@ export function classifyLane({ text = '', labels = [], cases = [], files = [], t
 		if (positiveHint(String(text ?? ''), h)) return { lane: 'device', reason: `text names "${h}"` };
 	}
 	return { lane: 'web', reason: 'no device signal' };
+}
+
+const cleanPaths = (list) => (Array.isArray(list) ? list : []).map((f) => String(f).replace(/^\.\//, '')).filter(Boolean);
+const matcher = (globs) => {
+	const res = (Array.isArray(globs) ? globs : []).map(globToRegExp);
+	return (f) => res.some((re) => re.test(f));
+};
+const listed = (xs) => xs.slice(0, 3).join(', ') + (xs.length > 3 ? ', …' : '');
+// the documentation, tests and formatting rules of the web and mobile profiles: a change to them alone needs no second walk
+const defaultNoBehaviour = () => [...new Set([...noBehaviourGlobsFor(null, 'web'), ...noBehaviourGlobsFor(null, 'mobile')])];
+
+// The lane of a firmware change, and the one place a firmware change picks it: the simulated walk in the toolchain container.
+function firmwareLane(reason) {
+	return { lane: 'sim', reason };
+}
+
+// What firmware the task touches, as a sim lane with its reason, or null
+function firmwareSignal({ cases, files, textFiles, isFirmware }) {
+	const fwCase = cases.find((c) => /\.fw\.md$/i.test(c.name));
+	if (fwCase) return firmwareLane(`QA case ${fwCase.name} is a firmware case`);
+	const touched = files.filter(isFirmware);
+	if (touched.length) return firmwareLane(`the touched files include firmware (${listed(touched)})`);
+	const named = files.length ? [] : textFiles.filter(isFirmware);
+	if (named.length) return firmwareLane(`the text names firmware files (${listed(named)})`);
+	return null;
+}
+
+export function classifyLane({
+	text = '',
+	labels = [],
+	cases = [],
+	files = [],
+	textFiles = [],
+	cfg,
+	firmwareGlobs = FIRMWARE_GLOBS,
+	noBehaviourGlobs = defaultNoBehaviour(),
+} = {}) {
+	const type = cfg ? get('environment.type', { config: cfg }) : null;
+	if (FIRMWARE_TYPES.includes(type)) {
+		const r = firmwareLane(`environment.type ${type} is a firmware toolchain, the only environment this repository starts`);
+		return { ...r, lanes: [r.lane] };
+	}
+	const isFirmware = matcher(firmwareGlobs);
+	const caseList = Array.isArray(cases) ? cases : [];
+	const fileList = cleanPaths(files);
+	const namedList = cleanPaths(textFiles);
+	const fw = firmwareSignal({ cases: caseList, files: fileList, textFiles: namedList, isFirmware });
+	if (!fw) {
+		const r = classifyRest({ text, labels, cases: caseList, files: fileList, textFiles: namedList, cfg });
+		return { ...r, lanes: [r.lane] };
+	}
+	// a mixed task: what is left once the firmware and the files that change no behaviour are taken out decides a second walk
+	const noBehaviour = matcher(noBehaviourGlobs);
+	const restCases = caseList.filter((c) => !/\.fw\.md$/i.test(c.name));
+	const restFiles = fileList.filter((f) => !isFirmware(f) && !noBehaviour(f));
+	const restNamed = fileList.length ? [] : namedList.filter((f) => !isFirmware(f) && !noBehaviour(f));
+	if (!restFiles.length && !restNamed.length && !caseSignal(restCases)) return { ...fw, lanes: [fw.lane] };
+	const other = classifyRest({ text, labels, cases: restCases, files: restFiles, textFiles: restNamed, cfg });
+	const lanes = inOrder([fw.lane, other.lane]);
+	return { lane: lanes[0], reason: `${fw.reason}; also ${other.lane}: ${other.reason}`, lanes };
+}
+
+// The file names in a text that the firmware globs match: the paths pathsIn finds, and bare names such as sdkconfig.defaults or
+// platformio.ini, which name a firmware file without a folder
+export function firmwareNamesIn(text, globs = FIRMWARE_GLOBS) {
+	const isFirmware = matcher(globs);
+	const words = (String(text ?? '').match(/[\w./-]+/g) ?? []).map((w) => w.replace(/^\.\//, '').replace(/[.]+$/, ''));
+	return [...new Set([...pathsIn(text), ...words])].filter((w) => w && isFirmware(w));
+}
+
+// A firmware file a text names counts only when the repository has it, or has the top folder of its path (a new file in an
+// existing firmware folder): a web repository's ticket that mentions sdkconfig in passing is not a firmware change.
+function inRepo(worktree, file) {
+	const top = file.includes('/') ? file.split('/')[0] : file;
+	return fs.existsSync(path.join(worktree, file)) || fs.existsSync(path.join(worktree, top));
 }
 
 const readJson = (file) => {
@@ -148,18 +245,24 @@ if (isMain(import.meta.url)) {
 					.filter(Boolean)
 			: [];
 		const touched = branchFiles(worktree, run?.base);
+		// the repository's own QA profiles name its firmware and its files that change no behaviour, as they do for qa.mjs
+		const firmwareGlobs = firmwareGlobsFor(worktree);
+		const named = firmwareNamesIn(text, firmwareGlobs);
+		const notHere = named.filter((f) => !inRepo(worktree, f));
 		const r = classifyLane({
 			text,
 			labels,
 			cases: readCases(worktree, run?.key),
 			files: touched,
-			textFiles: touched.length ? [] : pathsIn(text),
+			textFiles: touched.length ? [] : [...new Set([...pathsIn(text), ...named])].filter((f) => !notHere.includes(f)),
 			cfg: load(),
+			firmwareGlobs,
+			noBehaviourGlobs: [...new Set([...noBehaviourGlobsFor(worktree, 'web'), ...noBehaviourGlobsFor(worktree, 'mobile')])],
 		});
 		if (argv.includes('--record') && run) {
 			// written beside and renamed over: a hook reading run.json meanwhile sees the old file or the new one, never half of it
 			const tmp = `${file}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify({ ...run, lane: r.lane, laneReason: r.reason }) + '\n');
+			fs.writeFileSync(tmp, JSON.stringify({ ...run, lane: r.lane, laneReason: r.reason, lanes: r.lanes }) + '\n');
 			fs.renameSync(tmp, file);
 		}
 		console.log(JSON.stringify(r));

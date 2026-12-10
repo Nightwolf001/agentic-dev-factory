@@ -15,7 +15,7 @@
 //   mcp.mjs write-config          write .devfactory/mcp.json and print the Claude arguments for a pass, one per line
 //   mcp.mjs secrets [--lines [--lenient]]   the variables the servers read, set or empty (never a value); --lines prints doctor lines
 //   mcp.mjs migrate [--apply]     move the factory's own entries out of a legacy .mcp.json into the settings
-//   mcp.mjs recommend             the ids worth enabling for tasks.source and this repository
+//   mcp.mjs recommend             the ids worth enabling for tasks.source and this repository (and its firmware toolchain)
 //   mcp.mjs connect [--all]       enable the recommended servers (or all), then show which still need a login
 //   mcp.mjs doctor [--lenient]    one line per server: connected, pending approval, needs login, or not isolated; a server the catalog
 //                                 flags `required` is a FAIL while missing or down (a warning with --lenient)
@@ -26,7 +26,8 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { get, layers, load, requiredServers, setIn } from './config.mjs';
+import { get, layers, load, merge, requiredServers, setIn } from './config.mjs';
+import { branchOf } from './idf-support.mjs';
 import { isMain } from './is-main.mjs';
 import {
 	applySync,
@@ -34,6 +35,7 @@ import {
 	claudeBin,
 	desired,
 	findServer,
+	inPasses,
 	mainCheckout,
 	parseListing,
 	planLegacyMigration,
@@ -90,7 +92,7 @@ export function recommend(cfg, cat = catalog(), { file, env = process.env, dir, 
 	const tracker = source === 'jira' ? 'jira' : source === 'notion' ? 'notion' : null;
 	const required = requiredServers(cfg ?? {}, cat);
 	const ids = Object.entries(cat)
-		.filter(([id, s]) => required.includes(id) || s.recommended || s.tracker === tracker)
+		.filter(([id, s]) => required.includes(id) || s.recommended || s.tracker === tracker || suits(s, cfg))
 		.map(([id]) => id);
 	const jira = ids.filter((id) => tracker === 'jira' && cat[id].tracker === 'jira');
 	if (jira.length < 2) return ids;
@@ -109,6 +111,42 @@ export function recommend(cfg, cat = catalog(), { file, env = process.env, dir, 
 		pick = scratch.JIRA_EMAIL && scratch.JIRA_API_TOKEN && jira.includes('jira') ? 'jira' : jira.includes('atlassian') ? 'atlassian' : jira[0];
 	}
 	return ids.filter((id) => !jira.includes(id) || id === pick);
+}
+
+// A server whose `suggestWhen` the settings match ({ "environment.type": ["pio"] }: a list holds the values that match), for the
+// firmware servers a project of that toolchain would want in its own sessions. A server with `minIdf` (idf.py mcp-server exists from
+// ESP-IDF 6.0) is suggested only when environment.idf.version pins that release or a later one.
+export function suits(s, cfg) {
+	if (!s?.suggestWhen || !cfg) return false;
+	const match = Object.entries(s.suggestWhen).every(([key, want]) => {
+		const v = get(key, { config: cfg });
+		return Array.isArray(want) ? want.includes(v) : v === want;
+	});
+	return match && (!s.minIdf || idfAtLeast(get('environment.idf.version', { config: cfg }), s.minIdf) === true);
+}
+
+// true or false when `version` ('v5.4.1', '6.0') is or is not at least `min` ('6.0'); null when no release can be read from it.
+export function idfAtLeast(version, min) {
+	const [a, b] = [branchOf(version), branchOf(min)];
+	if (!a || !b) return null;
+	const [am, an] = a.split('.').map(Number);
+	const [bm, bn] = b.split('.').map(Number);
+	return am > bm || (am === bm && an >= bn);
+}
+
+// Whether `program` is an executable file in one of the folders of `pathVar`.
+export function onPath(program, pathVar = process.env.PATH ?? '') {
+	return pathVar
+		.split(path.delimiter)
+		.filter(Boolean)
+		.some((dir) => {
+			try {
+				fs.accessSync(path.join(dir, program), fs.constants.X_OK);
+				return fs.statSync(path.join(dir, program)).isFile();
+			} catch {
+				return false;
+			}
+		});
 }
 
 // The doctor reads the secrets file first (doctor.sh), and a CLAUDE_CODE_OAUTH_TOKEN from it would make `claude mcp list` answer as
@@ -194,7 +232,7 @@ export const connectReport = (file, listOutput = '', cat = catalog()) => reportF
 // `required` flag counts. `pass` is set when the doctor runs before a scheduled pass: a server the settings turn on that Claude does not
 // list there (an unattended Claude lists no claude.ai connectors) is written into the generated .devfactory/mcp.json and started by the
 // pass itself, so it is not a warning then.
-export function doctorLines(file, listing, cat = catalog(), { lenient = false, want = [], config, source, pass = false } = {}) {
+export function doctorLines(file, listing, cat = catalog(), { lenient = false, want = [], config, source, pass = false, hasProgram = onPath } = {}) {
 	const required = new Set(config ? requiredServers(config, cat) : Object.keys(cat).filter((id) => cat[id].required === true));
 	source ??= config ? get('tasks.source', { config }) : undefined;
 	const entries = parseListing(listing);
@@ -245,6 +283,25 @@ export function doctorLines(file, listing, cat = catalog(), { lenient = false, w
 			level: s.state === 'connected' ? 'ok' : 'warn',
 			text: `MCP ${s.id} comes from "${s.name}" (${s.state}); the factory uses it as it is and adds nothing to .mcp.json`,
 		});
+	}
+	// A server that runs on this machine (the firmware ones: the toolchain container is not where Claude starts it) needs its program
+	// here, and idf.py mcp-server exists only from ESP-IDF 6.0. Neither stops a pass, which never starts these servers.
+	for (const id of mine) {
+		const s = cat[id];
+		if (!s) continue;
+		for (const program of s.hostTools ?? [])
+			if (!hasProgram(program))
+				lines.push({
+					level: 'warn',
+					text: `MCP ${id} runs on this machine, outside the toolchain container, and ${program} is not on PATH: install it, or turn the server off (dev-factory mcp disable ${id})`,
+				});
+		const pin = config ? get('environment.idf.version', { config }) : null;
+		if (s.minIdf && pin && idfAtLeast(pin, s.minIdf) === false)
+			lines.push({
+				level: 'warn',
+				text: `MCP ${id} needs ESP-IDF ${s.minIdf} or later and this project pins ${pin} (environment.idf.version): its tools would not match the release the factory builds with; turn it off (dev-factory mcp disable ${id}) or move the pin`,
+			});
+		if (s.experimental) lines.push({ level: 'ok', text: `MCP ${id} is experimental upstream: expect its tools to change` });
 	}
 	// The browser the QA walks use should not share a profile with the person's own: --isolated
 	const pw = findServer('playwright', entries);
@@ -386,7 +443,7 @@ if (isMain(import.meta.url)) {
 		if (cmd === 'list') {
 			for (const s of status(file, cat, claudeListing(), desired(ls(), cat)))
 				console.log(
-					`${(s.scope === 'project' ? 'proj' : s.scope).padEnd(5)} ${s.id.padEnd(20)} ${s.purpose}${s.elsewhere ? `\n      already available as "${s.elsewhere}"` : ''}\n      without it: ${s.without}`,
+					`${(s.scope === 'project' ? 'proj' : s.scope).padEnd(5)} ${s.id.padEnd(20)} ${s.purpose}${cat[s.id].experimental ? ' (experimental)' : ''}${cat[s.id].passes === false ? ' (your own sessions only; passes never start it)' : ''}${s.elsewhere ? `\n      already available as "${s.elsewhere}"` : ''}\n      without it: ${s.without}`,
 				);
 		} else if (cmd === 'enable') {
 			for (const id of ids) if (!cat[id]) throw new Error(`unknown MCP server '${id}' (see: mcp.mjs list)`);
@@ -427,7 +484,7 @@ if (isMain(import.meta.url)) {
 			console.log(out.file);
 		} else if (cmd === 'secrets') {
 			const want = desired(ls(), cat);
-			const rows = secretsReport({ want, cat, env: process.env });
+			const rows = secretsReport({ want, cat, env: process.env, config: ls().reduce((acc, l) => merge(acc, l.data), {}) });
 			if (rest.includes('--lines')) {
 				// DF_SHELL_ENV_NAMES: the variables exported before the state folder's .env.local was read (doctor.sh records them)
 				const names = process.env.DF_SHELL_ENV_NAMES;
@@ -477,7 +534,9 @@ if (isMain(import.meta.url)) {
 				JSON.stringify(
 					allowRules(
 						file,
-						externalServers(file, claudeListing()).map((s) => s.id),
+						externalServers(file, claudeListing())
+							.map((s) => s.id)
+							.filter((id) => inPasses(id, cat)),
 					),
 				),
 			);

@@ -13,7 +13,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { firmwareImage, get, load } from './config.mjs';
+import { firmwareImage, firmwareToolchain, get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 
 // Espressif supports each ESP-IDF major or minor release for about 30 months from its first stable release (the support
@@ -121,7 +121,7 @@ export function actualRelease({ image, imagePresent, repo, run = defaultRun }) {
 	} catch {
 		rec = null;
 	}
-	if (rec?.type === 'idf' && typeof rec.exec === 'string' && rec.exec) {
+	if ((rec?.toolchain ?? rec?.type) === 'idf' && typeof rec.exec === 'string' && rec.exec) {
 		// the exec e2e-env.sh wrote (shell-quoted by it) with the entrypoint that puts idf.py on PATH
 		let out = null;
 		try {
@@ -149,7 +149,8 @@ export function actualRelease({ image, imagePresent, repo, run = defaultRun }) {
 
 // All doctor lines for an idf environment.
 export function doctorLines({ config, repo, imagePresent = false, lenient = false, now = new Date(), run = defaultRun }) {
-	if (get('environment.type', { config }) !== 'idf') return [];
+	// idf, and qemu or wokwi on the idf image: the same pinned release
+	if (firmwareToolchain(config) !== 'idf') return [];
 	const pin = get('environment.idf.version', { config });
 	const fw = firmwareImage(config);
 	// a missing or malformed pin is config validate's FAIL already

@@ -8,6 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
 	findRepoConfig,
 	firmwareImage,
+	firmwareToolchain,
 	get,
 	isLegacyConfig,
 	layers,
@@ -100,6 +101,16 @@ test('environment overrides keep the base type', () => {
 	assert.equal(get('models.builder', { config, env: {} }), 'sonnet');
 });
 
+test('the firmware review axis is a known specialist axis with shipped globs', () => {
+	const c = load();
+	assert.ok(c.review.specialistAxes.firmware.includes('**/sdkconfig*'));
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.firmware = ['hw/**/*.h'];
+	assert.deepEqual(validate(c), []);
+	c.review.specialistAxes.firmware = 'sdkconfig';
+	assert.ok(validate(c).includes('review.specialistAxes.firmware must be a list of globs'));
+});
+
 test('new blocks are validated', () => {
 	const c = load();
 	c.review.specialistAxes.bogus = ['x'];
@@ -111,7 +122,7 @@ test('new blocks are validated', () => {
 	assert.ok(p.some((x) => /specialistAxes\.bogus/.test(x)));
 	assert.ok(p.includes('debug.maxDebugRounds must be a non-negative integer'));
 	assert.ok(p.some((x) => /invalid pattern/.test(x)));
-	assert.ok(p.includes('environment.type must be none, compose, idf or pio'));
+	assert.ok(p.includes('environment.type must be none, compose, idf, pio, qemu or wokwi'));
 	assert.ok(p.includes('missing environments.dev'));
 });
 
@@ -165,6 +176,70 @@ test('a pio environment needs its own image, pinned by a tag that is not latest 
 	}
 	assert.equal(pinnedImage('host:5000/name'), false, 'a registry port is not a tag');
 	assert.equal(pinnedImage('host:5000/name:1.0'), true);
+});
+
+// qemu and wokwi are toolchain containers too: qemu runs on the idf image for one of the chips Espressif's QEMU emulates, wokwi on the
+// idf or pio one with a pinned wokwi-cli. Their keys are checked whether or not the type is in use.
+test('a qemu environment needs an idf pin and a chip QEMU emulates; a wokwi one a pinned CLI, a toolchain and a folder inside the repository', () => {
+	const fw = (environment) => {
+		const c = load();
+		c.environment = { ...c.environment, ...environment };
+		return validate(c);
+	};
+	for (const target of ['esp32', 'esp32s3', 'esp32c3'])
+		assert.deepEqual(fw({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target } }), [], target);
+	for (const target of [null, 'esp32c6', 'ESP32', 'linux']) {
+		const p = fw({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target } });
+		assert.ok(
+			p.some((x) => /^environment\.qemu\.target must be one of esp32, esp32s3, esp32c3/.test(x)),
+			`${target}: ${p}`,
+		);
+	}
+	assert.ok(fw({ type: 'qemu', idf: { version: 'latest' }, qemu: { target: 'esp32' } }).some((x) => /environment\.idf\.version must be/.test(x)));
+	assert.equal(firmwareImage({ environment: { type: 'qemu', idf: { version: '5.4.1' } } }).image, 'espressif/idf:v5.4.1', 'the idf image');
+	assert.ok(
+		fw({ type: 'none', qemu: { target: 'esp32h2' } }).some((x) => /environment\.qemu\.target/.test(x)),
+		'checked when not in use',
+	);
+
+	assert.deepEqual(fw({ type: 'wokwi', idf: { version: 'v5.4.1' } }), [], 'the shipped wokwi defaults are valid');
+	assert.equal(firmwareToolchain({ environment: { type: 'wokwi' } }), 'idf');
+	assert.equal(firmwareToolchain({ environment: { type: 'qemu' } }), 'idf');
+	const pio = {
+		type: 'wokwi',
+		pio: { image: 'example/platformio:6.1.16' },
+		wokwi: { toolchain: 'pio', cliVersion: 'v0.29.1', projectDir: 'firmware/cyd', monthlyMinutes: 500 },
+	};
+	assert.deepEqual(fw(pio), []);
+	assert.equal(firmwareImage({ environment: pio }).image, 'example/platformio:6.1.16');
+	assert.ok(
+		fw({ ...pio, pio: { image: null } }).some((x) => /environment\.pio\.image must name/.test(x)),
+		'pio needs its image',
+	);
+	assert.ok(fw({ ...pio, wokwi: { toolchain: 'arduino' } }).some((x) => /environment\.wokwi\.toolchain must be idf or pio/.test(x)));
+	for (const cliVersion of ['latest', 'main', '0.29', null])
+		assert.ok(
+			fw({ type: 'wokwi', idf: { version: 'v5.4.1' }, wokwi: { cliVersion } }).some((x) => /environment\.wokwi\.cliVersion must be/.test(x)),
+			String(cliVersion),
+		);
+	for (const projectDir of ['/abs', '../up', 'a/../../b', ''])
+		assert.ok(
+			fw({ type: 'wokwi', idf: { version: 'v5.4.1' }, wokwi: { cliVersion: '0.29.1', projectDir } }).some((x) =>
+				/environment\.wokwi\.projectDir must be/.test(x),
+			),
+			projectDir,
+		);
+	for (const monthlyMinutes of [-1, 1.5, '50'])
+		assert.ok(
+			fw({ type: 'none', wokwi: { monthlyMinutes } }).some((x) => /environment\.wokwi\.monthlyMinutes must be/.test(x)),
+			String(monthlyMinutes),
+		);
+	// the setup steps run in fw for these too
+	assert.ok(
+		fw({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target: 'esp32' }, setup: [42] }).some((x) =>
+			/environment\.setup must be a list/.test(x),
+		),
+	);
 });
 
 test('config.mjs firmware-image prints the pinned image, or the reason there is none', () => {
@@ -1554,6 +1629,7 @@ test('models.builderContextWindow ships as 400000 and takes null or a token coun
 
 test('sandbox.presets takes only known preset names', () => {
 	assert.deepEqual(validate(merge(load(), { sandbox: { presets: ['esp'] } })), []);
+	assert.deepEqual(validate(merge(load(), { sandbox: { presets: ['esp', 'wokwi'] } })), []);
 	assert.ok(validate(merge(load(), { sandbox: { presets: ['espressif-typo'] } })).some((x) => /sandbox\.presets/.test(x)));
 	assert.ok(validate(merge(load(), { sandbox: { presets: 'esp' } })).some((x) => /sandbox\.presets/.test(x)));
 });

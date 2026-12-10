@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { SANDBOX_PRESETS, get, layers, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { takeoverOn } from './takeover.mjs';
-import { allowRules, catalog, claudeListing, desired, externalServers, mainCheckout, readProject } from './mcp.mjs';
+import { allowRules, catalog, claudeListing, desired, externalServers, inPasses, mainCheckout, readProject } from './mcp.mjs';
 import { desiredPlugins, pluginCatalog } from './plugins.mjs';
 import { accountVars } from './qa-accounts.mjs';
 import { writableWorktreeFolders } from './worktree.mjs';
@@ -78,6 +78,8 @@ export function accountScriptExclusions(dir = SCRIPTS) {
 	}
 	const out = [];
 	for (const d of dirs) for (const s of ['qa-env.sh', 'e2e-env.sh']) out.push(`bash ${d}/${s} *`, `bash "${d}/${s}" *`);
+	// the Wokwi runner reads the token from the state folder's .env.local and appends to the minutes ledger there
+	for (const d of dirs) out.push(`node ${d}/wokwi-run.mjs *`, `node "${d}/wokwi-run.mjs" *`);
 	return out;
 }
 
@@ -130,7 +132,9 @@ export function build({
 			(out.extraKnownMarketplaces ??= {})[market] = { source: { source: m.source, repo: m.repo } };
 	}
 	const domains = new Set(out.sandbox?.network?.allowedDomains ?? []);
-	const wanted = want.map((w) => w.id);
+	// a server for a person's own sessions only (catalog `passes: false`) gets neither hosts nor tools in a pass
+	const wanted = want.map((w) => w.id).filter((id) => inPasses(id, cat));
+	external = external.filter((id) => inPasses(id, cat));
 	for (const id of new Set([...wanted, ...Object.keys(readProject(mcpFile).mcpServers ?? {}), ...external]))
 		for (const d of cat[id]?.domains ?? []) domains.add(d);
 	const source = get('tasks.source', { config: cfg });
@@ -172,7 +176,7 @@ export function build({
 	out.sandbox.credentials = {
 		...out.sandbox.credentials,
 		files: [...(out.sandbox.credentials?.files ?? []), ...secrets.map((p) => ({ path: p, mode: 'deny' }))],
-		envVars: [...(out.sandbox.credentials?.envVars ?? []), ...names.map((name) => ({ name, mode: 'deny' }))],
+		envVars: [...(out.sandbox.credentials?.envVars ?? []), ...[...names, 'WOKWI_CLI_TOKEN'].map((name) => ({ name, mode: 'deny' }))],
 	};
 	// and the session treats them as its own working directories, so a command that writes there is not a prompt (a pass has no one
 	// to answer one: it would be refused)

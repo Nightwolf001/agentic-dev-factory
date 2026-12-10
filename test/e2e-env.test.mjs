@@ -1504,7 +1504,17 @@ esac
 
 // A firmware stack (environment.type idf or pio) on a fake docker that keeps a little state: whether the image is on this machine
 // (`image inspect`, made true by `pull`), and whether fw runs (`up -d`, undone by `down`). The toolchain answers with `version`.
-function firmware(environment, { hasImage = true, version = 'ESP-IDF v5.4.1', pullFails = false } = {}) {
+function firmware(
+	environment,
+	{
+		hasImage = true,
+		version = 'ESP-IDF v5.4.1',
+		pullFails = false,
+		qemuInImage = false,
+		installFails = false,
+		wokwiCli = 'Wokwi CLI v0.29.1 (1a2b3c)',
+	} = {},
+) {
 	const f = fixture({ environment });
 	const flag = (name) => path.join(f.base, name);
 	if (hasImage) fs.writeFileSync(flag('image'), '');
@@ -1521,11 +1531,16 @@ case "$*" in
   *"ps -a --format json"*) [ -f "${flag('running')}" ] && echo '{"Service":"fw","State":"running"}'; exit 0 ;;
   *"exec -T fw /opt/esp/entrypoint.sh idf.py --version"*) echo "Setting IDF_PATH... Done!"; echo ${JSON.stringify(version)} ;;
   *"exec -T fw pio --version"*) echo "PlatformIO Core, version 6.1.16" ;;
+  *"exec -T fw /opt/esp/entrypoint.sh bash -c "*"idf_tools.py"*) ${installFails ? 'echo "download failed" >&2; exit 1' : `touch "${flag('qemu')}"`} ;;
+  *"exec -T fw /opt/esp/entrypoint.sh qemu-system-"*" --version"*) [ -f "${flag('qemu')}" ] || exit 127; echo "QEMU emulator version 9.0.0 (esp_develop_9.0.0_20240606)" ;;
+  *"exec -T -u 0 fw sh -c "*"wokwi-cli-linuxstatic"*) ${installFails ? 'echo "could not download" >&2; exit 1' : `touch "${flag('wokwi')}"`} ;;
+  *"exec -T fw wokwi-cli --version"*) [ -f "${flag('wokwi')}" ] || exit 127; echo ${JSON.stringify(wokwiCli)} ;;
   *) exit 1 ;;
 esac
 `,
 		{ mode: 0o755 },
 	);
+	if (qemuInImage) fs.writeFileSync(flag('qemu'), '');
 	return f;
 }
 const envJson = (f) => JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env.json'), 'utf8'));
@@ -1638,4 +1653,92 @@ test('pio: up runs the configured image as fw, verify asks pio --version, and --
 	const d = dev.run('up', '--key', 'FW-10', '--device');
 	assert.equal(d.status, 1);
 	assert.match(d.stderr, /has no device lane/);
+});
+
+test('qemu: up runs the idf image, installs the QEMU of the target into fw, and verify checks it answers', () => {
+	const f = firmware({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target: 'esp32s3' } });
+	const r = f.run('up', '--key', 'FW-11');
+	assert.equal(r.status, 0, r.stderr);
+	const yml = fs.readFileSync(fwFile(f), 'utf8');
+	assert.match(yml, /image: "espressif\/idf:v5\.4\.1"/, 'the same pinned idf image');
+	assert.match(yml, /IDF_GIT_SAFE_DIR/);
+	const log = f.log();
+	// installed in the container, through the image's own idf_tools.py, after the container is up and before verify
+	assert.match(log, /exec -T fw \/opt\/esp\/entrypoint\.sh bash -c .*idf_tools\.py.* qemu xtensa/);
+	assert.ok(log.indexOf(' up -d') < log.indexOf('idf_tools.py'), 'installed in the running container');
+	assert.match(log, /exec -T fw \/opt\/esp\/entrypoint\.sh qemu-system-xtensa --version/);
+	const env = envJson(f);
+	assert.equal(env.type, 'qemu');
+	assert.equal(env.toolchain, 'idf');
+	assert.equal(env.qemuTarget, 'esp32s3');
+	assert.match(env.exec, / exec -T fw \/opt\/esp\/entrypoint\.sh$/);
+	assert.equal(f.run('verify').status, 0);
+	// the QEMU gone from fw (a container started again without it) fails verify, naming the target
+	fs.rmSync(path.join(f.base, 'qemu'));
+	const v = f.run('verify');
+	assert.equal(v.status, 1);
+	assert.match(v.stderr, /qemu-system-xtensa --version failed in fw .*environment\.qemu\.target esp32s3/);
+	assert.equal(f.run('down').status, 0);
+	assert.match(f.log(), /-p df-fw-11 down -v --remove-orphans/);
+	assert.ok(!fs.existsSync(fwFile(f)));
+	assert.ok(!fs.existsSync(path.join(f.state, 'live/df-fw-11')));
+
+	// the C3 is RISC-V
+	const c3 = firmware({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target: 'esp32c3' } }, { qemuInImage: true });
+	assert.equal(c3.run('up', '--key', 'FW-12').status, 0);
+	assert.match(c3.log(), /idf_tools\.py.* qemu riscv32/);
+	assert.match(c3.log(), /qemu-system-riscv32 --version/);
+
+	// a failed install is recorded as its own step and the stack is taken down
+	const bad = firmware({ type: 'qemu', idf: { version: 'v5.4.1' }, qemu: { target: 'esp32' } }, { installFails: true });
+	const b = bad.run('up', '--key', 'FW-13');
+	assert.equal(b.status, 1);
+	assert.match(b.stderr, /qemu install failed/);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(bad.worktree, '.dev-factory/env-failure.json'), 'utf8')).step, 'qemu install');
+	assert.match(bad.log(), / down -v/);
+
+	const none = firmware({ type: 'qemu', idf: { version: 'v5.4.1' } });
+	const n = none.run('up', '--key', 'FW-14');
+	assert.equal(n.status, 1, 'no target, no start');
+});
+
+test('wokwi: up installs the pinned wokwi-cli into fw as root, keeps the token out of the stack, and verify checks the CLI and the token', () => {
+	const f = firmware({ type: 'wokwi', idf: { version: 'v5.4.1' }, wokwi: { cliVersion: '0.29.1' } });
+	const token = 'wok_' + 'x'.repeat(40);
+	fs.writeFileSync(path.join(f.state, '.env.local'), `WOKWI_CLI_TOKEN=${token}\n`);
+	const r = f.run('up', '--key', 'FW-15');
+	assert.equal(r.status, 0, r.stderr);
+	const log = f.log();
+	assert.match(log, /exec -T -u 0 fw sh -c .*releases\/download\/v\$v\/wokwi-cli-linuxstatic-\$a/s);
+	assert.match(log, / wokwi 0\.29\.1$/m, 'the pinned release is the argument');
+	assert.match(log, /exec -T fw wokwi-cli --version/);
+	const yml = fs.readFileSync(fwFile(f), 'utf8');
+	assert.doesNotMatch(yml, /WOKWI/, 'the token is never in the compose file');
+	assert.ok(!log.includes(token) && !r.stderr.includes(token), 'nor on any command line or in the output');
+	assert.ok(!fs.readFileSync(path.join(f.worktree, '.dev-factory/env.json'), 'utf8').includes(token));
+	assert.equal(envJson(f).wokwiCli, '0.29.1');
+	assert.equal(f.run('verify').status, 0);
+
+	// no token: verify says so, by name only
+	fs.rmSync(path.join(f.state, '.env.local'));
+	const v = f.run('verify');
+	assert.equal(v.status, 1);
+	assert.match(v.stderr, /WOKWI_CLI_TOKEN is not set: store it with dev-factory settings set secret:WOKWI_CLI_TOKEN/);
+	assert.equal(f.run('down').status, 0);
+	assert.ok(!fs.existsSync(fwFile(f)));
+
+	// another release in fw than the pin
+	const old = firmware({ type: 'wokwi', idf: { version: 'v5.4.1' }, wokwi: { cliVersion: '0.29.1' } }, { wokwiCli: 'Wokwi CLI v0.26.0 (ffff)' });
+	fs.writeFileSync(path.join(old.state, '.env.local'), `WOKWI_CLI_TOKEN=${token}\n`);
+	const o = old.run('up', '--key', 'FW-16');
+	assert.equal(o.status, 1);
+	assert.match(o.stderr, /wokwi-cli in fw is not 0\.29\.1/);
+
+	// a pio toolchain: the pio image, no idf entrypoint
+	const pio = firmware({ type: 'wokwi', pio: { image: 'example/platformio:6.1.16' }, wokwi: { toolchain: 'pio', cliVersion: '0.29.1' } });
+	fs.writeFileSync(path.join(pio.state, '.env.local'), `WOKWI_CLI_TOKEN=${token}\n`);
+	assert.equal(pio.run('up', '--key', 'FW-17').status, 0);
+	assert.match(fs.readFileSync(fwFile(pio), 'utf8'), /image: "example\/platformio:6\.1\.16"/);
+	assert.match(envJson(pio).exec, / exec -T fw$/);
+	assert.match(pio.log(), /exec -T fw pio --version/);
 });

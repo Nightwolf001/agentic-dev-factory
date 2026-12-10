@@ -7,6 +7,11 @@
 #                  fw, running the pinned toolchain image (`config.mjs firmware-image`) with the worktree mounted at /project.
 #                  Builds and host tests run there, so they never depend on a tool install or export script on this machine.
 #                  Nothing is built and no port is published; verify also checks the toolchain answers (idf: the pinned version)
+#   type qemu      the idf container, plus Espressif's QEMU for environment.qemu.target (installed into the container by up with
+#                  idf_tools.py when the image lacks it, never under this machine's ~/.espressif); verify checks it answers
+#   type wokwi     the idf (or environment.wokwi.toolchain pio) container, plus wokwi-cli at environment.wokwi.cliVersion (downloaded
+#                  into the container by up). The token stays out of the container: scripts/wokwi-run.mjs passes it to the one
+#                  run it starts and logs that run's minutes; verify checks the CLI answers and that the token is there to pass
 #
 #   e2e-env.sh up     [--worktree DIR] --key KEY [--ports canonical|direct|none] [--device]   start and verify
 #   e2e-env.sh verify [--worktree DIR]                        re-check the environment contract
@@ -60,7 +65,10 @@ fi
 cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }
 ENV_TYPE="$(cfg type)"; ENV_TYPE="${ENV_TYPE:-none}"
 # a firmware toolchain environment: its one service is always fw, and it serves nothing a ping could reach
-FW=""; case "$ENV_TYPE" in idf|pio) FW="$ENV_TYPE" ;; esac
+FW=""; case "$ENV_TYPE" in idf|pio|qemu|wokwi) FW="$ENV_TYPE" ;; esac
+# what it builds with: idf or pio (qemu is ESP-IDF's own support, so idf; wokwi is environment.wokwi.toolchain, idf by default)
+FW_TOOL=""
+case "$FW" in idf|qemu) FW_TOOL=idf ;; pio) FW_TOOL=pio ;; wokwi) FW_TOOL="$(cfg wokwi.toolchain)"; FW_TOOL="${FW_TOOL:-idf}" ;; esac
 COMPOSE_REL="$(cfg composeFile)"; COMPOSE_REL="${COMPOSE_REL:-.devcontainer/docker-compose.yml}"
 SERVICE="$(cfg service)"; SERVICE="${SERVICE:-app}"
 [ -n "$FW" ] && SERVICE=fw
@@ -254,7 +262,7 @@ write_fw_compose() {
     echo "      - type: bind"
     echo "        source: \"$wt\""
     echo "        target: /project"
-    if [ "$FW" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
+    if [ "$FW_TOOL" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
     echo "    labels:"
     echo "      dev-factory: \"1\""
     echo "      dev-factory.owner: \"$owner\""
@@ -263,7 +271,41 @@ write_fw_compose() {
   rm -f "$OVERRIDE"
 }
 # what a command inside fw runs through: the idf image's entrypoint, which sources export.sh; nothing for pio
-FW_ENTRY=""; [ "$FW" = idf ] && FW_ENTRY=/opt/esp/entrypoint.sh
+FW_ENTRY=""; [ "$FW_TOOL" = idf ] && FW_ENTRY=/opt/esp/entrypoint.sh
+
+# The QEMU a qemu environment runs: the C3 is a RISC-V core, the other chips Espressif's QEMU emulates are Xtensa (config.mjs
+# QEMU_TARGETS; validate refuses any other target)
+QEMU_TARGET=""; QEMU_ARCH=""
+if [ "$FW" = qemu ]; then
+  QEMU_TARGET="$(cfg qemu.target)"
+  case "$QEMU_TARGET" in esp32c3) QEMU_ARCH=riscv32 ;; *) QEMU_ARCH=xtensa ;; esac
+fi
+WOKWI_CLI_VERSION=""; [ "$FW" = wokwi ] && { WOKWI_CLI_VERSION="$(cfg wokwi.cliVersion)"; WOKWI_CLI_VERSION="${WOKWI_CLI_VERSION#v}"; }
+
+# The emulator or simulator added to the toolchain container, once per start (the container's own filesystem: down removes it, and
+# nothing lands in this machine's ~/.espressif or ~/.wokwi). qemu: idf_tools.py installs qemu-<arch> into the image's IDF_TOOLS_PATH
+# when the image does not have it already (export.sh puts it on PATH for every later command). wokwi: the static linux build of
+# wokwi-cli at the pinned release, from its GitHub releases, into /usr/local/bin (as root, so any environment.user can run it).
+QEMU_INSTALL_SH='command -v "qemu-system-$1" >/dev/null 2>&1 && exit 0; python3 "$IDF_PATH/tools/idf_tools.py" --non-interactive install "qemu-$1"'
+WOKWI_INSTALL_SH='v="$1"; wokwi-cli --version 2>/dev/null | grep -qF "$v" && exit 0
+case "$(uname -m)" in x86_64|amd64) a=x64 ;; aarch64|arm64) a=arm64 ;; *) echo "wokwi-cli has no linux build for $(uname -m)" >&2; exit 1 ;; esac
+u="https://github.com/wokwi/wokwi-cli/releases/download/v$v/wokwi-cli-linuxstatic-$a"
+if command -v curl >/dev/null 2>&1; then curl -fsSL -o /usr/local/bin/wokwi-cli "$u"; else wget -q -O /usr/local/bin/wokwi-cli "$u"; fi || { echo "could not download $u" >&2; exit 1; }
+chmod 755 /usr/local/bin/wokwi-cli'
+fw_install() { # fw_install PROJECT: 0 when the emulator or simulator is there; STEP, FAIL_CODE and FAIL_TAIL say why otherwise
+  local project="$1" rc out="$RUN_DIR/fw-install.out"
+  case "$FW" in
+    qemu)
+      STEP="qemu install"; log "installing qemu-$QEMU_ARCH in fw when the image lacks it"
+      compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" bash -c "$QEMU_INSTALL_SH" qemu "$QEMU_ARCH" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
+    wokwi)
+      STEP="wokwi-cli install"; log "installing wokwi-cli $WOKWI_CLI_VERSION in fw"
+      compose "$project" exec -T -u 0 fw sh -c "$WOKWI_INSTALL_SH" wokwi "$WOKWI_CLI_VERSION" </dev/null 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}" ;;
+    *) return 0 ;;
+  esac
+  [ "$rc" = 0 ] && return 0
+  FAIL_CODE="$rc"; FAIL_TAIL="$out"; return 1
+}
 
 live_projects() { # one per line: projects with a live owner file whose pid is alive
   [ -d "$STATE_DIR/live" ] || return 0
@@ -424,7 +466,7 @@ do_verify_remote() {
 # `pio --version` answers. Read again on every verify: the image is the settings', not what env.json says.
 fw_check() {
   local project="$1" out rc want got
-  if [ "$FW" = idf ]; then
+  if [ "$FW_TOOL" = idf ]; then
     out="$(compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" idf.py --version </dev/null 2>&1)"; rc=$?
     want="$(cfg idf.version)"; want="${want#v}"
     got="$(printf '%s\n' "$out" | sed -n 's/.*ESP-IDF v\{0,1\}\([0-9][0-9A-Za-z.+-]*\).*/\1/p' | tail -n 1)"
@@ -438,6 +480,17 @@ fw_check() {
   else
     out="$(compose "$project" "${EXEC_ARGS[@]}" pio --version </dev/null 2>&1)"; rc=$?
     [ "$rc" = 0 ] || echo "pio --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+  fi
+  if [ "$FW" = qemu ]; then
+    out="$(compose "$project" "${EXEC_ARGS[@]}" "$FW_ENTRY" "qemu-system-$QEMU_ARCH" --version </dev/null 2>&1)"; rc=$?
+    [ "$rc" = 0 ] || echo "qemu-system-$QEMU_ARCH --version failed in fw ($(exit_meaning "$rc")), so environment.qemu.target $QEMU_TARGET cannot run: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200) (an image without QEMU's libraries needs them added by an environment.setup step run as root)"
+  fi
+  if [ "$FW" = wokwi ]; then
+    out="$(compose "$project" "${EXEC_ARGS[@]}" wokwi-cli --version </dev/null 2>&1)"; rc=$?
+    if [ "$rc" != 0 ]; then echo "wokwi-cli --version failed in fw ($(exit_meaning "$rc")): $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+    elif ! printf '%s\n' "$out" | grep -qF "$WOKWI_CLI_VERSION"; then echo "wokwi-cli in fw is not $WOKWI_CLI_VERSION, the release environment.wokwi.cliVersion pins: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"; fi
+    # the token's presence only, never its value: wokwi-run.mjs passes it to each run and the run fails without it
+    node "$SELF_DIR/wokwi-run.mjs" token --worktree "$WORKTREE" >/dev/null 2>&1 || echo "WOKWI_CLI_TOKEN is not set: store it with dev-factory settings set secret:WOKWI_CLI_TOKEN (a Wokwi CI token, from the Wokwi CI dashboard)"
   fi
   return 0
 }
@@ -643,6 +696,9 @@ do_up() {
   [ "$ENV_TYPE" = none ] && { do_up_none; return 0; }
   if [ -n "$FW" ]; then
     FW_IMAGE="$(node "$SELF_DIR/config.mjs" firmware-image 2>&1)" || die "${FW_IMAGE#config: }"
+    # what the emulator or simulator needs before anything starts (config.mjs validate says the same)
+    case "$FW:$QEMU_TARGET" in qemu:esp32|qemu:esp32s3|qemu:esp32c3|idf:*|pio:*|wokwi:*) ;; *) die "environment.qemu.target must be esp32, esp32s3 or esp32c3 (the chips Espressif's QEMU emulates)" ;; esac
+    if [ "$FW" = wokwi ] && ! printf '%s' "$WOKWI_CLI_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then die "environment.wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest)"; fi
   else
     [ -f "$COMPOSE_FILE" ] || die "missing $COMPOSE_FILE (run from a worktree of the repository)"
   fi
@@ -712,7 +768,8 @@ do_up() {
     write_fw_compose
     # the command a builder runs a build or a host test with, as the skill and the guard's refusal name it
     write_env project="$project" key="$KEY" worktree="$WORKTREE" composeFile="$COMPOSE_FILE" override="" \
-      mode="$(want_mode)" ports="$PORTS" webBaseUrl="" type="$FW" image="$FW_IMAGE" service=fw \
+      mode="$(want_mode)" ports="$PORTS" webBaseUrl="" type="$FW" toolchain="$FW_TOOL" image="$FW_IMAGE" service=fw \
+      ${QEMU_TARGET:+qemuTarget="$QEMU_TARGET"} ${WOKWI_CLI_VERSION:+wokwiCli="$WOKWI_CLI_VERSION"} \
       exec="docker compose -f $(printf '%q' "$COMPOSE_FILE") -p $project exec -T${SERVICE_USER:+ -u $(printf '%q' "$SERVICE_USER")} fw${FW_ENTRY:+ $FW_ENTRY}"
   else
     write_override "$direct"
@@ -746,6 +803,9 @@ do_up() {
   STEP=up
   compose "$project" up -d 2>&1 | tee "$out" >&2; rc="${PIPESTATUS[0]}"
   [ "$rc" = 0 ] || { FAIL_CODE="$rc"; FAIL_TAIL="$out"; die "compose up failed ($(exit_meaning "$rc"))"; }
+  if [ -n "$FW" ]; then
+    fw_install "$project" || die "$STEP failed ($(exit_meaning "$FAIL_CODE")): see the lines above"
+  fi
   STEP=setup
   run_setup "$project" || die "setup $SETUP_FAILED"
   FAIL_CODE=""; FAIL_TAIL=""

@@ -7,6 +7,10 @@
 		"apple-design-skill": {
 			"source": "github",
 			"repo": "dickwu/apple-design-skill"
+		},
+		"wokwi-skills": {
+			"source": "github",
+			"repo": "wokwi/skills"
 		}
 	},
 	"plugins": [
@@ -41,6 +45,13 @@
 			"defaultScope": "user",
 			"installByDefault": false,
 			"why": "a design ticket's screens checked against Apple's Human Interface Guidelines before QA"
+		},
+		{
+			"id": "wokwi@wokwi-skills",
+			"required": false,
+			"defaultScope": "user",
+			"installByDefault": false,
+			"why": "firmware skills for the Wokwi simulator (verify an ESP-IDF build, debug a panic, find memory leaks, test an LVGL screen), named in repoSkills by a firmware project"
 		}
 	],
 	"disabled": [

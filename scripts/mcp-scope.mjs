@@ -26,6 +26,12 @@ import { machineDir, parseEnvText } from './state-env.mjs';
 const CATALOG = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp', 'catalog.json');
 
 export const catalog = () => JSON.parse(fs.readFileSync(CATALOG, 'utf8')).servers;
+// A server flagged `"passes": false` is for a person's own sessions only and a scheduled pass never starts it, opens its hosts or
+// allows its tools: the firmware servers drive a board or a paid simulator from the host (flash, monitor, Wokwi minutes), outside
+// the toolchain container and outside the shell guard that limits those to the flasher and the Wokwi runner.
+export const inPasses = (id, cat = catalog()) => cat[id]?.passes !== false;
+// The secrets the factory itself reads, not a server: each with its purpose and the settings that make it needed ({path: value}).
+export const secretCatalog = () => JSON.parse(fs.readFileSync(CATALOG, 'utf8')).secrets ?? {};
 
 export function readProject(file) {
 	return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { mcpServers: {} };
@@ -505,6 +511,7 @@ export function writePassConfig({
 	const claudeEnv = { ...process.env, ...env };
 	const standsIn = (id) => canStandIn(id, findServer(id, entries), { cat, env, claudeEnv, repo: root });
 	for (const { id } of want) {
+		if (!inPasses(id, cat)) continue;
 		if (!mine.has(id) && !legacy.includes(id) && findServer(id, entries) && !standsIn(id)) {
 			external.push(id);
 			continue;
@@ -536,7 +543,9 @@ export function writePassConfig({
 
 // Every variable the wanted servers read, plus the one an unattended run needs. A variable counts as set when the environment
 // or the state folder's .env.local (read as text, never run) holds a value. No value is returned.
-export function secretsReport({ want, cat = catalog(), env = process.env } = {}) {
+// `config` (the settings in effect) adds the secrets of secretCatalog whose neededWhen it matches, such as WOKWI_CLI_TOKEN for a wokwi
+// environment.
+export function secretsReport({ want, cat = catalog(), env = process.env, config = null, own = secretCatalog() } = {}) {
 	let stored = new Map();
 	try {
 		stored = parseEnvText(fs.readFileSync(path.join(machineDir(env), '.env.local'), 'utf8'));
@@ -551,6 +560,10 @@ export function secretsReport({ want, cat = catalog(), env = process.env } = {})
 		rows.set(name, row);
 	};
 	for (const { id } of want) for (const name of cat[id]?.secrets ?? []) note(name, id, cat[id].secretsOptional === true);
+	const dig = (o, p) => p.split('.').reduce((v, k) => (v == null ? undefined : v[k]), o);
+	if (config)
+		for (const [name, s] of Object.entries(own))
+			if (Object.entries(s.neededWhen ?? {}).every(([p, v]) => dig(config, p) === v)) note(name, s.neededBy ?? 'the settings', false);
 	note('CLAUDE_CODE_OAUTH_TOKEN', 'unattended runs', true);
 	return [...rows.values()];
 }

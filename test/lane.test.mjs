@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { load } from '../scripts/config.mjs';
-import { classifyLane } from '../scripts/lane.mjs';
+import { LANE_ORDER, classifyLane, firmwareNamesIn } from '../scripts/lane.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'lane.mjs');
 const shipped = load();
@@ -24,7 +24,7 @@ test('the shipped lane mode is hints', () => {
 test('no appDir is always web', () => {
 	for (const cfg of [shipped, cfgWith({ lane: 'classify' })]) {
 		const r = classifyLane({ text: 'Fix the mobile app login', labels: ['iOS'], cases: [maestro], files: ['apps/mobile/a.tsx'], cfg });
-		assert.deepEqual(r, { lane: 'web', reason: 'no mobile.appDir' });
+		assert.deepEqual(r, { lane: 'web', reason: 'no mobile.appDir', lanes: ['web'] });
 	}
 });
 
@@ -161,4 +161,145 @@ test('a path the text names decides only device; otherwise the hints decide', ()
 	assert.match(d.reason, /the paths the text names are all under apps\/mobile/);
 	// the branch's own files still decide web
 	assert.equal(classifyLane({ text: 'The iOS app', files: ['web/a.ts'], cfg: classify }).lane, 'web');
+});
+
+// ---- the sim lane: firmware ----
+const fwCase = { name: 'boot.fw.md', text: 'pytest test_apps/boot\nurl: not a browser\n## Expect\n- ready\n' };
+
+test('a firmware-only diff is sim, whatever the mode and with or without appDir', () => {
+	for (const cfg of [shipped, hints, classify]) {
+		const r = classifyLane({ text: 'Fix the boot loop', files: ['firmware/main/app.c', 'firmware/main/CMakeLists.txt'], cfg });
+		assert.deepEqual(r.lanes, ['sim']);
+		assert.equal(r.lane, 'sim');
+		assert.match(r.reason, /touched files include firmware \(firmware\/main\/app\.c, firmware\/main\/CMakeLists\.txt\)/);
+	}
+});
+
+test('sdkconfig-only and platformio.ini-only diffs are sim, at the root or in a folder', () => {
+	for (const files of [['sdkconfig'], ['sdkconfig.defaults'], ['boards/s3/sdkconfig.defaults.esp32s3'], ['platformio.ini'], ['fw/platformio.ini']])
+		assert.deepEqual(classifyLane({ text: 'x', files, cfg: classify }).lanes, ['sim'], files.join());
+	assert.deepEqual(classifyLane({ text: 'x', files: ['partitions.csv'], cfg: shipped }).lanes, ['sim']);
+});
+
+test('web-only and mobile-only diffs keep their lane and name it alone in lanes', () => {
+	assert.deepEqual(classifyLane({ text: 'x', files: ['web/src/a.tsx'], cfg: classify }), {
+		lane: 'web',
+		reason: 'no touched file is under apps/mobile (web/src/a.tsx)',
+		lanes: ['web'],
+	});
+	const d = classifyLane({ text: 'x', files: ['apps/mobile/src/a.tsx'], cfg: classify });
+	assert.equal(d.lane, 'device');
+	assert.deepEqual(d.lanes, ['device']);
+	assert.deepEqual(classifyLane({ text: 'x', files: ['web/src/a.tsx'], cfg: shipped }).lanes, ['web']);
+});
+
+test('firmware plus a web page is sim first, then web', () => {
+	for (const cfg of [shipped, classify]) {
+		const r = classifyLane({
+			text: 'Show the firmware version on the status page',
+			files: ['firmware/main/version.c', 'web/src/Status.tsx'],
+			cfg,
+		});
+		assert.equal(r.lane, 'sim');
+		assert.deepEqual(r.lanes, ['sim', 'web']);
+		assert.match(r.reason, /firmware \(firmware\/main\/version\.c\); also web: /);
+	}
+});
+
+test('firmware plus the mobile app is sim then device; in hints mode the device walk still needs its hint', () => {
+	const r = classifyLane({ text: 'Pair over BLE', files: ['firmware/main/ble.c', 'apps/mobile/src/Pair.tsx'], cfg: classify });
+	assert.equal(r.lane, 'sim');
+	assert.deepEqual(r.lanes, ['sim', 'device']);
+	assert.match(r.reason, /also device: the touched files are all under apps\/mobile/);
+	assert.deepEqual(classifyLane({ text: 'Pair the mobile app over BLE', files: ['firmware/main/ble.c', 'apps/mobile/a.tsx'], cfg: hints }).lanes, [
+		'sim',
+		'device',
+	]);
+	assert.deepEqual(classifyLane({ text: 'Pair over BLE', files: ['firmware/main/ble.c', 'apps/mobile/a.tsx'], cfg: hints }).lanes, ['sim', 'web']);
+	// the order is fixed whatever order the walks were found in
+	assert.deepEqual(LANE_ORDER, ['sim', 'device', 'web']);
+});
+
+test('a firmware README counts as firmware, as qa.mjs counts it; documentation and tests elsewhere add no second walk', () => {
+	const doc = classifyLane({ text: 'Document the pins', files: ['firmware/README.md'], cfg: classify });
+	assert.deepEqual(doc.lanes, ['sim']);
+	assert.match(doc.reason, /firmware\/README\.md/);
+	assert.deepEqual(
+		classifyLane({ text: 'x', files: ['firmware/main/app.c', 'README.md', 'docs/pins.md', 'web/src/a.test.ts'], cfg: classify }).lanes,
+		['sim'],
+	);
+	// a file outside firmware that runs is a second walk
+	assert.deepEqual(classifyLane({ text: 'x', files: ['firmware/main/app.c', 'tools/flash.py'], cfg: shipped }).lanes, ['sim', 'web']);
+});
+
+test('a .fw.md case is sim; with a browser case beside it the task needs both, and a fw case is never read as a browser case', () => {
+	const r = classifyLane({ text: 'x', cases: [fwCase], cfg: classify });
+	assert.deepEqual(r.lanes, ['sim']);
+	assert.match(r.reason, /QA case boot\.fw\.md is a firmware case/);
+	assert.deepEqual(classifyLane({ text: 'x', cases: [fwCase, playwright], cfg: classify }).lanes, ['sim', 'web']);
+	assert.deepEqual(classifyLane({ text: 'x', cases: [fwCase, maestro], cfg: classify }).lanes, ['sim', 'device']);
+});
+
+test('on a fresh run the firmware paths the text names decide sim; the other paths it names can add a walk', () => {
+	assert.deepEqual(classifyLane({ text: 'x', textFiles: ['firmware/main/app.c'], cfg: classify }).lanes, ['sim']);
+	assert.deepEqual(classifyLane({ text: 'x', textFiles: ['firmware/main/app.c', 'apps/mobile/a.tsx'], cfg: classify }).lanes, ['sim', 'device']);
+	assert.deepEqual(classifyLane({ text: 'x', textFiles: ['firmware/main/app.c', 'docs/pins.md'], cfg: classify }).lanes, ['sim']);
+	// the branch's own files win over the text on a resume
+	assert.deepEqual(classifyLane({ text: 'x', files: ['web/a.tsx'], textFiles: ['firmware/main/app.c'], cfg: classify }).lanes, ['web']);
+});
+
+test('an idf or pio environment is always sim and nothing else', () => {
+	for (const type of ['idf', 'pio']) {
+		const cfg = { ...classify, environment: { ...classify.environment, type } };
+		const r = classifyLane({ text: 'The mobile app', files: ['web/src/a.tsx', 'apps/mobile/a.tsx'], cases: [playwright], cfg });
+		assert.deepEqual(r, {
+			lane: 'sim',
+			reason: `environment.type ${type} is a firmware toolchain, the only environment this repository starts`,
+			lanes: ['sim'],
+		});
+	}
+});
+
+test('the firmware globs come from the caller, so a repository profile can replace them', () => {
+	assert.deepEqual(classifyLane({ text: 'x', files: ['fw/src/a.c'], cfg: shipped, firmwareGlobs: ['fw/**'] }).lanes, ['sim']);
+	assert.deepEqual(classifyLane({ text: 'x', files: ['firmware/main/a.c'], cfg: shipped, firmwareGlobs: ['fw/**'] }).lanes, ['web']);
+});
+
+test('firmwareNamesIn finds firmware paths and bare names in a text', () => {
+	assert.deepEqual(firmwareNamesIn('Set it in `sdkconfig.defaults`, then rebuild firmware/main/app.c and platformio.ini.'), [
+		'firmware/main/app.c',
+		'sdkconfig.defaults',
+		'platformio.ini',
+	]);
+	assert.deepEqual(firmwareNamesIn('The web page only'), []);
+});
+
+test("the CLI records lanes, reads the repository's firmwareGlobs and drops firmware names the repository does not have", () => {
+	const w = fs.mkdtempSync(path.join(os.tmpdir(), 'df-lane-fw-'));
+	fs.mkdirSync(path.join(w, '.dev-factory'), { recursive: true });
+	fs.writeFileSync(path.join(w, '.dev-factory', 'run.json'), JSON.stringify({ key: 'FW-1', role: 'builder' }));
+	const text = path.join(w, '.dev-factory', 'task.md');
+	const conf = path.join(w, '.dev-factory', 'config.json');
+	fs.writeFileSync(conf, JSON.stringify({}));
+	const env = { ...process.env, DF_CONFIG: conf };
+	const resolve = (body, ...args) => {
+		fs.writeFileSync(text, body);
+		const r = spawnSync(process.execPath, [SCRIPT, 'resolve', '--worktree', w, '--text-file', text, ...args], { env, encoding: 'utf8' });
+		assert.equal(r.status, 0, r.stderr);
+		return JSON.parse(r.stdout);
+	};
+	assert.deepEqual(resolve('Raise the stack size in sdkconfig.defaults').lanes, ['web'], 'no such file here: a mention in passing');
+	fs.writeFileSync(path.join(w, 'sdkconfig.defaults'), 'CONFIG_X=y\n');
+	const r = resolve('Raise the stack size in sdkconfig.defaults', '--record');
+	assert.deepEqual(r.lanes, ['sim']);
+	const after = JSON.parse(fs.readFileSync(path.join(w, '.dev-factory', 'run.json'), 'utf8'));
+	assert.equal(after.lane, 'sim');
+	assert.deepEqual(after.lanes, ['sim']);
+	assert.match(after.laneReason, /sdkconfig\.defaults/);
+	// a repository profile whose firmwareGlobs name its own folder
+	fs.mkdirSync(path.join(w, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(w, '.devfactory', 'qa.yaml'), 'firmware:\n  runner: pytest-embedded\n  firmwareGlobs:\n    - "device/**"\n');
+	fs.mkdirSync(path.join(w, 'device'));
+	assert.deepEqual(resolve('Fix `device/main/app.c`').lanes, ['sim']);
+	assert.deepEqual(resolve('Raise the stack size in sdkconfig.defaults').lanes, ['web'], 'the repository list replaces the default one');
 });

@@ -148,7 +148,7 @@ test('verify refuses with the reason when the project settings file is not JSON'
 	assert.notEqual(r.status, 0, r.stdout);
 	assert.match(r.stderr, /verify cannot read the settings/);
 	assert.match(r.stderr, /config\.json/);
-	assert.match(r.stderr, /data, infra and security steps cannot be known/);
+	assert.match(r.stderr, /data, infra, security and firmware steps cannot be known/);
 });
 
 test('verify still passes with a valid settings file', () => {
@@ -418,6 +418,89 @@ test('verify passes once the triggered axis is clean', () => {
 	for (const axis of ['spec', 'standards', 'infra']) reviewRecord({ root, axis, head: h, summary: SUMMARY, findings: '[]' });
 	assert.equal(verify({ root, head: h, run, requireReview: true, specialistAxes: AXES_CFG, base: 'origin-develop' }).ok, true);
 	assert.equal(reviewStatus({ root, specialistAxes: AXES_CFG, base: 'origin-develop' }).clean, true);
+});
+
+// ---- the firmware axis ----
+const SHIPPED_AXES = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8')).review.specialistAxes;
+const firmwareFor = (files, specialistAxes = SHIPPED_AXES) =>
+	triggeredAxes({ root: withDiff(files), specialistAxes, base: 'origin-develop' }).includes('firmware');
+
+test('the shipped firmware globs trigger the firmware axis on each config file and on pin headers', () => {
+	for (const f of [
+		'sdkconfig',
+		'sdkconfig.defaults.esp32s3',
+		'firmware/app/sdkconfig.defaults',
+		'partitions.csv',
+		'device/partitions_ota.csv',
+		'main/Kconfig.projbuild',
+		'components/led/Kconfig',
+		'platformio.ini',
+		'main/idf_component.yml',
+		'main/include/pins.h',
+		'src/board_cyd.h',
+		'include/display_pins.h',
+		'components/hal/pinmap_s3.h',
+	])
+		assert.equal(firmwareFor([f]), true, f);
+	assert.deepEqual(triggeredAxes({ root: withDiff(['platformio.ini']), specialistAxes: SHIPPED_AXES, base: 'origin-develop' }), ['firmware']);
+});
+
+test('a C or C++ source under the firmware QA globs triggers it; docs, web files and sources outside them do not', () => {
+	for (const f of ['firmware/main/app_main.c', 'firmware/cyd/src/main.cpp', 'firmware/components/led/include/led.h', 'firmware/sketch/blink.ino'])
+		assert.equal(firmwareFor([f]), true, f);
+	for (const f of [
+		'README.md',
+		'firmware/README.md',
+		'docs/firmware/flashing.md',
+		'firmware/docs/pins.md',
+		'web/src/app.tsx',
+		'src/server.js',
+		'tools/gen/table.c',
+		'native/ios/Bridge.h',
+	])
+		assert.equal(firmwareFor([f]), false, f);
+});
+
+test("the firmware sources follow the repository's own firmwareGlobs", () => {
+	const root = withDiff(['device/main/app_main.c']);
+	assert.deepEqual(triggeredAxes({ root, specialistAxes: SHIPPED_AXES, base: 'origin-develop' }), [], 'not firmware by the shipped globs');
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory', 'qa.yaml'), 'firmware:\n  runner: pytest-embedded\n  firmwareGlobs:\n    - "device/**"\n');
+	assert.deepEqual(triggeredAxes({ root, specialistAxes: SHIPPED_AXES, base: 'origin-develop' }), ['firmware']);
+});
+
+test('review.specialistAxes.firmware replaces the shipped globs, and an empty list turns the axis off', () => {
+	const own = { firmware: ['hw/**/*.h'] };
+	assert.equal(firmwareFor(['hw/s3/io.h'], own), true);
+	assert.equal(firmwareFor(['sdkconfig'], own), false, 'the shipped list is replaced, not added to');
+	assert.equal(firmwareFor(['firmware/main/app_main.c'], own), true, 'sources under firmwareGlobs still count');
+	for (const f of ['sdkconfig', 'firmware/main/app_main.c']) assert.equal(firmwareFor([f], { firmware: [] }), false, f);
+	assert.deepEqual(triggeredAxes({ root: withDiff(['x']), specialistAxes: { firmware: [] }, base: 'no-such-ref' }), []);
+	assert.deepEqual(triggeredAxes({ root: withDiff(['x']), specialistAxes: own, base: 'no-such-ref' }), ['firmware']);
+});
+
+test('a triggered firmware axis is recorded after standards and verify needs it clean', () => {
+	const root = withDiff(['firmware/main/app_main.c']);
+	const run = passedRun(root);
+	const h = head(root);
+	const opts = { root, head: h, run, requireReview: true, specialistAxes: SHIPPED_AXES, base: 'origin-develop' };
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	refused(() => reviewRecord({ root, axis: 'firmware', head: h, summary: SUMMARY, findings: '[]' }), /standards step has not been recorded/);
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	assert.deepEqual(reviewStatus({ root, specialistAxes: SHIPPED_AXES, base: 'origin-develop' }).triggered, ['firmware']);
+	refused(() => verify(opts), /review step firmware is not recorded/);
+	const note = 'xTaskCreate stack of 512 looks like words; ESP-IDF counts bytes, use 4096 and measure the high-water mark';
+	const r = reviewRecord({
+		root,
+		axis: 'firmware',
+		head: h,
+		summary: SUMMARY,
+		findings: JSON.stringify([{ severity: 'High', file: 'firmware/main/app_main.c', line: 1, note }]),
+	});
+	assert.equal(r.axis, 'firmware');
+	refused(() => verify(opts), /firmware has 1 open/);
+	reviewRecord({ root, axis: 'firmware', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(verify(opts).ok, true);
 });
 
 test('verify by key finds the run made at the PR head, never a PR number', () => {

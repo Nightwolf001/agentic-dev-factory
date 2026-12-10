@@ -214,3 +214,65 @@ test('classify and enablesSecurity read the forms they are given', () => {
 	assert.equal(enablesSecurity(null), false);
 	assert.ok(EFUSE_WHY.includes('G8') && FLASH_WHY.includes('lock') && SECURE_WHY.includes('G8'));
 });
+
+test('the fw capture a builder is told to run passes the guard; a real write to run state does not', () => {
+	const fw = { role: 'builder', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const exec = 'docker compose -f /work/fw/.dev-factory/compose.fw.yml -p df-fw-3 exec -T fw /opt/esp/entrypoint.sh';
+	allowed(
+		`${exec} bash -c 'mkdir -p .dev-factory/fw && timeout 600 pytest test/pytest_boot.py --target qemu -s --junitxml=.dev-factory/fw/boot.xml 2>&1 | tee .dev-factory/fw/boot.log; exit \${PIPESTATUS[0]}'`,
+		fw,
+	);
+	allowed(`${exec} idf.py build 2>&1 | tee .dev-factory/fw/build.log`, fw);
+	// the compose file itself, and the protected QA records, stay out of reach
+	denied(`${exec} cat /etc/hosts > /work/fw/.dev-factory/compose.fw.yml`, fw);
+	denied(`${exec} bash -c 'pytest x --target qemu | tee .dev-factory/qa/boot.log'`, fw);
+	denied(`cp x.yml .dev-factory/compose.fw.yml`, fw);
+	denied(`${exec} idf.py flash`, fw, 'flasher');
+});
+
+// The commands the environment skill gives a builder for qemu and wokwi pass the guard; a Wokwi run any other way does not, as only the
+// runner passes the token and logs the minutes it spends, and a QEMU on this machine is not the pinned one.
+test('the documented qemu and wokwi commands pass for the builder; wokwi-cli outside the runner and a host QEMU do not', () => {
+	const fw = { role: 'builder', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const exec = 'docker compose -f /work/fw/.dev-factory/compose.fw.yml -p df-fw-3 exec -T fw /opt/esp/entrypoint.sh';
+	const runner = new URL('../scripts/wokwi-run.mjs', import.meta.url).pathname;
+	allowed(
+		`${exec} bash -c 'mkdir -p .dev-factory/fw && timeout 600 pytest test/pytest_boot.py --embedded-services idf,qemu --target esp32s3 -s --junitxml=.dev-factory/fw/boot.xml 2>&1 | tee .dev-factory/fw/boot.log; exit \${PIPESTATUS[0]}'`,
+		fw,
+	);
+	allowed(
+		`node "${runner}" run --worktree /work/fw -- wokwi-cli --timeout 30000 --expect-text 'app ready' --serial-log-file /project/.dev-factory/fw/boot.log`,
+		fw,
+	);
+	allowed(`node "${runner}" run --worktree /work/fw -- pytest test/pytest_ui.py --embedded-services idf,wokwi`, fw);
+	allowed(`node "${runner}" minutes`, fw);
+	allowed('cat firmware/cyd/wokwi.toml && grep -rn wokwi-cli docs', fw);
+	for (const c of [
+		`${exec} wokwi-cli --timeout 30000`,
+		`docker compose -p df-fw-3 exec -T fw bash -c 'cd firmware && wokwi-cli .'`,
+		`${exec} pytest test/pytest_ui.py --embedded-services idf,wokwi`,
+		`${exec} idf.py wokwi`,
+		'wokwi-cli firmware/cyd',
+		'timeout 60 wokwi-cli .',
+	])
+		denied(c, fw, 'wokwi-run.mjs');
+	denied('qemu-system-xtensa -nographic -machine esp32s3', fw, 'toolchain container');
+	allowed(`${exec} qemu-system-xtensa --version`, fw);
+});
+
+// The firmware review checklist (skills/review/firmware.md) tells the reviewer to read the pinned IDF version and grep the sdkconfig
+// files; both must pass the reviewer's read-only shell, as must recording the axis.
+test('the commands the firmware review checklist gives the reviewer pass its guard', async () => {
+	const { PLUGIN_ROOT } = await import('../scripts/plugin-root.mjs');
+	const reviewer = { role: 'reviewer', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	allowed(`node "${PLUGIN_ROOT}/scripts/config.mjs" get environment.idf.version`, reviewer);
+	allowed('grep -n "CONFIG_SPIRAM\\|CONFIG_ESP_CONSOLE\\|CONFIG_TINYUSB\\|CONFIG_ESP_TASK_WDT" /work/fw/sdkconfig*', reviewer);
+	allowed('cd /work/fw && git diff origin/main...HEAD -- firmware/main/app_main.c', reviewer);
+	allowed(
+		`node "${PLUGIN_ROOT}/bin/qa.mjs" review record --worktree /work/fw --axis firmware --head abc1234 --summary "Checked the watchdog and ISR rules against IDF v5.4.1 on esp32s3" --findings '[]'`,
+		reviewer,
+	);
+	const checklist = fs.readFileSync(new URL('../skills/review/firmware.md', import.meta.url), 'utf8');
+	assert.ok(checklist.includes('scripts/config.mjs" get environment.idf.version'));
+	assert.ok(checklist.includes('grep -n "CONFIG_SPIRAM\\|CONFIG_ESP_CONSOLE\\|CONFIG_TINYUSB\\|CONFIG_ESP_TASK_WDT" <worktree>/sdkconfig*'));
+});
