@@ -135,3 +135,19 @@ test('a Remote-QA line asks for the deployed environment, with an optional accou
 	assert.equal(parseRemoteQa('Remote-QA: $(whoami)'), null);
 	assert.equal(parseRemoteQa(''), null);
 });
+
+test('an Areas line names folders, docs/agents feature docs or new areas, never a file', async () => {
+	const { parseAreas, lintTicket } = await import('../scripts/ticket-lib.mjs');
+	assert.deepEqual(parseAreas('Summary\n\nAreas: clients/web-app/, `docs/agents/payments.md`, new:invoices\n'), [
+		'clients/web-app/',
+		'docs/agents/payments.md',
+		'new:invoices',
+	]);
+	assert.deepEqual(parseAreas('- **Areas:** services/api/'), ['services/api/']);
+	assert.deepEqual(parseAreas('Areas: none'), []);
+	assert.deepEqual(parseAreas('no line here'), []);
+	const body = (areas) => `Summary\n\n## Acceptance criteria\n- the list shows totals\n\nAreas: ${areas}\n`;
+	assert.deepEqual(lintTicket(body('clients/web-app/, docs/agents/payments.md, new:invoices')), []);
+	for (const bad of ['src/app.ts', 'clients/web-app', '../x/', '/abs/', 'docs/other.md'])
+		assert.match(lintTicket(body(bad)).join(), /never a file/, bad);
+});

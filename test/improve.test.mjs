@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { QaError, learningsCheck, promoteCheck } from '../bin/qa.mjs';
-import { entriesFromPrs, learningRequired, lintLearnings, preload, promotionCandidates } from '../scripts/learnings-lib.mjs';
-import { checkPromotion } from '../scripts/promote-lib.mjs';
+import { QaError, learningsCheck, promoteAudit, promoteCheck } from '../bin/qa.mjs';
+import { entriesFromPrs, indexIsStale, learningRequired, lintLearnings, preload, promotionCandidates } from '../scripts/learnings-lib.mjs';
+import { checkPromotion, pathsIn, staleRules } from '../scripts/promote-lib.mjs';
 import * as debugLib from '../scripts/debug-lib.mjs';
 import { append, buildTicketRecord, clusters, indexLearnings, readRuns } from '../scripts/run-record.mjs';
 
@@ -118,19 +118,26 @@ test('preload picks the few learnings whose scope matches the ticket text', () =
 	assert.equal(preload({ entries, ticketText: 'services/api/x', maxChars: 30 }).length, 0);
 });
 
-// A branch that appends one rule to an AGENTS.md, as the promoter leaves it.
-function promotedBranch(rule) {
+// A branch that appends one rule to an AGENTS.md, as the promoter leaves it. extra: more files on the base; change(root) edits the
+// branch instead of appending the rule.
+function promotedBranch(rule, { extra = {}, change } = {}) {
 	const root = tmp();
 	const g = (...a) => execFileSync('git', a, { cwd: root, encoding: 'utf8' }).trim();
 	g('init', '-q', '-b', 'develop');
 	g('config', 'user.email', 't@example.com');
 	g('config', 'user.name', 't');
 	fs.writeFileSync(path.join(root, 'AGENTS.md'), '# App\n\nSome guidance.\n\n## Learned rules\n- Keep fixtures invented (APP-1)\n');
+	for (const [f, text] of Object.entries(extra)) {
+		fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+		fs.writeFileSync(path.join(root, f), text);
+	}
 	g('add', '-A');
 	g('commit', '-qm', 'base');
 	g('checkout', '-qb', 'ai-tooling/promote');
-	fs.appendFileSync(path.join(root, 'AGENTS.md'), `${rule}\n`);
-	g('commit', '-qam', 'promote');
+	if (change) change(root);
+	else fs.appendFileSync(path.join(root, 'AGENTS.md'), `${rule}\n`);
+	g('add', '-A');
+	g('commit', '-qm', 'promote');
 	return root;
 }
 
@@ -159,6 +166,92 @@ test('a promotion may change only the Learned rules section of AGENTS.md files',
 	assert.deepEqual(checkPromotion([{ path: 'clients/mobile/AGENTS.md', before: withSection, after: grown }]), []);
 	const tampered = grown.replace('text\n', 'changed\n');
 	assert.match(checkPromotion([{ path: 'clients/mobile/AGENTS.md', before: withSection, after: tampered }]).join(), /outside/);
+});
+
+test('a promotion never creates a file, and a feature doc must be named by an AGENTS.md', () => {
+	const rule = '- Add a testID to every tappable before writing the e2e flow (APP-1)';
+	const doc = '# Payments\n\nHow payments work.\n';
+	assert.match(
+		checkPromotion([{ path: 'clients/AGENTS.md', before: '', isNew: true, after: `## Learned rules\n${rule}\n` }]).join(),
+		/never creates a file/,
+	);
+	const feature = { path: 'docs/agents/payments.md', before: doc, after: `${doc}\n## Learned rules\n${rule}\n` };
+	assert.match(checkPromotion([feature], { indexText: '# App' }).join(), /no AGENTS\.md names this feature doc/);
+	assert.deepEqual(checkPromotion([feature], { indexText: '- [Payments](docs/agents/payments.md)' }), []);
+	assert.deepEqual(checkPromotion([feature], { indexText: '| payments | agents/payments.md |' }), []);
+	assert.match(checkPromotion([{ path: 'docs/other.md', before: doc, after: doc }]).join(), /only AGENTS\.md files/);
+	const root = promotedBranch('', {
+		change: (r) => {
+			fs.mkdirSync(path.join(r, 'clients'), { recursive: true });
+			fs.writeFileSync(path.join(r, 'clients/AGENTS.md'), `# Clients\n\n## Learned rules\n${rule}\n`);
+		},
+	});
+	assert.throws(() => promoteCheck({ root, base: 'develop' }), /never creates a file/);
+});
+
+test('a repository that keeps task keys out of its docs gets rules without them', () => {
+	const before = '# App\n';
+	const keyed = { path: 'AGENTS.md', before, after: `${before}\n## Learned rules\n- Run the docs check before pushing a docs change (APP-1)\n` };
+	const bare = { path: 'AGENTS.md', before, after: `${before}\n## Learned rules\n- Run the docs check before pushing a docs change\n` };
+	assert.deepEqual(checkPromotion([keyed]), []);
+	assert.match(checkPromotion([bare]).join(), /evidence ticket/);
+	assert.deepEqual(checkPromotion([bare], { keys: false }), []);
+	assert.match(checkPromotion([keyed], { keys: false }).join(), /keeps task keys out/);
+});
+
+test("promote check runs the repository's own docs check and fails with its output", () => {
+	const rule = '- Log in through the password field by its testID (APP-2)';
+	const pkg = (script) => JSON.stringify({ name: 'x', scripts: { 'docs:check': script } });
+	const failing = promotedBranch(rule, { extra: { 'package.json': pkg('echo "AGENTS.md: 151 lines, the budget is 150" && exit 1') } });
+	assert.throws(
+		() => promoteCheck({ root: failing, base: 'develop' }),
+		(e) => e instanceof QaError && /docs check \(npm run --silent docs:check\) failed/.test(e.message) && /budget is 150/.test(e.message),
+	);
+	assert.equal(promoteCheck({ root: failing, base: 'develop', docsCheck: 'off' }).ok, true);
+	const passing = promotedBranch(rule, { extra: { 'package.json': pkg('exit 0') } });
+	assert.equal(promoteCheck({ root: passing, base: 'develop' }).docsCheck, 'npm run --silent docs:check');
+	assert.throws(() => promoteCheck({ root: passing, base: 'develop', docsCheck: 'exit 3' }), /docs check \(exit 3\) failed/);
+	assert.equal(promoteCheck({ root: promotedBranch(rule), base: 'develop' }).docsCheck, null);
+});
+
+test('the audit lists learned rules whose named paths are all gone', () => {
+	assert.deepEqual(pathsIn('- Run `yarn test` in `services/api/` and read `src/auth.ts` or `docs/<area>.md` (APP-1)'), [
+		'services/api',
+		'src/auth.ts',
+	]);
+	const text = (rules) => `# X\n\n## Learned rules\n${rules.join('\n')}\n`;
+	const docs = [
+		{
+			path: 'AGENTS.md',
+			text: text([
+				'- Seed data with `scripts/seed.mjs` first (APP-1)',
+				'- Mock the clock in `old/clock.ts` tests (APP-2)',
+				'- Keep fixtures invented (APP-3)',
+			]),
+		},
+		{
+			path: 'clients/web/AGENTS.md',
+			text: text(['- Wrap routes in `src/router.tsx` (APP-4)', '- Use `src/gone.tsx` or `scripts/seed.mjs` (APP-5)']),
+		},
+	];
+	const have = new Set(['scripts/seed.mjs', 'clients/web/src/router.tsx']);
+	const stale = staleRules(docs, (p) => have.has(p));
+	assert.deepEqual(
+		stale.map((s) => [s.path, s.missing]),
+		[['AGENTS.md', ['old/clock.ts']]],
+	);
+	const root = promotedBranch('- Mock the clock in `old/clock.ts` tests (APP-2)', { extra: { 'scripts/seed.mjs': '' } });
+	const audit = promoteAudit({ root, ref: 'HEAD' });
+	assert.equal(audit.stale.length, 1);
+	assert.match(audit.stale[0].rule, /old\/clock\.ts/);
+	assert.equal(promoteAudit({ root, ref: 'develop' }).stale.length, 0);
+});
+
+test('the learnings index is stale when missing or older than the limit', () => {
+	const now = Date.parse('2026-12-10T12:00:00Z');
+	assert.equal(indexIsStale({ exists: false, now }), true);
+	assert.equal(indexIsStale({ exists: true, mtimeMs: now - 3_600_000, now, hours: 24 }), false);
+	assert.equal(indexIsStale({ exists: true, mtimeMs: now - 25 * 3_600_000, now, hours: 24 }), true);
 });
 
 test('a ticket record summarises the run state', () => {

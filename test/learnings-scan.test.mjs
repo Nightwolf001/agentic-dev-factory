@@ -109,3 +109,58 @@ test('without the candidates verb it prints the usage and exits 3', () => {
 	assert.equal(r.status, 3);
 	assert.match(r.stderr, /usage: learnings-scan\.mjs candidates/);
 });
+
+// Runs `index` with the stand-in gh and a state folder of its own; returns the run and the index lines.
+function index(prs, args, { before } = {}) {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-index-'));
+	const bin = path.join(dir, 'bin');
+	const state = path.join(dir, 'state');
+	fs.mkdirSync(bin);
+	fs.mkdirSync(state);
+	fs.writeFileSync(path.join(dir, 'prs.json'), JSON.stringify(prs));
+	fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\necho called >> "${dir}/calls"\ncat "${dir}/prs.json"\n`, { mode: 0o755 });
+	const file = path.join(state, 'learnings.jsonl');
+	if (before) before(file);
+	try {
+		const run = () =>
+			spawnSync(process.execPath, [script, 'index', ...args], {
+				encoding: 'utf8',
+				env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, DF_STATE_DIR: state },
+			});
+		const r = run();
+		const again = run();
+		const lines = fs.existsSync(file)
+			? fs
+					.readFileSync(file, 'utf8')
+					.split('\n')
+					.filter(Boolean)
+					.map((l) => JSON.parse(l))
+			: [];
+		const calls = fs.existsSync(path.join(dir, 'calls'))
+			? fs.readFileSync(path.join(dir, 'calls'), 'utf8').split('\n').filter(Boolean).length
+			: 0;
+		return { r, again, lines, calls };
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test('index rebuilds a missing learnings index from merged PR bodies, so a cloud run can preload', () => {
+	const { r, again, lines, calls } = index([lesson('AAA-1', '2026-11-11T00:00:00Z')], []);
+	assert.equal(r.status, 0, r.stderr);
+	assert.deepEqual(JSON.parse(r.stdout), { indexed: 1, skipped: 0 });
+	assert.deepEqual(JSON.parse(again.stdout), { indexed: 0, skipped: 1 }, 'a second rebuild repeats nothing');
+	assert.deepEqual(lines, [{ at: '2026-11-11T00:00:00Z', key: 'AAA-1', scope: 'services/api', text: lines[0].text }]);
+	assert.match(lines[0].text, /retry loop/);
+	assert.equal(calls, 2);
+});
+
+test('index --if-older-than skips gh while the index is fresh, and rebuilds when it is missing', () => {
+	const fresh = index([lesson('AAA-1', '2026-11-11T00:00:00Z')], ['--if-older-than', '24'], { before: (f) => fs.writeFileSync(f, '') });
+	assert.deepEqual(JSON.parse(fresh.r.stdout), { fresh: true });
+	assert.equal(fresh.calls, 0);
+	const missing = index([lesson('AAA-1', '2026-11-11T00:00:00Z')], ['--if-older-than', '24']);
+	assert.deepEqual(JSON.parse(missing.r.stdout), { indexed: 1, skipped: 0 });
+	assert.deepEqual(JSON.parse(missing.again.stdout), { fresh: true }, 'the rebuild itself counts as fresh');
+	assert.equal(missing.calls, 1);
+});

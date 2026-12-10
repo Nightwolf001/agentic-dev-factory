@@ -24,5 +24,6 @@ Method:
 Promotion of learnings into `AGENTS.md`:
 
 -   A learning is promoted when it recurred on at least `improvement.minEvidence` different tickets, or a person put `/dev-factory promote` on its PR. Everything else stays in the PR body and the preload index.
--   The target is the closest `AGENTS.md` to the learning's `scope`, in its `## Learned rules` section: one rule line of at most 200 characters ending with its evidence ticket keys, at most `improvement.agentsRuleCap` per section (merge or retire before adding). `factory-promoter` does it and `qa.mjs promote check` proves only that section changed.
+-   The target is the existing file whose layer matches the learning's `scope`: a `docs/agents/` feature doc an `AGENTS.md` names, a component's `AGENTS.md`, or the root `AGENTS.md` only for what every session needs. The rule goes in its `## Learned rules` section: one line of at most 200 characters ending with its evidence ticket keys (no keys when `improvement.ruleKeys` is off), at most `improvement.agentsRuleCap` per section (merge or retire before adding). `factory-promoter` does it. `qa.mjs promote check` proves only that section changed, no file was created, and the repository's own docs check (`improvement.docsCheck`, else `docs:check`) passes.
+-   Each scan also runs `qa.mjs promote audit` and gives the promoter the rules whose named paths are gone, to rewrite or retire in the same PR: learned rules are checked again, not only added.
 -   Never `CLAUDE.md`, editor rule files or the factory's own `AGENTS.md`. A person merges the draft PR.

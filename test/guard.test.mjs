@@ -296,14 +296,24 @@ test('improver changes the factory but not what enforces it', async () => {
 	assert.equal(evaluate('gh pr merge 3', { role: 'improver' }).deny, true);
 });
 
-test('promoter edits only AGENTS.md files outside dev-factory and writes only through the edit tools', async () => {
+test('promoter edits only AGENTS.md files outside dev-factory and docs/agents feature docs, and writes only through the edit tools', async () => {
 	const { evaluateEdit } = await import('../scripts/guard-lib.mjs');
 	const { decide } = await import('../scripts/stop-gate-lib.mjs');
 	const run = { role: 'promoter', key: 'APP-6' };
 	const e = (filePath) => evaluateEdit({ filePath, text: '', root: '/r', active: true, run }).deny;
 	assert.equal(e('clients/mobile/AGENTS.md'), false);
 	assert.equal(e('AGENTS.md'), false);
-	for (const f of ['CLAUDE.md', '.cursor/rules/testing.mdc', 'dev-factory/AGENTS.md', 'services/api/x.ts']) assert.equal(e(f), true, f);
+	assert.equal(e('docs/agents/payments.md'), false);
+	for (const f of [
+		'CLAUDE.md',
+		'.cursor/rules/testing.mdc',
+		'dev-factory/AGENTS.md',
+		'services/api/x.ts',
+		'docs/agents/x.ts',
+		'docs/other.md',
+		'docs/agents/../x.md',
+	])
+		assert.equal(e(f), true, f);
 	assert.equal(evaluate('echo x >> services/api/x.ts', { role: 'promoter' }).deny, true);
 	assert.equal(evaluate('git commit -m "Add rules [APP-6]"', { role: 'promoter' }).deny, false);
 	assert.equal(decide({ run, has: (f) => f === 'promote.done' }).finished, true);

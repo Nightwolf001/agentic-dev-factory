@@ -59,7 +59,7 @@ claude plugin install dev-factory@dev-factory --scope user
 
 Start `claude` in your repository. While the plugin is enabled, `dev-factory` is on the PATH of Claude's shell, and every `/dev-factory:` command is available.
 
-**2. Set up once per repository.** `/dev-factory:setup` looks at the repository and walks you through the choices that matter for a first run: where tasks live, which MCP servers and companion plugins you want (each for all projects, this project, or off, with a recommendation), the secrets they read, and whether tests need a container. Every answer is saved through the [settings page](settings.md#settings-page), so you can see and change it later. Every question has a working answer that needs no account. Prefer to do it by hand? One command saves the task source for this project:
+**2. Set up once per repository.** `/dev-factory:setup` looks at the repository and walks you through the choices that matter for a first run: where tasks live, which MCP servers and companion plugins you want (each for all projects, this project, or off, with a recommendation), the secrets they read, whether tests need a container, and which of the repository's own skills under `.claude/skills/` each phase invokes (`repoSkills`, proposed from their descriptions). Every answer is saved through the [settings page](settings.md#settings-page), so you can see and change it later. Every question has a working answer that needs no account. Prefer to do it by hand? One command saves the task source for this project:
 
 ```bash
 dev-factory settings set tasks.source github --project

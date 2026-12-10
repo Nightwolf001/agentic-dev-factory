@@ -841,6 +841,12 @@ export function validate(config, { env = process.env } = {}) {
 		problems.push('tasks.confirmLabel must differ from tasks.label, tasks.blockedLabel, tasks.questionLabel and autoMerge.label');
 	const fixFailedChecks = dig(config, 'review.fixFailedChecks');
 	if (fixFailedChecks !== undefined && typeof fixFailedChecks !== 'boolean') problems.push('review.fixFailedChecks must be true or false');
+	const ruleKeys = dig(config, 'improvement.ruleKeys');
+	if (ruleKeys !== undefined && typeof ruleKeys !== 'boolean') problems.push('improvement.ruleKeys must be true or false');
+	// a command the promote check runs in the worktree: one line, like report.command
+	const docsCheck = dig(config, 'improvement.docsCheck');
+	if (docsCheck != null && !(typeof docsCheck === 'string' && docsCheck.trim() && docsCheck.length <= 500 && !/[\r\n\0]/.test(docsCheck)))
+		problems.push('improvement.docsCheck must be null (use the package.json "docs:check" script), "off" or a one-line command');
 	const peerOn = dig(config, 'review.peer.enabled');
 	if (peerOn !== undefined && typeof peerOn !== 'boolean') problems.push('review.peer.enabled must be true or false');
 	// the peer prompts are read from the repository under review: a path that leaves it would let a setting point a reviewer at any file

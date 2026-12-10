@@ -1019,6 +1019,18 @@
 			"type": "number",
 			"scopeHint": "project"
 		},
+		"improvement.ruleKeys": {
+			"group": "Self-improvement",
+			"title": "Learned rules end with their task keys",
+			"type": "boolean",
+			"scopeHint": "project"
+		},
+		"improvement.docsCheck": {
+			"group": "Self-improvement",
+			"title": "Docs check a promotion must pass (empty: docs:check)",
+			"type": "string",
+			"scopeHint": "project"
+		},
 		"plugins.keepInPasses": {
 			"group": "Sandbox",
 			"title": "Other plugins kept in scheduled passes",

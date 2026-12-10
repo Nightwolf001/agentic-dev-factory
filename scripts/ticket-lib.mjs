@@ -77,8 +77,28 @@ export function lintTicket(text, { strict = false, criteria = null } = {}) {
 		if (items(s.outOfScope).length === 0) problems.push('needs an Out of scope section with at least one item');
 		if (items(s.testing).length === 0) problems.push('needs a Testing decisions section naming the first red test');
 	}
+	for (const a of parseAreas(text).filter((x) => !isArea(x)))
+		problems.push(`Areas names folders (ending in /), feature docs under docs/agents/ or new:<area>, never a file: ${a}`);
 	return problems;
 }
+
+// "Areas: clients/web-app/, docs/agents/payments.md, new:invoices", also as a list item or in bold: the component folders and
+// feature docs the task touches, so the builder reads their AGENTS.md and docs first and a learning finds its scope. A folder,
+// never a file, so the line stays true while the code inside moves; new:<area> names an area that has no doc yet.
+export function parseAreas(text) {
+	const m = /^\s*(?:[-*+]\s*)?(?:\*\*|__)?\s*areas\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(.*)$/im.exec(text || '');
+	if (!m) return [];
+	return m[1]
+		.replace(/[*_]{2}/g, '')
+		.split(',')
+		.map((x) => x.trim().replace(/^`|`$/g, ''))
+		.filter((x) => x && x.toLowerCase() !== 'none');
+}
+
+export const isArea = (a) =>
+	!a.split('/').includes('..') &&
+	!a.startsWith('/') &&
+	(/^new:[a-z0-9][a-z0-9-]*$/i.test(a) || /^docs\/agents\/\S+\.md$/.test(a) || /^\S+\/$/.test(a));
 
 // "Remote-QA: staging" or "Remote-QA: staging (account: reviewer)", also as a list item or in bold: the ticket asks for its QA to
 // run against that deployed environment (e2e-env.sh up --remote ENV [--account NAME]) instead of a stack started here. The names

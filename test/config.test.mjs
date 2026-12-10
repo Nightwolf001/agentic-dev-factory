@@ -1388,6 +1388,23 @@ test('review.peer.enabled must be true or false, and is off by default', () => {
 		);
 });
 
+test('improvement.ruleKeys is on by default and improvement.docsCheck is null, "off" or a one-line command', () => {
+	assert.equal(get('improvement.ruleKeys', { config: load(), env: {} }), true);
+	assert.equal(get('improvement.docsCheck', { config: load(), env: {} }), null);
+	assert.deepEqual(withSetting('improvement.ruleKeys', false), []);
+	for (const bad of ['no', 0, null])
+		assert.ok(
+			withSetting('improvement.ruleKeys', bad).some((p) => /improvement\.ruleKeys must be true or false/.test(p)),
+			JSON.stringify(bad),
+		);
+	for (const ok of [null, 'off', 'node scripts/docs-check.mjs', 'yarn docs']) assert.deepEqual(withSetting('improvement.docsCheck', ok), [], ok);
+	for (const bad of ['', '  ', 'a\nb', 3, true, ['x'], 'x'.repeat(501)])
+		assert.ok(
+			withSetting('improvement.docsCheck', bad).some((p) => /improvement\.docsCheck must be/.test(p)),
+			JSON.stringify(bad),
+		);
+});
+
 test('review.peer.promptsFrom must be null or a relative path inside the repository', () => {
 	for (const ok of [null, 'review/peer', '.devfactory/peer', 'prompts']) assert.deepEqual(withSetting('review.peer.promptsFrom', ok), [], ok);
 	for (const bad of ['', '../peer', 'a/../../b', '/etc/peer', 3, ['x'], true])

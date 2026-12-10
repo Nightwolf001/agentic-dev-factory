@@ -426,16 +426,18 @@ Changed in 0.43.0: every agent's tool list carries the Sentry and Axiom tools, a
 
 #### Self-improvement
 
-| Key                                | Default                     | What it does                                                                                        |
-| ---------------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------- |
-| `improvement.project`              | `null`                      | Project key or database for improvement tasks, when the task source needs one.                      |
-| `improvement.factoryRepo`          | `null`                      | A local checkout of the plugin repository, so `/dev-factory:improve` can change the factory itself. |
-| `improvement.label`                | `"dev-factory-improvement"` | Label of improvement tasks (never the factory label).                                               |
-| `improvement.maxTicketsPerScan`    | `5`                         | New improvement tasks per scan.                                                                     |
-| `improvement.maxPrsPerScan`        | `2`                         | Improvement PRs per scan.                                                                           |
-| `improvement.minEvidence`          | `2`                         | Occurrences across different tasks before a finding counts.                                         |
-| `improvement.maxPromotionsPerScan` | `3`                         | Learnings promoted into `AGENTS.md` per scan.                                                       |
-| `improvement.agentsRuleCap`        | `15`                        | Learned rules allowed per `AGENTS.md` section.                                                      |
+| Key                                | Default                     | What it does                                                                                                                                                                                     |
+| ---------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `improvement.project`              | `null`                      | Project key or database for improvement tasks, when the task source needs one.                                                                                                                   |
+| `improvement.factoryRepo`          | `null`                      | A local checkout of the plugin repository, so `/dev-factory:improve` can change the factory itself.                                                                                              |
+| `improvement.label`                | `"dev-factory-improvement"` | Label of improvement tasks (never the factory label).                                                                                                                                            |
+| `improvement.maxTicketsPerScan`    | `5`                         | New improvement tasks per scan.                                                                                                                                                                  |
+| `improvement.maxPrsPerScan`        | `2`                         | Improvement PRs per scan.                                                                                                                                                                        |
+| `improvement.minEvidence`          | `2`                         | Occurrences across different tasks before a finding counts.                                                                                                                                      |
+| `improvement.maxPromotionsPerScan` | `3`                         | Learnings promoted into `AGENTS.md` per scan.                                                                                                                                                    |
+| `improvement.agentsRuleCap`        | `15`                        | Learned rules allowed per `AGENTS.md` section.                                                                                                                                                   |
+| `improvement.ruleKeys`             | `true`                      | Each learned rule ends with its evidence task keys. Turn off for a repository whose docs ban task keys; the PR body then carries them.                                                           |
+| `improvement.docsCheck`            | `null`                      | The repository's docs check that `qa.mjs promote check` runs: `null` runs the `package.json` `docs:check` script when there is one, `"off"` runs nothing, any other value is a one-line command. |
 
 #### Repository skills
 

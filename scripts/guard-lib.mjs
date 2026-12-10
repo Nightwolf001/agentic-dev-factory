@@ -2148,10 +2148,15 @@ export function evaluateEdit({ filePath, text = '', root, active = false, run = 
 	if (SENTINEL.test(rel) && relReal === rel) return { deny: false };
 	if (run?.role === 'reviewer' || run?.role === 'debugger') return { deny: true, reason: `dev-factory guard: ${run.role}s do not edit files` };
 	if (run?.role === 'promoter') {
-		// A promoter appends short rules to AGENTS.md files; qa.mjs promote check proves nothing else changed.
-		return /(^|\/)AGENTS\.md$/.test(rel) && !rel.startsWith('dev-factory/') && !rel.includes('..')
+		// A promoter appends short rules to AGENTS.md files or to feature docs under docs/agents/; qa.mjs promote check proves
+		// nothing else changed, no file was created and a feature doc is named by an AGENTS.md.
+		const target = (/(^|\/)AGENTS\.md$/.test(rel) && !rel.startsWith('dev-factory/')) || /^docs\/agents\/.+\.md$/.test(rel);
+		return target && !rel.includes('..')
 			? { deny: false }
-			: { deny: true, reason: `dev-factory guard: a promoter edits only AGENTS.md files outside dev-factory/ (got ${rel})` };
+			: {
+					deny: true,
+					reason: `dev-factory guard: a promoter edits only AGENTS.md files outside dev-factory/ and feature docs under docs/agents/ (got ${rel})`,
+				};
 	}
 	if (run?.role === 'researcher') {
 		// The scheduler writes purpose 'criteria' only when tasks.missingCriteria is propose or assume: that researcher drafts the
