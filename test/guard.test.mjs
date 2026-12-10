@@ -1851,3 +1851,27 @@ test('a reviewer may run qa.mjs docs check, but not another docs sub-command or 
 	assert.equal(r('node dev-factory/bin/qa.mjs docs fix --worktree /tmp/w').deny, true);
 	assert.equal(r('node dev-factory/bin/qa.mjs docs check --worktree /tmp/w > out.txt').deny, true);
 });
+
+test('an option that names where a command writes counts as a write to run state; reading it does not', () => {
+	const b = { branch: 'task/APP-12-fix-thing', key: 'APP-12', role: 'builder' };
+	for (const c of [
+		'git archive -o .dev-factory/qa/run-1.json HEAD',
+		'git archive --output=.dev-factory/qa/run-1.json HEAD',
+		'tar -xf x.tar -C .dev-factory/qa',
+		'curl -o .dev-factory/qa/run-1.json http://localhost:3000/x',
+		'curl -s -o.dev-factory/review/x http://localhost/x',
+		'wget -O .dev-factory/qa/x http://localhost/',
+		'unzip x.zip -d .dev-factory/evidence',
+		'rsync -a x/ .dev-factory/qa/',
+		'sort -o .dev-factory/qa/run-1.json x',
+	])
+		assert.equal(evaluate(c, b).deny, true, c);
+	for (const c of [
+		'grep -o "status" .dev-factory/qa/run-1.json',
+		'rg -o pass .dev-factory/review',
+		'git archive -o .dev-factory/scratch.tar HEAD',
+		'curl -o out.json http://localhost/x',
+		'git diff --stat -- .dev-factory/qa',
+	])
+		assert.equal(evaluate(c, b).deny, false, c);
+});
