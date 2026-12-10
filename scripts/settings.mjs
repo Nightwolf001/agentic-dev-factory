@@ -11,7 +11,7 @@
 // main checkout, also from a linked worktree. `set` and `reset` exit 1 with the reason when nothing changed.
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { layers, setIn } from './config.mjs';
+import { layers, merge, setIn } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import { catalog, desired, mainCheckout, secretsReport } from './mcp-scope.mjs';
 import { runSync as syncMcp } from './mcp.mjs';
@@ -25,7 +25,7 @@ const dig = (obj, dotted) => dotted.split('.').reduce((o, k) => (o == null ? und
 export function loadState({ repo = mainCheckout(), env = process.env } = {}) {
 	const ls = layers({ from: repo ?? process.cwd(), env });
 	const mcpCat = catalog();
-	const secrets = secretsReport({ want: desired(ls, mcpCat), cat: mcpCat, env });
+	const secrets = secretsReport({ want: desired(ls, mcpCat), cat: mcpCat, env, config: ls.reduce((acc, l) => merge(acc, l.data), {}) });
 	const rows = buildRows({ layers: ls, mcpCat, pluginCat: pluginCatalog(), options: optionCatalog(), secrets, env });
 	return initialState(rows, { repo, projectReplaced: env.DF_CONFIG || null });
 }

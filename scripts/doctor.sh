@@ -62,7 +62,7 @@ if [ "$ENV_TYPE" = compose ]; then
     if [ -n "$cv" ] && [ "$(printf '%s\n2.24.0\n' "$cv" | sort -V | head -1)" != 2.24.0 ]; then bad "docker compose $cv is older than 2.24 (needed to isolate ports): update Docker"
     else ok "docker compose ${cv:-present}"; fi
   else bad "docker compose missing"; fi
-elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ]; then
+elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ] || [ "$ENV_TYPE" = qemu ] || [ "$ENV_TYPE" = wokwi ]; then
   # a firmware environment builds and tests in its pinned toolchain image: docker has to answer and the image be here already,
   # since a pass that pulled several gigabytes would spend its time on that (and a sandboxed one may not reach the registry)
   if ! command -v docker >/dev/null 2>&1; then bad "docker not installed: environment.type $ENV_TYPE builds in a toolchain container (install OrbStack or Docker Desktop)"
@@ -76,12 +76,20 @@ elif [ "$ENV_TYPE" = idf ] || [ "$ENV_TYPE" = pio ]; then
       else bad "toolchain image $fw_image is not on this machine: docker pull $fw_image"; fi
     else bad "no toolchain image: ${fw_image#config: }"; fi
   fi
-  # idf: the release the toolchain really has against environment.idf.version, and Espressif's support for the pinned release
-  if [ "$ENV_TYPE" = idf ]; then
+  # an idf toolchain (idf, qemu, and wokwi building with idf): the release the toolchain really has against environment.idf.version,
+  # and Espressif's support for the pinned release
+  if [ "$(node "$DIR/scripts/config.mjs" firmware-toolchain 2>/dev/null)" = idf ]; then
     IDF_ARGS=(--repo "$REPO"); [ "$LENIENT" = 1 ] && IDF_ARGS+=(--lenient); [ "${FW_IMAGE_PRESENT:-0}" = 1 ] && IDF_ARGS+=(--image-present)
     while IFS= read -r line; do
       case "$line" in ok*) ok "${line#ok }" ;; warn*) warn "${line#warn }" ;; FAIL*) bad "${line#FAIL }" ;; esac
     done < <(node "$DIR/scripts/idf-support.mjs" doctor "${IDF_ARGS[@]}" 2>/dev/null | sed 's/^ok   */ok /;s/^warn  */warn /;s/^FAIL  */FAIL /')
+  fi
+  # wokwi: the token the runner passes to each run (its presence, never its value) and the minutes spent against the plan
+  if [ "$ENV_TYPE" = wokwi ]; then
+    if node "$DIR/scripts/wokwi-run.mjs" token >/dev/null 2>&1; then ok "WOKWI_CLI_TOKEN set (wokwi environment)"
+    else bad "WOKWI_CLI_TOKEN not set: a wokwi environment cannot run the simulator (dev-factory settings set secret:WOKWI_CLI_TOKEN, a token from the Wokwi CI dashboard)"; fi
+    wline="$(node "$DIR/scripts/wokwi-run.mjs" minutes --lines 2>/dev/null)"
+    case "$wline" in ok\ *) ok "${wline#ok }" ;; warn\ *) warn "${wline#warn }" ;; esac
   fi
 else
   ok "environment.type is ${ENV_TYPE:-none}: tests run on the host, no docker needed"

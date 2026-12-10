@@ -275,6 +275,47 @@ test('its own scope: the recorded stack is brought down, a simulator only when t
 	assert.ok(m3.calls.some((c) => c.join(' ') === 'xcrun simctl shutdown U-2'));
 });
 
+// A qemu or wokwi run leaves processes on this machine: the Wokwi runner, the docker compose exec client of the fw container, and a QEMU
+// started on the host. They are stopped before the stack goes, without takeover, and only when they name this worktree.
+test("a firmware run's own processes are stopped before its stack goes down; another worktree's and protected ones stay", async () => {
+	const wt = tmp();
+	const other = tmp();
+	fs.mkdirSync(path.join(wt, '.dev-factory'));
+	fs.writeFileSync(path.join(wt, '.dev-factory', 'env.json'), JSON.stringify({ project: 'df-fw-1', type: 'wokwi' }));
+	const fwFile = path.join(wt, '.dev-factory', 'compose.fw.yml');
+	const ps = [
+		{ pid: 501, ppid: 1, command: `node /plugin/scripts/wokwi-run.mjs run --worktree ${wt} -- wokwi-cli --timeout 30000` },
+		{
+			pid: 502,
+			ppid: 501,
+			command: `docker compose -f ${fwFile} -p df-fw-1 exec -T -e WOKWI_CLI_TOKEN -w /project fw wokwi-cli --timeout 30000`,
+		},
+		{
+			pid: 503,
+			ppid: 1,
+			command: `docker compose -f ${fwFile} -p df-fw-1 exec -T fw /opt/esp/entrypoint.sh pytest --embedded-services idf,qemu`,
+		},
+		{ pid: 504, ppid: 1, command: `qemu-system-xtensa -nographic -drive file=${wt}/build/flash.bin` },
+		{ pid: 601, ppid: 1, command: `node /plugin/scripts/wokwi-run.mjs run --worktree ${other} -- wokwi-cli` },
+		{ pid: 602, ppid: 1, command: `docker compose -f ${path.join(other, '.dev-factory', 'compose.fw.yml')} -p df-fw-2 exec -T fw wokwi-cli` },
+		{ pid: 603, ppid: 1, command: `docker compose -f ${fwFile} -p df-fw-1 ps` },
+		{ pid: 604, ppid: 1, command: `-zsh ${wt}/wokwi-run.mjs` },
+	];
+	const m = machine({ ps });
+	const r = await cleanup({ worktree: wt, run: m.run, stop: m.stop, state: tmp(), cfg: load() });
+	assert.deepEqual(m.stopped.sort(), [501, 502, 503, 504]);
+	assert.equal(r.done.filter((d) => d.what === 'firmware run stop').length, 4);
+	assert.ok(
+		r.done.findIndex((d) => d.what === 'firmware run stop') < r.done.findIndex((d) => d.what === 'compose project down'),
+		'before the stack goes',
+	);
+	assert.ok(!m.calls.some((c) => c[0] === 'kill' && c[1] !== '-0'), 'only through the injected stop');
+	const dry = machine({ ps });
+	const d = await cleanup({ worktree: wt, dryRun: true, run: dry.run, stop: dry.stop, state: tmp(), cfg: load() });
+	assert.deepEqual(dry.stopped, []);
+	assert.ok(d.done.filter((x) => x.what === 'firmware run stop').every((x) => x.result === 'would run'));
+});
+
 test('the ports lock goes when its owner is gone, stays while the owner runs, goes with takeover', async () => {
 	const lockOf = (owner) => {
 		const state = tmp();

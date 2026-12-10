@@ -110,6 +110,9 @@ test('the scheduled settings open only the hosts of enabled servers and of the c
 	for (const d of ['dl.espressif.com', 'components.espressif.com', 'registry.platformio.org', 'api.registry.platformio.org', 'dl.platformio.org'])
 		assert.ok(esp.sandbox.network.allowedDomains.includes(d), d);
 	assert.ok(!extra.sandbox.network.allowedDomains.includes('dl.espressif.com'), 'no preset, no Espressif hosts');
+	// wokwi-cli's simulation server and the GitHub release hosts its download comes from
+	const wokwi = build({ cfg: merge(load(), { sandbox: { presets: ['wokwi'] } }), mcpFile: file, want: [] });
+	for (const d of ['wokwi.com', 'github.com', 'objects.githubusercontent.com']) assert.ok(wokwi.sandbox.network.allowedDomains.includes(d), d);
 });
 
 test('the read-only telemetry guard covers a server started by the plugin and one from the repository .mcp.json', () => {

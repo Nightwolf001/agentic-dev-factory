@@ -11,7 +11,8 @@
 //   cleanup.mjs --restore [--dry-run]     give back what takeover stopped: restart the containers it recorded in
 //                                         <state>/takeover-stopped.json; processes cannot be restarted and are only listed
 //
-// Default scope (always): the compose project and Metro of the worktree (through e2e-env.sh and mobile-env.sh), a simulator
+// Default scope (always): the compose project and Metro of the worktree (through e2e-env.sh and mobile-env.sh), the firmware runs
+//   of the worktree on this machine (the Wokwi runner, exec clients of its fw container, a QEMU or wokwi-cli naming it), a simulator
 //   the factory booted, stale locks (the ports lock, and the walk lock of scripts/walk-lock.mjs when its owner is gone or the
 //   worktree's run.json key holds it) and orphaned stacks. Nothing here belongs to anyone else.
 // Takeover scope: the above, plus
@@ -254,6 +255,28 @@ export async function cleanup({
 	}
 
 	// ---- what the factory started ----
+	const procs = processes(run);
+	const keep = lineage(procs);
+	// a firmware run's own processes on this machine, before its stack goes: the Wokwi runner (wokwi-run.mjs, which records the minutes
+	// of a run it stops) and the docker compose exec clients of the worktree's fw container (a build, a QEMU or a Wokwi run in it), and
+	// a QEMU started on this machine on the worktree's image. Only processes that name this worktree: another run's are its own.
+	if (worktree) {
+		const fwFile = path.join(worktree, '.dev-factory', 'compose.fw.yml');
+		const ours = procs.filter(
+			(p) =>
+				(/wokwi-run\.mjs\b/.test(p.command) && p.command.includes(worktree)) ||
+				(p.command.includes(fwFile) && /\bexec\b/.test(p.command)) ||
+				(/\b(qemu-system-(xtensa|riscv32)|wokwi-cli)\b/.test(p.command) && p.command.includes(worktree)),
+		);
+		for (const p of ours) {
+			if (protectedReason(p, keep)) continue;
+			done.push({
+				what: 'firmware run stop',
+				target: `pid ${p.pid} ${p.command.slice(0, 60)}`,
+				result: dryRun ? 'would run' : await stop(p.pid, { run, wait: 2000 }),
+			});
+		}
+	}
 	if (worktree && recorded.project)
 		act('compose project down', recorded.project, () =>
 			run('bash', [path.join(SELF, 'e2e-env.sh'), 'down', '--worktree', worktree], { timeout: 300000 }).status === 0 ? 'down' : 'failed',
@@ -298,8 +321,6 @@ export async function cleanup({
 
 	// ---- whatever stands in the way ----
 	const ports = portsFor({ cfg, worktree, extra: extraPorts, run, recordedPorts: recorded.ports, recordedMetro: recorded.device?.metroPort });
-	const procs = processes(run);
-	const keep = lineage(procs);
 	for (const port of ports) {
 		const holders = listeners(port, run);
 		const containers = containersOn(port, run);

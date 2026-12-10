@@ -169,5 +169,12 @@
 			"without": "Bugs are triaged from the ticket text and a reproduction; post-merge validation is skipped.",
 			"domains": ["mcp.axiom.co", "api.axiom.co"]
 		}
+	},
+	"secrets": {
+		"WOKWI_CLI_TOKEN": {
+			"purpose": "The Wokwi CI token a wokwi environment runs the simulator with (from the Wokwi CI dashboard). Only scripts/wokwi-run.mjs passes it on, to one run at a time, and logs the minutes each run spends.",
+			"neededWhen": { "environment.type": "wokwi" },
+			"neededBy": "environment.type wokwi"
+		}
 	}
 }

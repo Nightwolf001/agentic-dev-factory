@@ -9,7 +9,7 @@ One repository profile per kind of stack, to copy from. Each folder holds what a
 | [service](service/.devfactory)   | An API and its workers, no screen                | Local files   | API and worker cases (`<slug>.api.md`, `.worker.md`)  |
 | [compose](compose/.devfactory)   | An app in a docker compose stack                 | Notion        | Playwright and API cases against the task's own stack |
 | [monorepo](monorepo/.devfactory) | Apps, services and shared packages               | GitHub Issues | Playwright and API cases in one run                   |
-| [firmware](firmware/.devfactory) | ESP32 firmware (ESP-IDF or PlatformIO)           | GitHub Issues | Firmware cases (`<slug>.fw.md`): serial log and JUnit |
+| [firmware](firmware/.devfactory) | ESP32 firmware (ESP-IDF or PlatformIO) on QEMU   | GitHub Issues | Firmware cases (`<slug>.fw.md`): serial log and JUnit |
 | [machine](machine/config.json)   | The machine layer (`~/.dev-factory/config.json`) | -             | -                                                     |
 
 To use one, copy its `.devfactory/` folder into your repository and change the values. In your repository the folder is never committed: the factory writes its `.gitignore` (one `*` line) whenever it writes a setting or starts QA there, and you can add it yourself straight after the copy. The folders here have no `.gitignore` on purpose, so the examples are tracked. The QA cases belong under `.devfactory/qa/cases/<KEY>/` and are written by the builder for each task, so the ones here only show the format. Change a setting afterwards with `dev-factory settings`. Every setting is described in the [settings reference](../docs/reference/settings.md#complete-reference).

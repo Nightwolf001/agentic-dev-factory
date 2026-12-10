@@ -54,6 +54,8 @@ export const SANDBOX_PRESETS = {
 		'dl.registry.platformio.org',
 		'dl.platformio.org',
 	],
+	// the Wokwi simulator: wokwi-cli talks to wss://wokwi.com/api/ws/beta (its DEFAULT_SERVER), and its releases are GitHub assets
+	wokwi: ['wokwi.com', 'github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'],
 };
 export const ROLES = ['builder', 'reviewer', 'debugger', 'researcher', 'improver', 'promoter'];
 
@@ -599,8 +601,23 @@ function togglesProblems(data, config) {
 const nonEmptyNames = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string' && x);
 
 // The environment types whose one service is a pinned toolchain container (e2e-env.sh writes its compose file): builds and host
-// tests run there, so they never depend on a tool install or an export script of the person whose machine runs the pass.
-export const FIRMWARE_TYPES = ['idf', 'pio'];
+// tests run there, so they never depend on a tool install or an export script of the person whose machine runs the pass. qemu and
+// wokwi are toolchain containers too, with an emulator (Espressif's QEMU) or the Wokwi simulator's CLI added: the firmware is built
+// in the same container it is then run in.
+export const FIRMWARE_TYPES = ['idf', 'pio', 'qemu', 'wokwi'];
+// The chips Espressif's QEMU emulates, and the QEMU each runs on (the C3 is a RISC-V core, the others Xtensa).
+export const QEMU_TARGETS = { esp32: 'xtensa', esp32s3: 'xtensa', esp32c3: 'riscv32' };
+// A wokwi-cli release as its GitHub tags name them (v0.29.1 or 0.29.1): the CLI is downloaded at that version, never the latest.
+export const WOKWI_CLI_VERSION = /^v?\d+\.\d+\.\d+$/;
+// The toolchain a firmware environment builds with: idf or pio. qemu runs ESP-IDF's own QEMU support, so it is always idf; wokwi
+// simulates whatever was built, so it is environment.wokwi.toolchain (idf by default).
+export function firmwareToolchain(config) {
+	const type = dig(config, 'environment.type');
+	if (type === 'idf' || type === 'qemu') return 'idf';
+	if (type === 'pio') return 'pio';
+	if (type === 'wokwi') return dig(config, 'environment.wokwi.toolchain') ?? 'idf';
+	return null;
+}
 // An ESP-IDF release as Espressif tags its images: v5.4.1, 5.4.1 or v6.0. A branch name or `latest` would move under the build.
 export const IDF_VERSION = /^v?\d+\.\d+(\.\d+)?$/;
 // An image is pinned by a digest, or by a tag that is not `latest`; the tag is what follows the last : after the last / (a
@@ -618,7 +635,7 @@ export function pinnedImage(ref) {
 // The toolchain image of a firmware environment -> { image } or { problem }. idf: environment.idf.image when set, else
 // espressif/idf at environment.idf.version (with the v its tags carry); pio: environment.pio.image, as there is no official one.
 export function firmwareImage(config) {
-	const type = dig(config, 'environment.type');
+	const type = firmwareToolchain(config);
 	const own = dig(config, `environment.${type}.image`);
 	if (type === 'idf') {
 		const version = dig(config, 'environment.idf.version');
@@ -644,7 +661,8 @@ export function firmwareImage(config) {
 			};
 		return { image: own };
 	}
-	return { problem: `environment.type ${type ?? 'none'} has no toolchain image` };
+	if (type != null) return { problem: 'environment.wokwi.toolchain must be idf or pio' };
+	return { problem: `environment.type ${dig(config, 'environment.type') ?? 'none'} has no toolchain image` };
 }
 
 // With no argument the configuration in effect is checked, and so is each layer on its own: a required server turned off
@@ -789,18 +807,46 @@ export function validate(config, { env = process.env } = {}) {
 	if (preCommit != null && (typeof preCommit !== 'string' || !preCommit)) problems.push('environment.preCommit must be a command or null');
 	const type = dig(config, 'environment.type');
 	if (type !== undefined && !['none', 'compose', ...FIRMWARE_TYPES].includes(type))
-		problems.push('environment.type must be none, compose, idf or pio');
+		problems.push('environment.type must be none, compose, idf, pio, qemu or wokwi');
 	if (FIRMWARE_TYPES.includes(type)) {
 		const fw = firmwareImage(config);
 		if (fw.problem) problems.push(fw.problem);
 	}
 	// set but not used is fine; set and malformed is a mistake waiting for the day the type changes
+	const qemuTarget = dig(config, 'environment.qemu.target');
+	if ((type === 'qemu' || qemuTarget != null) && !Object.hasOwn(QEMU_TARGETS, qemuTarget ?? ''))
+		problems.push(
+			`environment.qemu.target must be one of ${Object.keys(QEMU_TARGETS).join(', ')} (the chips Espressif's QEMU emulates)${type === 'qemu' ? ': it is required when environment.type is qemu' : ''}`,
+		);
+	const wokwiTool = dig(config, 'environment.wokwi.toolchain');
+	// with type wokwi, firmwareImage above has said so already
+	if (type !== 'wokwi' && wokwiTool != null && !['idf', 'pio'].includes(wokwiTool)) problems.push('environment.wokwi.toolchain must be idf or pio');
+	const cliVersion = dig(config, 'environment.wokwi.cliVersion');
+	if ((type === 'wokwi' || cliVersion != null) && !(typeof cliVersion === 'string' && WOKWI_CLI_VERSION.test(cliVersion)))
+		problems.push(
+			'environment.wokwi.cliVersion must be a wokwi-cli release such as 0.29.1 (never latest): the CLI is downloaded at that version',
+		);
+	const wokwiDir = dig(config, 'environment.wokwi.projectDir');
+	if (
+		wokwiDir !== undefined &&
+		!(
+			typeof wokwiDir === 'string' &&
+			wokwiDir &&
+			!path.isAbsolute(wokwiDir) &&
+			!wokwiDir.split(/[\\/]/).includes('..') &&
+			!/[\0-\x1f\x7f]/.test(wokwiDir)
+		)
+	)
+		problems.push('environment.wokwi.projectDir must be a folder inside the repository (relative, no ..), where wokwi.toml and diagram.json are');
+	const minutes = dig(config, 'environment.wokwi.monthlyMinutes');
+	if (minutes !== undefined && !(Number.isInteger(minutes) && minutes >= 0))
+		problems.push('environment.wokwi.monthlyMinutes must be a whole number of minutes, 0 or more (0 turns the budget warning off)');
 	const idfVersion = dig(config, 'environment.idf.version');
-	if (type !== 'idf' && idfVersion != null && !(typeof idfVersion === 'string' && IDF_VERSION.test(idfVersion)))
+	if (firmwareToolchain(config) !== 'idf' && idfVersion != null && !(typeof idfVersion === 'string' && IDF_VERSION.test(idfVersion)))
 		problems.push('environment.idf.version must be an ESP-IDF release such as v5.4.1, 5.4.1 or v6.0 (never latest or a branch)');
-	for (const t of FIRMWARE_TYPES) {
+	for (const t of ['idf', 'pio']) {
 		const image = dig(config, `environment.${t}.image`);
-		if (type !== t && image != null && !pinnedImage(image))
+		if (firmwareToolchain(config) !== t && image != null && !pinnedImage(image))
 			problems.push(`environment.${t}.image must be an image with a tag that is not latest (or a digest)`);
 	}
 	if (type === 'compose') {
@@ -1179,6 +1225,9 @@ if (isMain(import.meta.url)) {
 			);
 		}
 		if (rows.some((r) => r.problem)) process.exit(1);
+	} else if (cmd === 'firmware-toolchain') {
+		// idf or pio: what a firmware environment builds with (qemu is idf; wokwi is environment.wokwi.toolchain); empty for any other type
+		console.log(firmwareToolchain(load()) ?? '');
 	} else if (cmd === 'firmware-image') {
 		// the pinned toolchain image of an idf or pio environment, for e2e-env.sh and the doctor; the reason on stderr otherwise
 		const fw = firmwareImage(load());
@@ -1217,7 +1266,7 @@ if (isMain(import.meta.url)) {
 		process.exit(code);
 	} else {
 		console.error(
-			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-image | validate | write-from-env [--if-set] [--force]',
+			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-toolchain | firmware-image | validate | write-from-env [--if-set] [--force]',
 		);
 		process.exit(3);
 	}

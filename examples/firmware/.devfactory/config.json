@@ -13,16 +13,18 @@
 	"autoMerge": { "enabled": false },
 	"blocked": { "agentDecides": false },
 	"environment": {
-		"type": "idf",
+		"type": "qemu",
 		"idf": { "version": "v5.4.1", "image": null },
-		"pio": { "image": "your-registry/platformio:6.1.16" }
+		"pio": { "image": "your-registry/platformio:6.1.16" },
+		"qemu": { "target": "esp32s3" },
+		"wokwi": { "toolchain": "pio", "cliVersion": "0.29.1", "projectDir": "firmware/cyd", "monthlyMinutes": 500 }
 	},
 	"review": {
 		"readFirst": ["AGENTS.md"]
 	},
 	"sandbox": {
 		"enabled": true,
-		"presets": ["esp"]
+		"presets": ["esp", "wokwi"]
 	},
 	"coverage": {
 		"testGlobs": ["**/test/**/*.c", "**/test/**/*.cpp", "**/pytest_*.py"],

@@ -1408,10 +1408,11 @@ const MACHINE_WHY = {
 };
 
 // The usage figures the scheduler sizes passes by, in a state folder: the machine's usage snapshot, a pass's running spend and a runs
-// ledger. Only the factory's scripts write them (usage.mjs, usage-ledger.mjs, run-record.mjs, in node, where no hook sees it), so the edit
+// ledger, and the Wokwi minutes ledger. Only the factory's scripts write them (usage.mjs, usage-ledger.mjs, run-record.mjs, wokwi-run.mjs, in
+// node, where no hook sees it), so the edit
 // tools and a shell write are refused for every session, the scheduler's own included, which may otherwise keep its state.
-const USAGE_FILES = /(^|\/)(usage\.json|pass-spend\.json|runs\/runs\.jsonl)$/i;
-const USAGE_WHY = "the usage snapshot, the pass spend and the runs ledger are written only by the factory's scripts";
+const USAGE_FILES = /(^|\/)(usage\.json|pass-spend\.json|runs\/runs\.jsonl|wokwi-minutes\.jsonl)$/i;
+const USAGE_WHY = "the usage snapshot, the pass spend, the runs ledger and the Wokwi minutes ledger are written only by the factory's scripts";
 const usageFile = (abs, place) => place === 'state' && USAGE_FILES.test(abs);
 
 // -> a reason, or null. `st` carries the directory the command is in and the variables paths are built from.
@@ -2051,6 +2052,8 @@ function judge(command, ctx) {
 		const firmware = denyFirmware(inv, ctx, st.cwd);
 		if (firmware) return deny(firmware);
 		if (FACTORY_ROLES.has(ctx.role)) {
+			const wokwi = denyWokwiDirect(inv, seg);
+			if (wokwi) return deny(wokwi);
 			const attach = denyAttach(inv);
 			if (attach) return deny(attach);
 			if (readsMaestroFolder(seg, st.vars.HOME)) return deny(MAESTRO_WHY);
@@ -2164,8 +2167,27 @@ function judge(command, ctx) {
 	return { deny: false };
 }
 
-// Firmware builds and host test runners: idf.py, pio or platformio run and test, pytest (bare or as python -m) and ctest.
-const HOST_FIRMWARE = /^(idf\.py\b|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(python3?\s+-m\s+)?pytest\b|ctest\b)/;
+// A Wokwi simulation started any way but through wokwi-run.mjs: wokwi-cli itself (on the host, or in a container through docker compose
+// exec or a shell there), pytest-embedded's wokwi service and idf.py's wokwi command. Each spends minutes of the token's plan, and only
+// the runner passes the token and logs them. A read of a file that names it (cat, grep) is not a run, so only the programs that run
+// one are judged.
+const WOKWI_RUNNERS = new Set(['wokwi-cli', 'docker', 'docker-compose', 'pytest', 'python', 'python3', 'idf.py', 'npx']);
+export const WOKWI_WHY =
+	'a Wokwi simulation runs through the factory runner, which passes the token to that run alone and logs its minutes: node "${CLAUDE_PLUGIN_ROOT}/scripts/wokwi-run.mjs" run --worktree <worktree> -- wokwi-cli ... (or -- pytest ...)';
+function denyWokwiDirect(inv, seg) {
+	const { cmd, tokens } = inv;
+	if (!WOKWI_RUNNERS.has(cmd)) return null;
+	const words = tokens.map(base);
+	if (cmd === 'wokwi-cli' || words.includes('wokwi-cli') || /\bwokwi-cli\b/.test(seg)) return WOKWI_WHY;
+	if (/--embedded-services(=|\s+)\S*\bwokwi\b/.test(seg)) return WOKWI_WHY;
+	const idf = words.indexOf('idf.py');
+	if (idf >= 0 && words.slice(idf + 1).includes('wokwi')) return WOKWI_WHY;
+	return null;
+}
+
+// Firmware builds and host test runners: idf.py, pio or platformio run and test, pytest (bare or as python -m) and ctest, and
+// Espressif's QEMU, which a qemu environment installs in its container and this machine may not have at all.
+const HOST_FIRMWARE = /^(idf\.py\b|qemu-system-\S+|(pio|platformio)\s+(\S+\s+)*?(run|test)\b|(python3?\s+-m\s+)?pytest\b|ctest\b)/;
 
 // Shell writes to the factory directory (its own QA cases aside), run state, evidence and review records, hook wiring and husky are refused.
 const PROTECTED_BASH =

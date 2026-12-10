@@ -13,7 +13,10 @@ import { TRACKER_NAMES } from '../scripts/state-env.mjs';
 import { noDockerEnv } from './no-docker.mjs';
 
 const catalog = JSON.parse(fs.readFileSync(new URL('../mcp/catalog.json', import.meta.url), 'utf8'));
-const secrets = Object.values(catalog.servers ?? catalog).flatMap((s) => (Array.isArray(s?.secrets) ? s.secrets : []));
+const secrets = [
+	...Object.values(catalog.servers ?? catalog).flatMap((s) => (Array.isArray(s?.secrets) ? s.secrets : [])),
+	...Object.keys(catalog.secrets ?? {}),
+];
 for (const name of Object.keys(process.env))
 	if (name.startsWith('DF_') || secrets.includes(name) || TRACKER_NAMES.includes(name) || name === 'CLAUDE_CODE_OAUTH_TOKEN')
 		delete process.env[name];

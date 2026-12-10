@@ -566,9 +566,15 @@ test('docker desktop is found past the global options and their values, and a va
 
 // The usage figures the scheduler sizes passes by: written only by the factory's scripts (usage.mjs, usage-ledger.mjs, run-record.mjs, in
 // node), never by the edit tools or a shell redirection, not even by the scheduler's own session, which may write the rest of its state.
-test('the usage snapshot, the pass spend and the runs ledger are not written from a session, the scheduler included', () => {
+test('the usage snapshot, the pass spend, the runs ledger and the Wokwi minutes ledger are not written from a session, the scheduler included', () => {
 	const repoState = `${STATE}/app-1234`;
-	const files = [`${STATE}/usage.json`, `${repoState}/pass-spend.json`, `${repoState}/runs/runs.jsonl`, `${STATE}/runs/runs.jsonl`];
+	const files = [
+		`${STATE}/usage.json`,
+		`${repoState}/pass-spend.json`,
+		`${repoState}/runs/runs.jsonl`,
+		`${STATE}/runs/runs.jsonl`,
+		`${STATE}/wokwi-minutes.jsonl`,
+	];
 	for (const role of [undefined, 'builder']) {
 		for (const f of files) {
 			for (const c of [`echo '{}' > ${f}`, `echo x >> ${f}`, `tee ${f} < /tmp/x`, `cp /tmp/x ${f}`, `rm ${f}`, `sed -i '' s/a/b/ ${f}`])

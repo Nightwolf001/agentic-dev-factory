@@ -26,7 +26,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { get, layers, load, requiredServers, setIn } from './config.mjs';
+import { get, layers, load, merge, requiredServers, setIn } from './config.mjs';
 import { isMain } from './is-main.mjs';
 import {
 	applySync,
@@ -427,7 +427,7 @@ if (isMain(import.meta.url)) {
 			console.log(out.file);
 		} else if (cmd === 'secrets') {
 			const want = desired(ls(), cat);
-			const rows = secretsReport({ want, cat, env: process.env });
+			const rows = secretsReport({ want, cat, env: process.env, config: ls().reduce((acc, l) => merge(acc, l.data), {}) });
 			if (rest.includes('--lines')) {
 				// DF_SHELL_ENV_NAMES: the variables exported before the state folder's .env.local was read (doctor.sh records them)
 				const names = process.env.DF_SHELL_ENV_NAMES;

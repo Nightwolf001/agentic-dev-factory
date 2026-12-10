@@ -187,6 +187,15 @@
 		},
 		"pio": {
 			"image": null
+		},
+		"qemu": {
+			"target": null
+		},
+		"wokwi": {
+			"toolchain": "idf",
+			"cliVersion": "0.29.1",
+			"projectDir": ".",
+			"monthlyMinutes": 50
 		}
 	},
 	"scheduler": {

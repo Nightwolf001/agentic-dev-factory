@@ -31,7 +31,7 @@ function git(cwd, ...args) {
 	return r.stdout;
 }
 
-test('the pass drops every QA account variable from its environment before Claude starts', () => {
+test('the pass drops every QA account variable and the Wokwi token from its environment before Claude starts', () => {
 	const repo = tmp('df-strip-');
 	fs.mkdirSync(path.join(repo, '.devfactory'));
 	fs.writeFileSync(
@@ -51,12 +51,13 @@ test('the pass drops every QA account variable from its environment before Claud
 			QA_CI_PASSWORD: PW,
 			DF_REMOTE_STAGING_REVIEWER_PASSWORD: PW,
 			DF_REMOTE_UAT_OTHER_USER: 'fake-u',
+			WOKWI_CLI_TOKEN: PW,
 			KEEP_ME: 'still-here',
 		},
 	});
 	assert.equal(r.status, 0, r.stderr);
 	assert.ok(!r.stdout.includes(PW), 'no account value reaches the session');
-	assert.doesNotMatch(r.stdout, /DF_REMOTE_|QA_LOCAL_ADMIN_PASSWORD|QA_CI_PASSWORD/);
+	assert.doesNotMatch(r.stdout, /DF_REMOTE_|QA_LOCAL_ADMIN_PASSWORD|QA_CI_PASSWORD|WOKWI_CLI_TOKEN/);
 	assert.match(r.stdout, /^KEEP_ME=still-here$/m);
 	for (const f of ['tick.sh', 'improve.sh']) {
 		const text = fs.readFileSync(path.join(SCRIPTS, f), 'utf8');
@@ -86,12 +87,13 @@ test('the pass sandbox denies the secrets files and the account variables, and r
 	assert.ok(files.some((f) => f.path === '/Users/dev/.dev-factory/.env.local'));
 	assert.deepEqual(
 		out.sandbox.credentials.envVars.map((v) => [v.name, v.mode]).sort(),
-		['QA_CI_PASSWORD', 'QA_CI_USER', 'QA_LOCAL_ADMIN_PASSWORD', 'QA_LOCAL_ADMIN_USER'].map((n) => [n, 'deny']),
+		['QA_CI_PASSWORD', 'QA_CI_USER', 'QA_LOCAL_ADMIN_PASSWORD', 'QA_LOCAL_ADMIN_USER', 'WOKWI_CLI_TOKEN'].map((n) => [n, 'deny']),
 	);
 	const ex = out.sandbox.excludedCommands;
 	assert.ok(ex.includes(`bash ${SCRIPTS}/qa-env.sh *`));
 	assert.ok(ex.includes(`bash "${SCRIPTS}/qa-env.sh" *`));
 	assert.ok(ex.includes(`bash "${SCRIPTS}/e2e-env.sh" *`));
+	assert.ok(ex.includes(`node "${SCRIPTS}/wokwi-run.mjs" *`), 'the Wokwi runner reads its token and writes its ledger outside the sandbox');
 	assert.ok(!ex.some((c) => /\*qa-env|\*e2e-env|\*qa-login/.test(c)), 'no wildcard lets another script of that name out');
 });
 

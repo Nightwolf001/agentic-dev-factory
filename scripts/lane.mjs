@@ -7,7 +7,7 @@
 //
 // Firmware comes first, in either mobile.lane mode, because it is read from files and cases alone and says nothing for a
 // repository without firmware:
-//   -  environment.type idf or pio: always sim and nothing else. The toolchain container is the only environment such a
+//   -  a firmware environment.type (idf, pio, qemu, wokwi): always sim and nothing else. The toolchain container is the only environment such a
 //      repository starts, so there is no browser or device to walk.
 //   -  otherwise the task needs sim when a QA case is a `.fw.md` case, when a touched file matches the firmware globs (the firmware
 //      QA profile's firmwareGlobs, the same list qa.mjs uses to refuse worker evidence, so the lane and QA never disagree on what a

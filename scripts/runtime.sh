@@ -113,9 +113,11 @@ df_load_env() {
 # any test it writes. Every variable a qa.accounts entry names, the older DF_REMOTE_<ENV>_<ACCOUNT>_USER and _PASSWORD pairs, and
 # whatever the older remote accounts name, are removed before Claude starts; qa-env.sh, qa-login.sh and e2e-env.sh read the two
 # values they need from the state folder's .env.local when they use them. Run it in the repository, after df_load_env.
+# WOKWI_CLI_TOKEN goes the same way: every Wokwi run goes through scripts/wokwi-run.mjs, which reads it there, passes it to that run
+# alone and logs the minutes it spent; a token in the session would let a run spend minutes no ledger sees.
 df_strip_account_env() {
   local v
-  for v in $(node "$DIR/scripts/qa-accounts.mjs" vars 2>/dev/null) $(compgen -e | grep -E '^DF_REMOTE_[A-Za-z0-9_]+_(USER|PASSWORD)$'); do
+  for v in $(node "$DIR/scripts/qa-accounts.mjs" vars 2>/dev/null) $(compgen -e | grep -E '^DF_REMOTE_[A-Za-z0-9_]+_(USER|PASSWORD)$') WOKWI_CLI_TOKEN; do
     case "$v" in [A-Za-z_]*) unset "$v" 2>/dev/null ;; esac
   done
   return 0

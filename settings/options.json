@@ -650,6 +650,36 @@
 			"type": "string",
 			"scopeHint": "project"
 		},
+		"environment.qemu.target": {
+			"group": "Environment",
+			"title": "QEMU chip (esp32, esp32s3, esp32c3)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.wokwi.toolchain": {
+			"group": "Environment",
+			"title": "Wokwi build toolchain (idf or pio)",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.wokwi.cliVersion": {
+			"group": "Environment",
+			"title": "wokwi-cli release",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.wokwi.projectDir": {
+			"group": "Environment",
+			"title": "Folder with wokwi.toml and diagram.json",
+			"type": "string",
+			"scopeHint": "project"
+		},
+		"environment.wokwi.monthlyMinutes": {
+			"group": "Environment",
+			"title": "Wokwi CI minutes per 30 days (budget warning)",
+			"type": "number",
+			"scopeHint": "project"
+		},
 		"environments": {
 			"group": "Environment",
 			"title": "Telemetry environments",
@@ -1087,7 +1117,7 @@
 		},
 		"sandbox.presets": {
 			"group": "Sandbox",
-			"title": "Sandbox domain presets (esp)",
+			"title": "Sandbox domain presets (esp, wokwi)",
 			"type": "list",
 			"scopeHint": "project"
 		},

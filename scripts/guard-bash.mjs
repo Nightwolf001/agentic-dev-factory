@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { get, load } from './config.mjs';
+import { FIRMWARE_TYPES, get, load } from './config.mjs';
 import { accountVars as qaAccountVars } from './qa-accounts.mjs';
 import { evaluate } from './guard-lib.mjs';
 import { takeoverOn } from './takeover.mjs';
@@ -62,8 +62,8 @@ function judge(evt, factory) {
 	} catch {
 		/* no readable config: fall back to the strictest reading below */
 	}
-	// a compose stack, or a firmware toolchain container (idf, pio) whose one service is fw: builds and tests run there
-	const firmware = environment.type === 'idf' || environment.type === 'pio';
+	// a compose stack, or a firmware toolchain container (idf, pio, qemu, wokwi) whose one service is fw: builds and tests run there
+	const firmware = FIRMWARE_TYPES.includes(environment.type);
 	const containerOnly = environment.type === 'compose' || firmware;
 	// the mobile app has no container: the device lane installs its dependencies on this machine (mobile.install), so its tests run here
 	let hostDirs = [];

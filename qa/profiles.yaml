@@ -72,7 +72,7 @@ service:
     - ".gitignore"
     - ".editorconfig"
     - ".prettierrc*"
-# Firmware runs in the toolchain container (environment.type idf or pio, the `fw` service): its cases are `<slug>.fw.md`, run with
+# Firmware runs in the toolchain container (environment.type idf, pio, qemu or wokwi, the `fw` service): its cases are `<slug>.fw.md`, run with
 # pytest-embedded (the linux target, QEMU or Wokwi), and the evidence is the serial log, judged against the case's Expect and Fail
 # lines and the crash signatures, and the JUnit XML the run wrote. firmwareGlobs name the files that make a change a firmware
 # change; while the diff touches one, worker evidence counts for no case whichever profile is active.

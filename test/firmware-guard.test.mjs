@@ -229,3 +229,33 @@ test('the fw capture a builder is told to run passes the guard; a real write to 
 	denied(`cp x.yml .dev-factory/compose.fw.yml`, fw);
 	denied(`${exec} idf.py flash`, fw, 'flasher');
 });
+
+// The commands the environment skill gives a builder for qemu and wokwi pass the guard; a Wokwi run any other way does not, as only the
+// runner passes the token and logs the minutes it spends, and a QEMU on this machine is not the pinned one.
+test('the documented qemu and wokwi commands pass for the builder; wokwi-cli outside the runner and a host QEMU do not', () => {
+	const fw = { role: 'builder', branch: 'task/FW-3-x', key: 'FW-3', containerOnly: true, service: 'fw', cwd: '/work/fw' };
+	const exec = 'docker compose -f /work/fw/.dev-factory/compose.fw.yml -p df-fw-3 exec -T fw /opt/esp/entrypoint.sh';
+	const runner = new URL('../scripts/wokwi-run.mjs', import.meta.url).pathname;
+	allowed(
+		`${exec} bash -c 'mkdir -p .dev-factory/fw && timeout 600 pytest test/pytest_boot.py --embedded-services idf,qemu --target esp32s3 -s --junitxml=.dev-factory/fw/boot.xml 2>&1 | tee .dev-factory/fw/boot.log; exit \${PIPESTATUS[0]}'`,
+		fw,
+	);
+	allowed(
+		`node "${runner}" run --worktree /work/fw -- wokwi-cli --timeout 30000 --expect-text 'app ready' --serial-log-file /project/.dev-factory/fw/boot.log`,
+		fw,
+	);
+	allowed(`node "${runner}" run --worktree /work/fw -- pytest test/pytest_ui.py --embedded-services idf,wokwi`, fw);
+	allowed(`node "${runner}" minutes`, fw);
+	allowed('cat firmware/cyd/wokwi.toml && grep -rn wokwi-cli docs', fw);
+	for (const c of [
+		`${exec} wokwi-cli --timeout 30000`,
+		`docker compose -p df-fw-3 exec -T fw bash -c 'cd firmware && wokwi-cli .'`,
+		`${exec} pytest test/pytest_ui.py --embedded-services idf,wokwi`,
+		`${exec} idf.py wokwi`,
+		'wokwi-cli firmware/cyd',
+		'timeout 60 wokwi-cli .',
+	])
+		denied(c, fw, 'wokwi-run.mjs');
+	denied('qemu-system-xtensa -nographic -machine esp32s3', fw, 'toolchain container');
+	allowed(`${exec} qemu-system-xtensa --version`, fw);
+});
