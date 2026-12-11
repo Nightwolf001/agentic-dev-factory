@@ -268,7 +268,9 @@ write_override() { # write_override [DIRECT_URL]
 # fetches another), kept running by `tail -f /dev/null` in place of the image's entrypoint (a tool's entrypoint, such as pio,
 # would exit at once), with init so it stops at once. The worktree is mounted at /project, the working directory, and the same
 # owner and worktree labels as the override's let a sweep from any state folder tell who owns it. An idf image's tools are put
-# on PATH by /opt/esp/entrypoint.sh, which every command runs through (FW_ENTRY); IDF_GIT_SAFE_DIR lets its git read the mount.
+# on PATH by /opt/esp/entrypoint.sh, which every command runs through (FW_ENTRY). Git's own environment settings let it read the mount,
+# not the image's IDF_GIT_SAFE_DIR: with that the entrypoint runs `git config` in /project, and git stops there (exit 128), because a
+# worktree's .git file points at the repository's .git folder, which is outside the mount.
 fw_service_yaml() { # fw_service_yaml SERVICE IMAGE TOOLCHAIN: one toolchain service of the compose file
   local owner wt
   owner="${DF_OWNER_PID:-$PPID}"
@@ -283,7 +285,7 @@ fw_service_yaml() { # fw_service_yaml SERVICE IMAGE TOOLCHAIN: one toolchain ser
   echo "      - type: bind"
   echo "        source: \"$wt\""
   echo "        target: /project"
-  if [ "$3" = idf ]; then echo "    environment:"; echo "      IDF_GIT_SAFE_DIR: \"/project\""; fi
+  if [ "$3" = idf ]; then echo "    environment:"; echo "      GIT_CONFIG_COUNT: \"1\""; echo "      GIT_CONFIG_KEY_0: \"safe.directory\""; echo "      GIT_CONFIG_VALUE_0: \"/project\""; fi
   echo "    labels:"
   echo "      dev-factory: \"1\""
   echo "      dev-factory.owner: \"$owner\""

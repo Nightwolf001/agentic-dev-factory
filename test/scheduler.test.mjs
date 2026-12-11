@@ -138,6 +138,24 @@ test('on installs the jobs first when they never were', () => {
 	assert.ok(fs.existsSync(path.join(f.home, 'state/bin/dev-factory')), 'install ran');
 });
 
+test('dev-factory scheduler on, for a repository never installed, uses the machine folder: one state folder, and its secrets', () => {
+	const f = fixture();
+	const machine = path.join(f.home, '.dev-factory');
+	fs.mkdirSync(machine);
+	fs.writeFileSync(path.join(machine, '.env.local'), 'CONTEXT7_API_KEY=kept\n');
+	// the CLI, as a person runs it: it finds the repository's own folder and passes it on as DF_STATE_DIR
+	const env = { ...f.env };
+	delete env.DF_STATE_DIR;
+	const r = spawnSync('node', [path.join(ROOT, 'scripts/cli.mjs'), 'scheduler', 'on', 'tick'], { encoding: 'utf8', env, cwd: f.repo });
+	assert.match(r.stdout, /jobs were never installed here; installing/, r.stderr);
+	const slug = slugOf(f);
+	const own = path.join(machine, slug);
+	assert.match(plistOf(f, 'tick'), new RegExp(`<key>DF_STATE_DIR</key><string>${own}</string>`));
+	assert.equal(fs.existsSync(path.join(own, slug)), false, 'no state folder inside the state folder');
+	assert.equal(fs.readFileSync(path.join(own, '.env.local'), 'utf8'), 'CONTEXT7_API_KEY=kept\n', "the machine's secrets, not the blank template");
+	assert.equal(fs.realpathSync(path.join(own, 'bin')), fs.realpathSync(path.join(machine, 'bin')));
+});
+
 test('GitHub Actions: off disables the workflow and on enables it', () => {
 	const f = fixture();
 	f.env.DF_SCHEDULER = 'github-actions';

@@ -12,8 +12,9 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 . "$DIR/scripts/runtime.sh"
 REPO="$(df_main_repo)"
-# the machine folder: not the repository's own folder, which df_state_dir would pick once it exists
-STATE="${DF_STATE_DIR:-$(df_machine_dir)}"; RUNTIME="$(df_runtime)"
+# The machine folder, never the repository's own one, even when DF_STATE_DIR names that: `dev-factory scheduler on` sets it and then
+# runs this script for a repository it never installed, which nested a second state folder, with a blank .env.local, in the first.
+STATE="$(df_machine_dir)"; RUNTIME="$(df_runtime)"
 APPLY=0; LOAD=0; ISOLATE=0
 for a in "$@"; do case "$a" in --apply) APPLY=1 ;; --load) APPLY=1; LOAD=1 ;; --isolate) ISOLATE=1 ;; *) echo "usage: install.sh [--apply] [--load] [--isolate]" >&2; exit 3 ;; esac; done
 SLUG=""; OWN=""
