@@ -29,12 +29,11 @@ git clone -q "$ROOT" "$WORK/src" || exit 1
 git -C "$WORK/src" add -A
 # a process outside the sandbox, in a group of its own, that a test tries to stop and must not be able to
 set -m; sleep 86400 >/dev/null 2>&1 & CANARY=$!; set +m
-[ $# -gt 0 ] || { cd "$WORK/src" || exit 1; set -- test/*.test.mjs; }
 cd "$WORK/src" || exit 1
 OUT="$WORK/out.tap"; START=$(date +%s)
 sandbox-exec -D WORK="$WORK" -D STATE="$HOME/.dev-factory" -D CLAUDE="$HOME/.claude" -D CLAUDE_JSON="$HOME/.claude.json" -f "$ROOT/test/sandbox/suite.sb" \
   env -i HOME="$WORK/home" TMPDIR="$WORK/tmp" PATH="$(dirname "$NODE"):/usr/bin:/bin" SUITE_CANARY="$CANARY" \
-  node --test --test-reporter=tap ${PATTERN:+--test-name-pattern="$PATTERN"} "$@" > "$OUT" 2>&1
+  node test/run.mjs ${PATTERN:+--pattern "$PATTERN"} "$@" > "$OUT" 2>&1
 RC=$?
 grep -E '^ *not ok ' "$OUT" | grep -v '# TODO' | sed 's/^ *//' | sort -u
 grep -E '^# (tests|pass|fail|cancelled|skipped) ' "$OUT"

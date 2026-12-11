@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { realGit, realGitEnv } from './real-git.mjs';
+import { longestFirst } from './run.mjs';
 import { readStub, writeStub } from './stub.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -110,4 +111,33 @@ test('a stand-in is a link to a shared script and behaves as a script of its own
 		shared.map((f) => fs.readFileSync(f, 'utf8')),
 		before,
 	);
+});
+
+test('run.mjs starts the long files first, runs every file it is given, and fails when a test fails', () => {
+	assert.deepEqual(longestFirst(['t/a.test.mjs', 't/qa.test.mjs', 't/e2e-env.test.mjs', 't/doctor-x.test.mjs', 't/qa-x.test.mjs']), [
+		't/doctor-x.test.mjs',
+		't/e2e-env.test.mjs',
+		't/qa.test.mjs',
+		't/a.test.mjs',
+		't/qa-x.test.mjs',
+	]);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-run-'));
+	const file = (name, body) => {
+		fs.writeFileSync(path.join(dir, name), `import { test } from 'node:test';\n${body}`);
+		return path.join(dir, name);
+	};
+	const good = file('good.test.mjs', "test('one', () => {});\ntest('two', () => {});\n");
+	const bad = file('bad.test.mjs', "test('three', () => {\n\tthrow new Error('no');\n});\n");
+	// a runner started inside a test would report to that test's runner through this variable
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const run = (...a) => spawnSync(process.execPath, [path.join(ROOT, 'test/run.mjs'), ...a], { env, encoding: 'utf8' });
+	const ok = run(good);
+	assert.equal(ok.status, 0, ok.stdout);
+	assert.match(ok.stdout, /^# pass 2$/m);
+	const no = run(good, bad);
+	assert.equal(no.status, 1);
+	assert.match(no.stdout, /^not ok \d+ - three$/m);
+	assert.match(no.stdout, /^# tests 3$/m);
+	assert.match(run('--pattern', '^one$', good).stdout, /^# pass 1$/m);
 });
