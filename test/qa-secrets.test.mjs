@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { load } from '../scripts/config.mjs';
 import { build } from '../scripts/factory-settings.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
+import { writeStub } from './stub.mjs';
 
 const PLUGIN = path.resolve(import.meta.dirname, '..');
 const SCRIPTS = path.join(PLUGIN, 'scripts');
@@ -40,7 +41,7 @@ test('the pass drops every QA account variable and the Wokwi token from its envi
 	);
 	const bin = tmp('df-fake-claude-');
 	// a Claude that prints the environment it was started with
-	fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/bash\nenv\n', { mode: 0o755 });
+	writeStub(path.join(bin, 'claude'), '#!/bin/bash\nenv\n');
 	const r = spawnSync('bash', ['-c', `DIR="${PLUGIN}"; . "${PLUGIN}/scripts/runtime.sh"; cd "${repo}" && df_strip_account_env && claude -p x`], {
 		encoding: 'utf8',
 		env: {
@@ -163,14 +164,13 @@ function loginFixture() {
 	fs.writeFileSync(path.join(wt, '.dev-factory/env.json'), JSON.stringify({ mode: 'local', device: { platform: 'ios', udid: 'UDID-1' } }));
 	// the values live only in the state folder's file
 	fs.writeFileSync(path.join(state, '.env.local'), `QA_LOCAL_ADMIN_USER=fake-user\nexport QA_LOCAL_ADMIN_PASSWORD="${PW}"\n`);
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'maestro'),
 		`#!/bin/bash
 echo "$*" > "${home}/argv.txt"
 env > "${home}/env.txt"
 for a in "$@"; do case "$a" in --debug-output=*) d="\${a#*=}"; [ -d "$d" ] && stat -f %Lp "$d" > "${home}/mode.txt" 2>/dev/null || stat -c %a "$d" > "${home}/mode.txt"; echo "$d" > "${home}/dir.txt";; esac; done
 exit 0`,
-		{ mode: 0o755 },
 	);
 	const env = {
 		...process.env,

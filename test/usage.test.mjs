@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { UsageShapeError, effectivePct, estimatePerTask, factoryCaps, gateDecision, parseGetUsage, snapshotState } from '../scripts/usage-lib.mjs';
+import { writeStub } from './stub.mjs';
 
 const NOW = new Date('2026-12-02T08:00:00Z');
 const minutesAgo = (m) => new Date(NOW.getTime() - m * 60000).toISOString();
@@ -544,7 +545,7 @@ test('the real probe runner speaks stream-json to claude and stops the process',
 	const dir = machine();
 	const log = path.join(dir, 'argv.json');
 	const fake = path.join(dir, 'claude');
-	fs.writeFileSync(
+	writeStub(
 		fake,
 		`#!/usr/bin/env node
 require('node:fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));
@@ -558,7 +559,6 @@ process.stdin.on('data', (d) => {
 	setInterval(() => {}, 1000);
 });
 `,
-		{ mode: 0o755 },
 	);
 	const r = await usage.runProbe(usage.PROBE_ARGS, usage.PROBE_LINE, 5000, { command: fake });
 	assert.equal(r.timedOut, false);
@@ -789,7 +789,7 @@ test('refresh through the CLI with no claude on the PATH records the error and e
 
 const fakeClaude = (dir, body) => {
 	const f = path.join(dir, 'claude');
-	fs.writeFileSync(f, `#!/usr/bin/env node\n${body}`, { mode: 0o755 });
+	writeStub(f, `#!/usr/bin/env node\n${body}`);
 	return f;
 };
 const alive = (pid) => {

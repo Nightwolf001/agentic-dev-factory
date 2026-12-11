@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { readStub, writeStub } from './stub.mjs';
 
 const SCRIPT = new URL('../scripts/e2e-env.sh', import.meta.url).pathname;
 
@@ -21,7 +22,7 @@ function fixture(config = {}, { labels = '', env: more = {} } = {}) {
 	fs.writeFileSync(path.join(worktree, '.devcontainer/docker-compose.yml'), 'services: {}\n');
 	fs.writeFileSync(path.join(worktree, '.dev-factory/run.json'), '{}');
 	fs.writeFileSync(path.join(worktree, 'dev-factory.config.json'), JSON.stringify(config));
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'docker'),
 		`#!/bin/bash
 echo "$@" >> "${base}/docker.log"
@@ -34,7 +35,6 @@ case "$*" in
   *) exit 1 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	fs.writeFileSync(path.join(base, 'labels'), labels);
 	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, DF_STATE_DIR: state, DF_OWNER_PID: String(process.pid), ...more };
@@ -206,11 +206,7 @@ test('a stack with no labels is swept by the live-file rule as before', () => {
 test('a stack whose labels cannot be read is swept by the live-file rule', () => {
 	const f = fixture();
 	// docker answers the label query with a failure
-	fs.writeFileSync(
-		path.join(f.base, 'bin/docker'),
-		fs.readFileSync(path.join(f.base, 'bin/docker'), 'utf8').replace('cat "' + f.base + '/labels"', 'exit 1'),
-		{ mode: 0o755 },
-	);
+	writeStub(path.join(f.base, 'bin/docker'), readStub(path.join(f.base, 'bin/docker')).replace('cat "' + f.base + '/labels"', 'exit 1'));
 	f.run('sweep');
 	assert.ok(removed(f), f.log());
 });
@@ -270,7 +266,7 @@ test('a canonical-ports start refuses, before building anything, when a publishe
 		const f = fixture({ environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app' } });
 		// the fake docker answers `config --format json` with a service that publishes the busy port and a free one
 		const dockerFile = path.join(f.base, 'bin/docker');
-		fs.writeFileSync(
+		writeStub(
 			dockerFile,
 			`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -280,7 +276,6 @@ case "$*" in
   *) exit 0 ;;
 esac
 `,
-			{ mode: 0o755 },
 		);
 		const r = f.run('up', '--key', 'APP-1', '--ports', 'canonical');
 		assert.equal(r.status, 75, r.stderr);
@@ -316,7 +311,7 @@ test('with takeover on, a canonical-ports start frees the busy host port instead
 	try {
 		const port = await new Promise((res) => child.stdout.once('data', (d) => res(Number(String(d).trim()))));
 		const f = fixture({ environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app' } });
-		fs.writeFileSync(
+		writeStub(
 			path.join(f.base, 'bin/docker'),
 			`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -327,7 +322,6 @@ case "$*" in
   *) exit 0 ;;
 esac
 `,
-			{ mode: 0o755 },
 		);
 		const refused = f.run('up', '--key', 'APP-1', '--ports', 'canonical');
 		assert.equal(refused.status, 75, refused.stderr);
@@ -352,7 +346,7 @@ esac
 
 // A docker whose `exec` reads standard input to its end, as the real `exec -T` does, and logs each call with its arguments.
 function stdinReadingDocker(f) {
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -363,7 +357,6 @@ case "$*" in
   *) exit 1 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 }
 
@@ -410,7 +403,7 @@ test('a failing setup step stops the start and names the step', () => {
 			setup: ['echo ok', 'false-step', 'echo never'],
 		},
 	});
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -421,7 +414,6 @@ case "$*" in
   *) exit 0 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	const r = f.run('up', '--key', 'APP-1');
 	assert.equal(r.status, 1);
@@ -438,7 +430,7 @@ function readyFixture({ setup = [], codes = ['0'], cases = '', env: more = {} } 
 		environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app', processCheck: 'check-proc', setup },
 	});
 	fs.writeFileSync(path.join(f.base, 'codes'), codes.join('\n') + '\n');
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -452,7 +444,6 @@ ${cases}
   *) exit 0 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	const env = { ...process.env, PATH: `${path.join(f.base, 'bin')}:${process.env.PATH}`, DF_STATE_DIR: f.state, DF_OWNER_PID: String(process.pid) };
 	Object.assign(env, { DF_READY_TIMEOUT: '30', DF_CHECK_INTERVAL: '0' }, more);
@@ -565,7 +556,7 @@ test('a stack started with fewer ports than this run needs is replaced; an equal
 		);
 	const cfg = { environment: { type: 'compose', composeFile: '.devcontainer/docker-compose.yml', service: 'app' } };
 	const healthy = (f) =>
-		fs.writeFileSync(
+		writeStub(
 			path.join(f.base, 'bin/docker'),
 			`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -575,7 +566,6 @@ case "$*" in
   *) exit 0 ;;
 esac
 `,
-			{ mode: 0o755 },
 		);
 	// isolated -> canonical: replaced
 	let f = fixture(cfg);
@@ -624,7 +614,7 @@ const DIRECT_CFG = {
 // `state` shares one state folder between fixtures; `env` adds variables to every run.
 function directFixture(config = DIRECT_CFG, { answers = true, ipAnswers, ip = '192.168.97.2', state, env: more = {} } = {}) {
 	const f = fixture(config);
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -638,9 +628,8 @@ case "$*" in
   *) exit 0 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/curl'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/curl.log"
@@ -650,7 +639,6 @@ printf '%s' "\${code:-000}"
 [ "\${code:-000}" = 000 ] && exit 7
 exit 0
 `,
-		{ mode: 0o755 },
 	);
 	const answer = (a) => fs.writeFileSync(path.join(f.base, 'curl-answer'), a === true ? '200' : a === false ? '000' : String(a));
 	answer(answers);
@@ -686,13 +674,7 @@ function deviceFixture(opts = {}) {
 	fs.cpSync(ROOT, plugin, { recursive: true, filter: (src) => !/\/(\.git|node_modules|test|docs)(\/|$)/.test(src) });
 	// `laneStderr`: lines the stub lane prints on its standard error before it exits
 	const stderr = (opts.laneStderr ?? []).map((l) => `echo ${JSON.stringify(l)} >&2\n`).join('');
-	fs.writeFileSync(
-		path.join(plugin, 'scripts/mobile-env.sh'),
-		`#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\n${stderr}exit ${opts.laneExit ?? 0}\n`,
-		{
-			mode: 0o755,
-		},
-	);
+	writeStub(path.join(plugin, 'scripts/mobile-env.sh'), `#!/bin/bash\necho "$@" >> "${f.base}/lane.log"\n${stderr}exit ${opts.laneExit ?? 0}\n`);
 	const run = (...args) => spawnSync('bash', [path.join(plugin, 'scripts/e2e-env.sh'), ...args], { env: f.env, encoding: 'utf8', cwd: f.worktree });
 	const lane = () => (fs.existsSync(path.join(f.base, 'lane.log')) ? fs.readFileSync(path.join(f.base, 'lane.log'), 'utf8') : '');
 	return { ...f, run, lane };
@@ -967,7 +949,7 @@ test('the ping inside the service works with curl, wget or node, and passes the 
 	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ping-'));
 	const run = (tools) => {
 		for (const t of ['curl', 'wget', 'node']) fs.rmSync(path.join(bin, t), { force: true });
-		for (const t of tools) fs.writeFileSync(path.join(bin, t), `#!/bin/sh\necho "${t} $*"\n`, { mode: 0o755 });
+		for (const t of tools) writeStub(path.join(bin, t), `#!/bin/sh\necho "${t} $*"\n`);
 		return spawnSync('/bin/sh', ['-c', script, 'ping', 'http://h:1/x?a=1;touch /tmp/no'], {
 			encoding: 'utf8',
 			env: { PATH: bin },
@@ -983,7 +965,7 @@ test('a hung ping is cut by --max-time 30', () => {
 	const script = /^PING_SH='(.*)'$/m.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1];
 	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-ping-'));
 	// a curl that hangs unless it was given a time limit, and then stops as curl does after it (exit 28)
-	fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\ncase "$*" in *"--max-time 30"*) exit 28 ;; esac\nexec sleep 600\n', { mode: 0o755 });
+	writeStub(path.join(bin, 'curl'), '#!/bin/sh\ncase "$*" in *"--max-time 30"*) exit 28 ;; esac\nexec sleep 600\n');
 	const r = spawnSync('/bin/sh', ['-c', script, 'ping', 'http://h:1/x'], {
 		encoding: 'utf8',
 		env: { PATH: `${bin}:/bin:/usr/bin` },
@@ -1198,9 +1180,9 @@ test('verify names the ping address by origin and path only: its query, which ca
 	assert.equal(f.run('up', '--key', 'APP-1', '--ports', 'direct').status, 0);
 	// the same fake docker, but the ping inside the service fails
 	const dockerFile = path.join(f.base, 'bin/docker');
-	const failing = fs.readFileSync(dockerFile, 'utf8').replace('  *"compose ls"*)', '  *"curl -ksf"*) exit 22 ;;\n  *"compose ls"*)');
-	assert.notEqual(failing, fs.readFileSync(dockerFile, 'utf8'), 'the fake docker was changed');
-	fs.writeFileSync(dockerFile, failing, { mode: 0o755 });
+	const failing = readStub(dockerFile).replace('  *"compose ls"*)', '  *"curl -ksf"*) exit 22 ;;\n  *"compose ls"*)');
+	assert.notEqual(failing, readStub(dockerFile), 'the fake docker was changed');
+	writeStub(dockerFile, failing);
 	const bad = f.run('verify');
 	assert.equal(bad.status, 1, bad.stderr);
 	assert.match(bad.stderr, /ping failed: http:\/\/localhost:3000\/api\/health(\s|$)/, bad.stderr);
@@ -1320,7 +1302,7 @@ function remoteFixture({ answer = '200', accounts = ['reviewer', 'admin'], extra
 		},
 		...extra,
 	});
-	fs.writeFileSync(path.join(f.base, 'bin/curl'), `#!/bin/bash\necho "curl $@" >> "${f.base}/curl.log"\nprintf '${answer}'\n`, { mode: 0o755 });
+	writeStub(path.join(f.base, 'bin/curl'), `#!/bin/bash\necho "curl $@" >> "${f.base}/curl.log"\nprintf '${answer}'\n`);
 	// a person at the keyboard: inside a run the account values are read from the real home's state file only, which a test never reads
 	fs.rmSync(path.join(f.worktree, '.dev-factory/run.json'));
 	const env = (more = {}) => ({
@@ -1407,7 +1389,7 @@ test('verify pings the recorded address again, and down only forgets the record'
 	assert.equal(v.status, 0, v.stderr);
 	assert.match(v.stderr, /verify ok: remote staging/);
 	assert.ok(f.record().verifiedAt);
-	fs.writeFileSync(path.join(f.base, 'bin/curl'), `#!/bin/bash\nprintf '503'\n`, { mode: 0o755 });
+	writeStub(path.join(f.base, 'bin/curl'), `#!/bin/bash\nprintf '503'\n`);
 	const bad = f.run(['verify']);
 	assert.equal(bad.status, 1);
 	assert.match(bad.stderr, /verify FAILED for the remote environment staging/);
@@ -1482,7 +1464,7 @@ test('up seals the build files a setup step rewrote, and leaves alone a file the
 	// the ticket's own edit, made before the environment came up (an adopted worktree)
 	fs.writeFileSync(path.join(f.worktree, 'yarn.lock'), 'the ticket changed this\n');
 	// the setup step rewrites the lockfile
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -1495,7 +1477,6 @@ case "$*" in
   *) exit 1 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	f.run('up', '--key', 'APP-1');
 	const sealed = JSON.parse(fs.readFileSync(path.join(f.worktree, '.dev-factory/env-sealed.json'), 'utf8'));
@@ -1518,7 +1499,7 @@ function firmware(
 	const f = fixture({ environment });
 	const flag = (name) => path.join(f.base, name);
 	if (hasImage) fs.writeFileSync(flag('image'), '');
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -1538,7 +1519,6 @@ case "$*" in
   *) exit 1 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	if (qemuInImage) fs.writeFileSync(flag('qemu'), '');
 	return f;
@@ -1760,7 +1740,7 @@ const IOREG_ONE = `+-o USB JTAG/serial debug unit@01100000  <class IOUSBHostDevi
 function hilBench(f, boards) {
 	fs.writeFileSync(path.join(f.state, 'boards.json'), JSON.stringify({ boards }));
 	fs.writeFileSync(path.join(f.base, 'ioreg.out'), IOREG_ONE);
-	fs.writeFileSync(path.join(f.base, 'bin/ioreg'), `#!/bin/bash\ncat "${f.base}/ioreg.out"\n`, { mode: 0o755 });
+	writeStub(path.join(f.base, 'bin/ioreg'), `#!/bin/bash\ncat "${f.base}/ioreg.out"\n`);
 }
 const S3 = { id: 'cyd-1', chip: 'esp32s3', usbSerial: 'F4:12:FA:00:11:22', role: 'cyd', neverProvisioned: true };
 
@@ -1852,7 +1832,7 @@ function mixedFixture(environment, { projects = MIXED_PROJECTS, missing = [], ve
 	for (const p of projects) fs.mkdirSync(path.join(f.worktree, p.dir), { recursive: true });
 	fs.writeFileSync(path.join(f.worktree, '.dev-factory/run.json'), JSON.stringify(runJson));
 	const flag = (name) => path.join(f.base, name);
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.base, 'bin/docker'),
 		`#!/bin/bash
 echo "$@" >> "${f.base}/docker.log"
@@ -1871,7 +1851,6 @@ case "$*" in
   *) exit 1 ;;
 esac
 `,
-		{ mode: 0o755 },
 	);
 	return f;
 }

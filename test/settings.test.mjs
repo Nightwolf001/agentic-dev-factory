@@ -24,6 +24,7 @@ import {
 	stops,
 } from '../scripts/settings-lib.mjs';
 import { envValueProblem, parseEnvText, setEnvValue } from '../scripts/state-env.mjs';
+import { writeStub } from './stub.mjs';
 
 // every temporary folder a test makes is removed when the file is done
 const temps = [];
@@ -453,7 +454,7 @@ test('setEnvValue replaces a name where it stands, keeps the rest, writes mode 6
 function fakeClaude() {
 	const dir = tmp('df-fake-claude-');
 	const bin = path.join(dir, 'claude');
-	fs.writeFileSync(
+	writeStub(
 		bin,
 		`#!/usr/bin/env node
 const fs = require('node:fs');
@@ -472,7 +473,6 @@ if (args[0] === 'mcp' && (args[1] === 'add-json' || args[1] === 'remove')) {
 	fs.writeFileSync(file, JSON.stringify(doc));
 }
 `,
-		{ mode: 0o755 },
 	);
 	const log = path.join(dir, 'log.jsonl');
 	const calls = () =>

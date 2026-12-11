@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { realGit, realGitEnv } from './real-git.mjs';
+import { readStub, writeStub } from './stub.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const XCODE = '/Applications/Xcode.app/Contents/Developer';
@@ -88,3 +89,25 @@ test(
 		assert.throws(() => process.kill(-canary, 'SIGTERM'), { code: 'EPERM' });
 	},
 );
+
+test('a stand-in is a link to a shared script and behaves as a script of its own; rewriting one leaves the shared script alone', () => {
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-stub-'));
+	const file = path.join(bin, 'tool');
+	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+	const shared = ['sh', 'bash'].map((s) => path.join(ROOT, 'test/stubs', s));
+	const before = shared.map((f) => fs.readFileSync(f, 'utf8'));
+	for (const shell of ['sh', 'bash']) {
+		writeStub(file, `#!/bin/${shell}\necho "$0|$#|$2"\ncat\nexit 7\n`);
+		assert.ok(fs.lstatSync(file).isSymbolicLink());
+		const r = spawnSync('tool', ['a', 'b c'], { env, encoding: 'utf8', input: 'in\n' });
+		assert.deepEqual([r.status, r.stdout], [7, `${file}|2|b c\nin\n`]);
+	}
+	writeStub(file, readStub(file).replace('exit 7', 'exit 8'));
+	assert.equal(spawnSync('tool', [], { env }).status, 8);
+	writeStub(file, '#!/usr/bin/env node\nprocess.exit(9);\n');
+	assert.equal(spawnSync('tool', [], { env }).status, 9, 'another interpreter: a file of its own');
+	assert.deepEqual(
+		shared.map((f) => fs.readFileSync(f, 'utf8')),
+		before,
+	);
+});

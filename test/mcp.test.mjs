@@ -8,6 +8,7 @@ import { load, merge } from '../scripts/config.mjs';
 import { build, claudeSettingsFiles, strayPlugins } from '../scripts/factory-settings.mjs';
 import { allowRules, catalog, connectReport, disable, enable, recommend, status } from '../scripts/mcp.mjs';
 import { evaluateMcp } from '../scripts/mcp-guard-lib.mjs';
+import { writeStub } from './stub.mjs';
 
 const tmp = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-mcp-')), '.mcp.json');
 
@@ -417,7 +418,7 @@ const noManaged = () => ({ mcp: { user: [], local: {}, records: { user: {}, loca
 function fakeClaude() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fake-claude-'));
 	const bin = path.join(dir, 'claude');
-	fs.writeFileSync(
+	writeStub(
 		bin,
 		`#!/usr/bin/env node
 const fs = require('node:fs');
@@ -435,7 +436,6 @@ if (process.env.DF_FAKE_STORE && args[0] === 'mcp' && (args[1] === 'add-json' ||
 	fs.writeFileSync(file, JSON.stringify(doc));
 }
 `,
-		{ mode: 0o755 },
 	);
 	const log = path.join(dir, 'log.jsonl');
 	const calls = () =>
@@ -1587,7 +1587,7 @@ test('the doctor lists servers as the person, not as the unattended login the se
 	const { claudeListing } = await import('../scripts/mcp.mjs');
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-listing-'));
 	const fake = path.join(dir, 'claude');
-	fs.writeFileSync(fake, '#!/bin/sh\nif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "as token"; else echo "as person"; fi\n', { mode: 0o755 });
+	writeStub(fake, '#!/bin/sh\nif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo "as token"; else echo "as person"; fi\n');
 	const base = { PATH: process.env.PATH, DF_CLAUDE_BIN: fake, CLAUDE_CODE_OAUTH_TOKEN: 'from-env-local' };
 	// doctor.sh read the token from .env.local: the shell had not exported it (DF_SHELL_ENV_NAMES lacks it)
 	assert.equal(claudeListing({ ...base, DF_SHELL_ENV_NAMES: 'PATH HOME' }).trim(), 'as person');

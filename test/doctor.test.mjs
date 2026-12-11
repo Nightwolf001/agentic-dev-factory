@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const PLUGIN = path.resolve(import.meta.dirname, '..');
 const DOCTOR = path.join(PLUGIN, 'scripts/doctor.sh');
@@ -26,7 +27,7 @@ function machine({ installed = [], ghFailures = 0, usage = null, help = '' } = {
 		['config', 'user.email', 'dev@example.test'],
 	])
 		execFileSync('git', ['-C', repo, ...a]);
-	const stub = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+	const stub = (name, body) => writeStub(path.join(bin, name), `#!/bin/bash\n${body}\n`);
 	const plugins = path.join(root, 'plugins.txt');
 	fs.writeFileSync(plugins, installed.join('\n') + '\n');
 	// the usage probe speaks stream-json: it answers the get_usage request with the payload given, or not at all
@@ -177,7 +178,7 @@ function fakeDocker(m, contextShow) {
 		'esac',
 		'exit 1',
 	].join('\n');
-	fs.writeFileSync(path.join(m.root, 'bin', 'docker'), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+	writeStub(path.join(m.root, 'bin', 'docker'), `#!/bin/bash\n${body}\n`);
 }
 
 test('doctor names the engine context when the docker daemon answers', () => {
@@ -226,7 +227,7 @@ function firmwareDocker(m, images = []) {
 		'*) exit 1 ;;',
 		'esac',
 	].join('\n');
-	fs.writeFileSync(path.join(m.root, 'bin', 'docker'), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+	writeStub(path.join(m.root, 'bin', 'docker'), `#!/bin/bash\n${body}\n`);
 }
 
 test('doctor checks the pinned toolchain image of an idf environment and gives the pull command when it is missing', () => {
@@ -322,7 +323,7 @@ test('doctor reads the release from the running fw container of the checkout whe
 	firmwareDocker(m, ['espressif/idf:v6.0.1']);
 	// a recorded exec whose container answers with another release than the pin
 	const exec = path.join(m.root, 'bin', 'fw-exec');
-	fs.writeFileSync(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n', { mode: 0o755 });
+	writeStub(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n');
 	fs.mkdirSync(path.join(m.repo, '.dev-factory'));
 	fs.writeFileSync(path.join(m.repo, '.dev-factory', 'env.json'), JSON.stringify({ type: 'idf', exec }));
 	assert.match(m.run().stdout, /FAIL {2}ESP-IDF v6\.0 \(idf\.py --version in the running fw container\) is not the v6\.0\.1/);
@@ -574,7 +575,7 @@ test('doctor checks each firmware project of environment.firmware: its folder, i
 
 	// the release of the project's running service, from env.json's firmware record
 	const exec = path.join(m.root, 'bin', 'fw-exec');
-	fs.writeFileSync(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n', { mode: 0o755 });
+	writeStub(exec, '#!/bin/bash\n[ "$1 $2" = "idf.py --version" ] && echo "ESP-IDF v6.0" && exit 0\nexit 1\n');
 	fs.mkdirSync(path.join(m.repo, '.dev-factory'));
 	fs.writeFileSync(path.join(m.repo, '.dev-factory', 'env.json'), JSON.stringify({ firmware: { 'firmware/main': { toolchain: 'idf', exec } } }));
 	assert.match(m.run().stdout, /FAIL {2}firmware\/main: ESP-IDF v6\.0 \(idf\.py --version in the running fw container\) is not the v6\.0\.1/);

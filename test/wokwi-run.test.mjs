@@ -9,6 +9,7 @@ import { serialVerdict } from '../bin/qa.mjs';
 import { load, merge } from '../scripts/config.mjs';
 import { secretsReport } from '../scripts/mcp-scope.mjs';
 import { ledgerFile, minutesReport, plan, readToken, runOnce } from '../scripts/wokwi-run.mjs';
+import { writeStub } from './stub.mjs';
 
 const SCRIPT = new URL('../scripts/wokwi-run.mjs', import.meta.url).pathname;
 const TOKEN = 'wok_' + 'k'.repeat(40);
@@ -26,14 +27,13 @@ function setup({ token = TOKEN, wokwi = {} } = {}) {
 	fs.writeFileSync(path.join(worktree, '.dev-factory/run.json'), JSON.stringify({ key: 'FW-20', runId: '1765400000', role: 'builder' }));
 	if (token) fs.writeFileSync(path.join(state, '.env.local'), `WOKWI_CLI_TOKEN="${token}"\n`);
 	const docker = path.join(base, 'docker');
-	fs.writeFileSync(
+	writeStub(
 		docker,
 		`#!/bin/bash
 printf '%s\\n' "$@" > "${base}/args"
 [ "$WOKWI_CLI_TOKEN" = "${TOKEN}" ] && echo yes > "${base}/token"
 exit "\${FAKE_EXIT:-0}"
 `,
-		{ mode: 0o755 },
 	);
 	const cfg = merge(load(), { environment: { type: 'wokwi', idf: { version: 'v5.4.1' }, wokwi } });
 	const env = { ...process.env, DF_STATE_DIR: state, HOME: base };

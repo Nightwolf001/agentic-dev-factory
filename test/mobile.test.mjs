@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { inferPlatform, resolvePlatform, withClientLogs } from '../scripts/mobile-platform.mjs';
 import { load, merge, validate } from '../scripts/config.mjs';
+import { writeStub } from './stub.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const MOBILE = path.join(ROOT, 'scripts/mobile-env.sh');
@@ -134,7 +135,7 @@ function lane({ platform, mobile = {}, env = {}, record = {} } = {}) {
 			},
 		}),
 	);
-	const stub = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+	const stub = (name, body) => writeStub(path.join(bin, name), `#!/bin/bash\n${body}\n`);
 	const devices = path.join(home, 'adb-devices');
 	stub(
 		'adb',
@@ -623,11 +624,9 @@ test("down stops Metro's grandchildren and frees the port", async () => {
 	const { spawn } = await import('node:child_process');
 	const l = lane({ platform: 'ios', mobile: { start: 'metro-tree' } });
 	// a dev server that starts a child that starts its own child, as a package manager script does: the grandchild is the server
-	fs.writeFileSync(path.join(l.home, 'bin/metro-tree'), `#!/bin/bash\nbash -c 'sleep 61 & echo $! > "$HOME/grandchild.pid"; wait' &\nwait\n`, {
-		mode: 0o755,
-	});
+	writeStub(path.join(l.home, 'bin/metro-tree'), `#!/bin/bash\nbash -c 'sleep 61 & echo $! > "$HOME/grandchild.pid"; wait' &\nwait\n`);
 	// lsof answers for the Metro port from the file "listener" (pids), and gives the working folder recorded for each pid
-	fs.writeFileSync(
+	writeStub(
 		path.join(l.home, 'bin/lsof'),
 		`#!/bin/bash
 case "$*" in
@@ -637,7 +636,6 @@ case "$*" in
   *"-iTCP:8081 -sTCP:LISTEN"*) cat "${l.home}/listener" 2>/dev/null ;;
 esac
 exit 0`,
-		{ mode: 0o755 },
 	);
 	const up = l.run('up');
 	assert.equal(up.status, 0, up.stderr);

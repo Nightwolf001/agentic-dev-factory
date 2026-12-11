@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const ROOT = new URL('../', import.meta.url).pathname.replace(/\/$/, '');
 const SCRIPT = path.join(ROOT, 'scripts/scheduler.sh');
@@ -20,7 +21,7 @@ function fixture(config = {}) {
 	spawnSync('git', ['init', '-q'], { cwd: repo });
 	fs.writeFileSync(path.join(repo, 'dev-factory.config.json'), JSON.stringify(config));
 	// launchctl: bootstrap loads a label, bootout unloads it, print succeeds only for a loaded one
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'launchctl'),
 		`#!/bin/sh
 echo "launchctl $@" >> "$HOME/calls.log"
@@ -31,9 +32,8 @@ case "$1" in
 esac
 exit 0
 `,
-		{ mode: 0o755 },
 	);
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'gh'),
 		`#!/bin/sh
 echo "gh $@" >> "$HOME/calls.log"
@@ -44,16 +44,11 @@ case "$*" in
 esac
 exit 0
 `,
-		{ mode: 0o755 },
 	);
 	// claude and plutil are stubs too: install.sh must not reach the network or touch the real plugin set
 	// (claude lists no plugin as installed: plugins.mjs reads `plugin list --json`)
 	for (const n of ['claude', 'plutil'])
-		fs.writeFileSync(
-			path.join(bin, n),
-			`#!/bin/sh\necho "$0 $@" >> "$HOME/calls.log"\ncase "$*" in "plugin list --json"*) echo '[]' ;; esac\nexit 0\n`,
-			{ mode: 0o755 },
-		);
+		writeStub(path.join(bin, n), `#!/bin/sh\necho "$0 $@" >> "$HOME/calls.log"\ncase "$*" in "plugin list --json"*) echo '[]' ;; esac\nexit 0\n`);
 	const env = {
 		...process.env,
 		HOME: home,
@@ -364,10 +359,9 @@ test('install: optional plugins are installed by default, DF_INSTALL_OPTIONAL=0 
 	);
 	// a claude that cannot install
 	const h = fixture();
-	fs.writeFileSync(
+	writeStub(
 		path.join(h.home, 'bin/claude'),
 		'#!/bin/sh\ncase "$*" in "plugin install"*) exit 1 ;; "plugin list --json"*) echo "[]" ;; esac\nexit 0\n',
-		{ mode: 0o755 },
 	);
 	r = spawnSync('bash', [path.join(ROOT, 'scripts/install.sh'), '--apply'], { encoding: 'utf8', env: h.env, cwd: h.repo });
 	assert.equal(r.status, 1);
@@ -476,7 +470,7 @@ function passFixture(claudeResult, opts = {}) {
 				},
 			},
 		});
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.home, 'bin/claude'),
 		`#!/bin/sh
 case "$1 $2" in
@@ -503,9 +497,8 @@ if [ "$1" = -p ]; then
 fi
 cat "${out}"
 `,
-		{ mode: 0o755 },
 	);
-	fs.writeFileSync(path.join(f.home, 'bin/gh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+	writeStub(path.join(f.home, 'bin/gh'), '#!/bin/sh\nexit 0\n');
 	const state = path.join(f.home, 'state');
 	fs.mkdirSync(state, { recursive: true });
 	Object.assign(f.env, {

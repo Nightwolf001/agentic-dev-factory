@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const SCRIPT = path.resolve(import.meta.dirname, '../scripts/qa-login.sh');
 const PASSWORD = 'correct-horse-battery';
@@ -30,7 +31,7 @@ function fixture({ remote = true, maestroExit = 0 } = {}) {
 		}),
 	);
 	// a Maestro that records its arguments and its environment, and echoes what it was given the way a verbose run does
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'maestro'),
 		`#!/bin/bash
 echo "ARGV: $*" > "${home}/argv.txt"
@@ -39,7 +40,6 @@ echo "Running flow $4"
 echo "Input text $MAESTRO_QA_USER"
 echo "Input text $MAESTRO_QA_PASSWORD"
 exit ${maestroExit}`,
-		{ mode: 0o755 },
 	);
 	const env = {
 		...process.env,
