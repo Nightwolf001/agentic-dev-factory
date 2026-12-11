@@ -15,6 +15,16 @@ This directory is the factory itself: a Claude Code plugin that plans, builds, v
 -   `CONTRIBUTING.md` is the loop for a change; `test/hygiene.test.mjs` and `test/docs.test.mjs` sweep every tracked file (secrets, tracker sites, commands, links) and fail on a broken link or an unknown `dev-factory <command>`.
 -   Keep `README.md` (quick start) and the reference (details: one file per topic under `docs/reference/`, indexed by `docs/reference.md`) in step with commands, scripts and the flow when you change them. `claude plugin validate .` must pass.
 
+## Delegating work on the factory
+
+For an interactive session that hands changes to this directory to subagents. Every request re-sends the agent's whole context, so one agent that builds a whole feature pays for each file it read a hundred times over.
+
+-   Split a feature into tasks of about 20 requests, 30 at most, each for a fresh agent on `model: "opus"`: one behaviour with its tests, usually 1 to 3 files. Decide the split before the first agent starts. Do not go below about 15 requests, because every agent spends about 45k tokens before its first step: merge small edits of the same shape into one task. Tasks that edit the same files run one after the other.
+-   Give each agent a short handoff: the goal, the decisions already made, the exact files and line ranges, the test command, and what is out of scope. The agent should make its first edit within 5 to 8 requests; if it has to explore for longer, small tasks cost more than large ones. Do not paste file contents or the previous agent's log.
+-   When the files are not known yet, send a separate read-only agent first, with `model: "sonnet"`, and have it return at most a page of paths, line ranges and findings. The builder gets that page, not the files behind it.
+-   Tell every agent to search first and read only the section it needs. The long files (`bin/qa.mjs`, `scripts/guard-lib.mjs`, `scripts/cleanup.mjs`, `scripts/e2e-env.sh`) are never read whole, and long command output is filtered or cut.
+-   An agent whose task turns out larger than its handoff stops at a working state and returns what is done, what is left and where, so that a fresh agent continues.
+
 ## Where things are
 
 | Concern                            | File                                                                                                                                                                                                |
