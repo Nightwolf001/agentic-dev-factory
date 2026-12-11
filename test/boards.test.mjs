@@ -15,8 +15,10 @@ import {
 	freeCount,
 	heldBoard,
 	listBoards,
+	identifyBoard,
 	parseIoreg,
 	portResolver,
+	serialPorts,
 	release,
 	removeBoard,
 } from '../scripts/boards.mjs';
@@ -229,6 +231,180 @@ test('macOS: the port comes from ioreg, by the serial number of the device above
 	assert.equal(resolve('KB1'), null, 'a device with no serial port');
 	assert.equal(resolve('NOPE'), null);
 	assert.equal(calls, 1, 'the system is read once');
+});
+
+// Two boards behind a hub beside a keyboard: the hub's whole tree is one block, so each port belongs to the nearest device above it.
+const HUB_IOREG = `+-o USB2.0 Hub@01100000  <class IOUSBHostDevice, id 0x1, registered>
+  | {
+  |   "locationID" = 17825792
+  | }
+  |
+  +-o USB2.0 Hub@01100000  <class AppleUSB20Hub, id 0x2, registered>
+  | +-o AppleUSB20HubPort@01110000  <class AppleUSB20HubPort, id 0x3>
+  | | +-o USB Keyboard@01110000  <class IOUSBHostDevice, id 0x4, registered>
+  | |     {
+  | |       "USB Serial Number" = "KB1"
+  | |     }
+  | |
+  | +-o AppleUSB20HubPort@01120000  <class AppleUSB20HubPort, id 0x5>
+  | | +-o USB Serial@01120000  <class IOUSBHostDevice, id 0x6, registered>
+  | |   | {
+  | |   |   "iSerialNumber" = 0
+  | |   | }
+  | |   |
+  | |   +-o IOUSBHostInterface@0  <class IOUSBHostInterface, id 0x7>
+  | |     +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x8>
+  | |         {
+  | |           "IOCalloutDevice" = "/dev/cu.usbserial-1120"
+  | |         }
+  | |
+  | +-o AppleUSB20HubPort@01132000  <class AppleUSB20HubPort, id 0x9>
+  |   +-o USB JTAG@01132000  <class IOUSBHostDevice, id 0xa, registered>
+  |     | {
+  |     |   "USB Serial Number" = "SN-jtag"
+  |     | }
+  |     |
+  |     +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0xb>
+  |         {
+  |           "IOCalloutDevice" = "/dev/cu.usbmodem11321"
+  |         }
+`;
+
+test("macOS: behind a hub a port is its own device's, never matched to the serial of the device listed before it", () => {
+	assert.deepEqual(
+		[...parseIoreg(HUB_IOREG)],
+		[['SN-jtag', '/dev/cu.usbmodem11321']],
+		'the keyboard has no port, and the CH340 under it has no serial',
+	);
+	const opts = { platform: 'darwin', run: () => ({ status: 0, stdout: HUB_IOREG }) };
+	assert.deepEqual(serialPorts(opts), [
+		{ port: '/dev/cu.usbserial-1120', serial: null, location: '1-1.2' },
+		{ port: '/dev/cu.usbmodem11321', serial: 'SN-jtag', location: '1-1.3.2' },
+	]);
+	const resolve = portResolver(opts);
+	assert.equal(resolve('KB1'), null);
+	assert.equal(resolve({ location: '1-1.2' }), '/dev/cu.usbserial-1120');
+	assert.equal(resolve({ location: '1-1' }), null, 'the hub itself, not what is plugged into it');
+	assert.equal(resolve({ location: '1-1.4' }), null);
+});
+
+test('Linux: a USB location resolves through sysfs, to the tty of that device and no other', () => {
+	const tree = {
+		'/sys/bus/usb/devices': ['usb1', '1-1', '1-1:1.0', '1-1.2', '1-1.2:1.0', '1-1.20', '1-1.20:1.0', '1-1.3', '1-1.3:1.0', '1-1.3:1.1'],
+		'/sys/bus/usb/devices/1-1:1.0': ['driver'],
+		'/sys/bus/usb/devices/1-1.2:1.0': ['driver', 'ttyUSB0'],
+		'/sys/bus/usb/devices/1-1.20:1.0': ['ttyUSB7'],
+		'/sys/bus/usb/devices/1-1.3:1.0': ['tty'],
+		'/sys/bus/usb/devices/1-1.3:1.0/tty': ['ttyACM0'],
+		'/sys/bus/usb/devices/1-1.3:1.1': [],
+	};
+	const opts = {
+		platform: 'linux',
+		readdir: (d) => {
+			if (!tree[d]) throw new Error('ENOENT');
+			return tree[d];
+		},
+		readFile: (f) => {
+			if (f === '/sys/bus/usb/devices/1-1.3/serial') return 'SN-acm\n';
+			throw new Error('ENOENT');
+		},
+	};
+	const resolve = portResolver(opts);
+	assert.equal(resolve({ location: '1-1.2' }), '/dev/ttyUSB0');
+	assert.equal(resolve({ location: '1-1.3' }), '/dev/ttyACM0');
+	assert.equal(resolve({ location: '1-1' }), null);
+	assert.equal(resolve({ location: '1-9' }), null);
+	assert.deepEqual(serialPorts(opts), [
+		{ port: '/dev/ttyUSB0', serial: null, location: '1-1.2' },
+		{ port: '/dev/ttyUSB7', serial: null, location: '1-1.20' },
+		{ port: '/dev/ttyACM0', serial: 'SN-acm', location: '1-1.3' },
+	]);
+});
+
+// ---- a board whose USB chip has no serial number: found by its USB socket, known by its MAC address ----
+
+const MAC = '02:00:00:aa:bb:01';
+const OTHER_MAC = '02:00:00:aa:bb:02';
+const socketBoard = (id, over = {}) => ({ id, chip: 'esp32', usbSerial: null, usbLocation: '1-1.2', mac: MAC, neverProvisioned: true, ...over });
+const atSocket = (u) => (u?.location ? `/dev/cu.usbserial-${u.location.replace(/\D/g, '')}` : null);
+
+test('a board with no USB serial number joins by its USB location and MAC address, both checked and neither shared', () => {
+	const b = bench();
+	const base = { id: 'cyd-1', chip: 'esp32', neverProvisioned: true };
+	const add = (o, opts = {}) => addBoard({ ...base, ...o }, { file: b.file, ...opts });
+	assert.match(add({}).problems.join(), /--usb-serial.*--usb-location.*--mac/);
+	assert.match(add({ usbLocation: '1-1.2' }).problems.join(), /--mac/);
+	assert.match(add({ mac: MAC }).problems.join(), /--usb-location/);
+	assert.match(add({ usbLocation: '/dev/cu.x', mac: 'zz' }).problems.join('\n'), /--usb-location must[^]*--mac must/);
+	assert.match(add({ usbSerial: 'ABC', usbLocation: '1-1.2', mac: MAC }).problems.join(), /not both/);
+	const classic = (mac) => ({ ABS_DONE_0: { value: false }, MAC: { value: `${mac} (CRC 0x64 OK)` } });
+	assert.match(add({ usbLocation: '1-1.2', mac: MAC }, { efuse: classic(OTHER_MAC) }).problems.join(), /eFuse summary is of another chip/);
+	const ok = add({ usbLocation: '1-1.2', mac: MAC.toUpperCase() }, { efuse: classic(MAC) });
+	assert.equal(ok.ok, true, ok.problems?.join());
+	assert.equal(ok.board.mac, MAC);
+	assert.match(add({ id: 'cyd-2', usbLocation: '1-1.2', mac: OTHER_MAC }).problems.join(), /USB location 1-1\.2 is registered already/);
+	assert.match(add({ id: 'cyd-2', usbLocation: '1-1.3', mac: MAC }).problems.join(), /MAC address .* is registered already/);
+	assert.equal(add({ id: 'cyd-2', usbLocation: '1-1.3', mac: OTHER_MAC }).ok, true);
+	assert.equal(add({ id: 'sn', usbSerial: 'ABC' }).ok, true, 'a board with a serial is not a duplicate of those without one');
+});
+
+test('the CLI registers a board by location and MAC and lists both', () => {
+	const b = bench();
+	const env = { ...process.env, DF_STATE_DIR: b.machine };
+	const cli = (...args) => spawnSync(process.execPath, [BOARDS, ...args], { env, encoding: 'utf8' });
+	const ok = cli('add', '--id', 'cyd-1', '--chip', 'esp32', '--usb-location', '1-1.2', '--mac', MAC, '--never-provisioned');
+	assert.equal(ok.status, 0, ok.stderr);
+	assert.match(ok.stdout, /USB location 1-1\.2, MAC 02:00:00:aa:bb:01/);
+	assert.match(cli('list').stdout, /cyd-1 {2}esp32 .*USB location 1-1\.2, MAC 02:00:00:aa:bb:01.*free/);
+});
+
+test('a claim of a board found by its socket checks the chip there: another chip is never claimed, and its lock is given back', () => {
+	const b = bench([socketBoard('cyd-1')]);
+	const args = { worktree: b.wt('one'), key: 'FW-1', pid: process.pid, file: b.file, dir: b.dir, resolve: atSocket, ...live };
+	const wrong = claim({ ...args, identify: () => ({ state: 'wrong', mac: OTHER_MAC }) });
+	assert.equal(wrong.ok, false);
+	assert.equal(wrong.code, 75);
+	assert.match(wrong.reason, /cyd-1.*another chip.*02:00:00:aa:bb:02/);
+	assert.equal(fs.existsSync(path.join(b.dir, 'cyd-1.lock')), false, 'the lock is free again');
+	const ok = claim({
+		...args,
+		identify: (board, port) => {
+			assert.equal(port, '/dev/cu.usbserial-112');
+			assert.ok(fs.existsSync(path.join(b.dir, 'cyd-1.lock')), 'the chip is reset only under the lock');
+			return { state: 'ok', mac: MAC };
+		},
+	});
+	assert.equal(ok.ok, true, ok.reason);
+	assert.equal(heldBoard({ worktree: b.wt('one'), dir: b.dir, ...live }).mac, MAC, 'the walk gets the MAC to check');
+	let asked = 0;
+	const busy = claim({ ...args, worktree: b.wt('two'), identify: () => (asked++, { state: 'ok' }) });
+	assert.equal(busy.ok, false);
+	assert.equal(asked, 0, 'a board another run holds is never reset');
+});
+
+test('a board that does not answer is still claimed, so the walk can climb the recovery ladder; a board with a serial is not read at all', () => {
+	const b = bench([socketBoard('cyd-1')]);
+	const args = { key: 'FW-1', pid: process.pid, file: b.file, dir: b.dir, ...live };
+	assert.equal(claim({ ...args, worktree: b.wt('one'), resolve: atSocket, identify: () => ({ state: 'unread' }) }).ok, true);
+	const s = bench([board('a')]);
+	const never = () => assert.fail('a board with a USB serial number is not reset by a claim');
+	assert.equal(claim({ ...args, worktree: s.wt('one'), file: s.file, dir: s.dir, resolve: everyPlugged, identify: never }).ok, true);
+});
+
+test('identifyBoard asks esptool once and tells the right chip, another chip and no answer apart', () => {
+	const calls = [];
+	const answer = (status, stdout) => (cmd, args) => (calls.push([cmd, ...args]), { status, stdout, stderr: '' });
+	const b = socketBoard('cyd-1');
+	assert.equal(identifyBoard(b, '/dev/cu.x', { python: 'py', exec: answer(0, `Chip is ESP32\nMAC: ${MAC}\n`) }).state, 'ok');
+	assert.deepEqual(calls[0], ['py', '-m', 'esptool', '--chip', 'esp32', '--port', '/dev/cu.x', 'chip_id']);
+	// esptool 5 pads the value; a C6 prints its long address and then the base one
+	assert.equal(identifyBoard(b, 'p', { exec: answer(0, `MAC:                ${MAC.toUpperCase()}\n`) }).state, 'ok');
+	assert.equal(identifyBoard(b, 'p', { exec: answer(0, `MAC: 02:00:00:ff:fe:aa:bb:01\nBASE MAC: ${MAC}\n`) }).state, 'ok');
+	const wrong = identifyBoard(b, 'p', { exec: answer(0, `MAC: ${OTHER_MAC}\n`) });
+	assert.deepEqual([wrong.state, wrong.mac], ['wrong', OTHER_MAC]);
+	assert.equal(identifyBoard(b, 'p', { exec: answer(2, 'Failed to connect to ESP32\n') }).state, 'unread');
+	assert.equal(identifyBoard(b, 'p', { exec: answer(0, 'no address here\n') }).state, 'unread');
+	assert.equal(identifyBoard(b, 'p', { exec: () => ({ status: null, error: { code: 'ENOENT' } }) }).state, 'unread');
 });
 
 test('Linux: the port is the /dev/serial/by-id name that carries the serial as a word of its own', () => {
@@ -571,6 +747,7 @@ test('a run reads the bench but never adds, removes, claims or releases a board,
 	for (const c of [
 		'dev-factory boards add --id x --chip esp32 --usb-serial A --never-provisioned',
 		'dev-factory boards remove --id x',
+		'dev-factory boards add --id x --chip esp32 --usb-location 1-1.2 --mac 02:00:00:aa:bb:01 --never-provisioned',
 		`node ${plugin}/scripts/boards.mjs add --id x --chip esp32 --usb-serial A --never-provisioned`,
 		`node ${plugin}/scripts/boards.mjs claim --worktree /work/app --key FW-1`,
 		`node ${plugin}/scripts/boards.mjs release --worktree /other`,

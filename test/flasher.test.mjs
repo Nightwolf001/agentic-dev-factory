@@ -139,6 +139,44 @@ test('a walk with no board held, or a board not on its port, is infra_error and 
 	assert.equal(calls.length, 0, 'pytest never started');
 });
 
+test('a board known by its MAC address is checked before every flash: another chip is never flashed nor recovered', () => {
+	const MAC = '02:00:00:aa:bb:01';
+	const board = { ...BOARD, usbSerial: null, mac: MAC };
+	const bench = (id) => {
+		const calls = [];
+		const run = (cmd, argv) => {
+			calls.push(argv[1]);
+			return argv[1] === 'esptool' ? { stderr: '', signal: null, ...id } : { status: 0, stdout: GOOD, stderr: '', signal: null };
+		};
+		return { run, calls };
+	};
+	const root = fwTree();
+	const ok = bench({ status: 0, stdout: `MAC: ${MAC}\n` });
+	const out = walkIn(root, { run: ok.run, board });
+	assert.equal(out.verdict, 'pass', out.summary);
+	assert.deepEqual(ok.calls, ['esptool', 'pytest']);
+	assert.equal(fs.readFileSync(path.join(root, out.log), 'utf8'), GOOD, 'the log stays the capture the verdict was judged on');
+
+	const recover = () => assert.fail('the ladder is not climbed on another chip');
+	const wrong = bench({ status: 0, stdout: 'MAC: 02:00:00:aa:bb:02\n' });
+	const no = walkIn(root, { run: wrong.run, board, recover });
+	assert.equal(no.verdict, 'infra_error');
+	assert.match(no.summary, /wrong board/);
+	assert.deepEqual(wrong.calls, ['esptool'], 'pytest never started, so nothing was flashed');
+
+	const mute = bench({ status: 0, stdout: 'nothing to read\n' });
+	const unread = walkIn(root, { run: mute.run, board, recover });
+	assert.equal(unread.verdict, 'infra_error');
+	assert.match(unread.summary, /could not be read/);
+	assert.deepEqual(mute.calls, ['esptool']);
+
+	let climbed = null;
+	const stuck = bench({ status: 2, stdout: NO_CONNECT });
+	const s = walkIn(root, { run: stuck.run, board, recover: (o) => ((climbed = o.problem), { attempted: false }) });
+	assert.equal(s.verdict, 'infra_error');
+	assert.equal(climbed, 'esptool could not connect', 'a board that does not answer gets the ladder, as any other');
+});
+
 // ---- the recovery ladder inside a walk ----
 
 // The held board on a bench of its own, and a recover() that climbs the real ladder against it with no real command run.
