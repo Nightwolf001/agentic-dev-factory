@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { realGit, realGitEnv } from './real-git.mjs';
+import { longestFirst } from './run.mjs';
+import { readStub, writeStub } from './stub.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const XCODE = '/Applications/Xcode.app/Contents/Developer';
@@ -88,3 +90,54 @@ test(
 		assert.throws(() => process.kill(-canary, 'SIGTERM'), { code: 'EPERM' });
 	},
 );
+
+test('a stand-in is a link to a shared script and behaves as a script of its own; rewriting one leaves the shared script alone', () => {
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-stub-'));
+	const file = path.join(bin, 'tool');
+	const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+	const shared = ['sh', 'bash'].map((s) => path.join(ROOT, 'test/stubs', s));
+	const before = shared.map((f) => fs.readFileSync(f, 'utf8'));
+	for (const shell of ['sh', 'bash']) {
+		writeStub(file, `#!/bin/${shell}\necho "$0|$#|$2"\ncat\nexit 7\n`);
+		assert.ok(fs.lstatSync(file).isSymbolicLink());
+		const r = spawnSync('tool', ['a', 'b c'], { env, encoding: 'utf8', input: 'in\n' });
+		assert.deepEqual([r.status, r.stdout], [7, `${file}|2|b c\nin\n`]);
+	}
+	writeStub(file, readStub(file).replace('exit 7', 'exit 8'));
+	assert.equal(spawnSync('tool', [], { env }).status, 8);
+	writeStub(file, '#!/usr/bin/env node\nprocess.exit(9);\n');
+	assert.equal(spawnSync('tool', [], { env }).status, 9, 'another interpreter: a file of its own');
+	assert.deepEqual(
+		shared.map((f) => fs.readFileSync(f, 'utf8')),
+		before,
+	);
+});
+
+test('run.mjs starts the long files first, runs every file it is given, and fails when a test fails', () => {
+	assert.deepEqual(longestFirst(['t/a.test.mjs', 't/qa.test.mjs', 't/e2e-env.test.mjs', 't/doctor-x.test.mjs', 't/qa-x.test.mjs']), [
+		't/doctor-x.test.mjs',
+		't/e2e-env.test.mjs',
+		't/qa.test.mjs',
+		't/a.test.mjs',
+		't/qa-x.test.mjs',
+	]);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-run-'));
+	const file = (name, body) => {
+		fs.writeFileSync(path.join(dir, name), `import { test } from 'node:test';\n${body}`);
+		return path.join(dir, name);
+	};
+	const good = file('good.test.mjs', "test('one', () => {});\ntest('two', () => {});\n");
+	const bad = file('bad.test.mjs', "test('three', () => {\n\tthrow new Error('no');\n});\n");
+	// a runner started inside a test would report to that test's runner through this variable
+	const env = { ...process.env };
+	delete env.NODE_TEST_CONTEXT;
+	const run = (...a) => spawnSync(process.execPath, [path.join(ROOT, 'test/run.mjs'), ...a], { env, encoding: 'utf8' });
+	const ok = run(good);
+	assert.equal(ok.status, 0, ok.stdout);
+	assert.match(ok.stdout, /^# pass 2$/m);
+	const no = run(good, bad);
+	assert.equal(no.status, 1);
+	assert.match(no.stdout, /^not ok \d+ - three$/m);
+	assert.match(no.stdout, /^# tests 3$/m);
+	assert.match(run('--pattern', '^one$', good).stdout, /^# pass 1$/m);
+});

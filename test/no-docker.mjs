@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { writeStub } from './stub.mjs';
 
 let bin = null;
 
@@ -19,8 +20,7 @@ exit 1
 export function noDockerBin() {
 	if (bin) return bin;
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-test-nodocker-'));
-	fs.writeFileSync(path.join(dir, 'docker'), SCRIPT, { mode: 0o755 });
-	fs.chmodSync(path.join(dir, 'docker'), 0o755);
+	writeStub(path.join(dir, 'docker'), SCRIPT);
 	process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 	bin = dir;
 	return bin;

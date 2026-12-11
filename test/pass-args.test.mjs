@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const ROOT = new URL('../', import.meta.url).pathname.replace(/\/$/, '');
 const tmp = (prefix) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -81,9 +82,9 @@ function improveFixture() {
 		path.join(repo, 'dev-factory.config.json'),
 		JSON.stringify({ tasks: { source: 'local' }, sources: { local: { dir: '.factory/tasks' } } }),
 	);
-	fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho "$@" >> "${path.join(home, 'git-calls')}"\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
-	fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-	fs.writeFileSync(
+	writeStub(path.join(bin, 'git'), `#!/bin/sh\necho "$@" >> "${path.join(home, 'git-calls')}"\nexec "${realGit}" "$@"\n`);
+	writeStub(path.join(bin, 'gh'), '#!/bin/sh\nexit 0\n');
+	writeStub(
 		path.join(bin, 'claude'),
 		`#!/bin/sh
 case "$1 $2" in
@@ -94,7 +95,6 @@ case "$1" in --version) echo "9.9.9"; exit 0 ;; esac
 printf '%s\\n' "$@" > "${path.join(home, 'claude-args')}"
 echo '{"type":"result","result":"improve: findings=0"}'
 `,
-		{ mode: 0o755 },
 	);
 	const env = {
 		...process.env,
@@ -160,7 +160,7 @@ test('improve.sh without arguments is unchanged: it fetches, keeps the prompt, k
 // Holds the pass lock the way a live pass does: this process's pid and a start time. A stand-in `ps` first on the path reports that same
 // start time for any pid, so the check does not depend on the real `ps` (a restricted test sandbox may refuse it).
 const STARTED = 'Mon Jan  1 00:00:00 2001';
-const standInPs = (f) => fs.writeFileSync(path.join(f.home, 'bin', 'ps'), `#!/bin/sh\necho "${STARTED}"\n`, { mode: 0o755 });
+const standInPs = (f) => writeStub(path.join(f.home, 'bin', 'ps'), `#!/bin/sh\necho "${STARTED}"\n`);
 function holdLock(f) {
 	const started = STARTED;
 	standInPs(f);
@@ -190,7 +190,7 @@ test('a dry run whose doctor fails prints the failure and the log path; a real p
 	t.after(() => fs.rmSync(f.home, { recursive: true, force: true }));
 	standInPs(f);
 	// the doctor needs claude on the path: without it the pass stops at the preflight
-	fs.writeFileSync(path.join(f.home, 'bin', 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+	writeStub(path.join(f.home, 'bin', 'claude'), '#!/bin/sh\nexit 1\n');
 	const dry = f.run('--dry-run');
 	assert.equal(dry.status, 1, dry.stderr);
 	assert.match(dry.stderr, /improve: dry run stopped: the doctor failed \(log: .*improve\.log\)/);

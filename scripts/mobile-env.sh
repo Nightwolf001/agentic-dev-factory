@@ -38,7 +38,13 @@ STATE_DIR="${DF_STATE_DIR:-$HOME/.dev-factory}"
 # devices and host ports belong to the machine: a repository's own state folder keeps their claims in the machine folder above it
 MACHINE_DIR="$STATE_DIR"; [ "$(dirname "$STATE_DIR")" = "$HOME/.dev-factory" ] && MACHINE_DIR="$HOME/.dev-factory"
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-cfg() { node "$SELF_DIR/config.mjs" get "mobile.$1" 2>/dev/null || true; }
+# the settings this script reads, in one start of node; read again below, once it works in the app's folder
+. "$SELF_DIR/settings-once.sh"
+MOBILE_SETTINGS=(metroPort appDir appId androidAppId androidAvd androidReversePorts iosAutofillOff nativeInputs androidNativeInputs
+  prepare install pods start deviceSetup androidDeviceSetup build androidBuild open androidOpen)
+load_settings() { settings_load "${MOBILE_SETTINGS[@]/#/mobile.}"; }
+load_settings
+cfg() { setting "mobile.$1"; }
 PINNED_PORT="${DF_METRO_PORT:-}"
 BASE_PORT="$(cfg metroPort)"; BASE_PORT="${BASE_PORT:-8081}"; METRO_PORT="${PINNED_PORT:-$BASE_PORT}"
 WORKTREE="$(pwd)"; cmd="${1:-}"; [ -n "$cmd" ] && shift
@@ -324,6 +330,7 @@ do_up() {
   fi
 
   cd "$APP" || exit 1
+  load_settings
   local step p
   step="$(mobile_cmd prepare)"; [ -z "$step" ] || bash -c "$step" >&2 || die "prepare failed: $step"
   step="$(mobile_cmd install)"; if [ -n "$step" ] && [ ! -d node_modules ]; then log "$step"; bash -c "$step" >&2 || die "install failed"; fi

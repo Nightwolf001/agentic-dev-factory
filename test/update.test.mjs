@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { checkCopy, installedCopies, latestOffered, pruneCandidates, syncAfterUpdate, syncRoot, update } from '../scripts/update.mjs';
+import { writeStub } from './stub.mjs';
 
 const OLD = Date.now() - 72 * 3600_000;
 
@@ -261,7 +262,7 @@ test('after a successful update the CLI syncs mcp and plugins; --check and a fai
 		"import fs from 'node:fs'; fs.appendFileSync(process.env.DF_SYNC_LOG, process.argv.slice(2).join(' ') + '\\n');\n",
 	);
 	const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'df-upd-bin-'));
-	fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nexit "${DF_FAKE_EXIT:-0}"\n', { mode: 0o755 });
+	writeStub(path.join(bin, 'claude'), '#!/bin/sh\nexit "${DF_FAKE_EXIT:-0}"\n');
 	const log = path.join(bin, 'sync.log');
 	const run = (args, env = {}) =>
 		spawnSync(process.execPath, [new URL('../scripts/update.mjs', import.meta.url).pathname, ...args], {

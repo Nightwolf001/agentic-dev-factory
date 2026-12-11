@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const ROOT = new URL('../', import.meta.url).pathname.replace(/\/$/, '');
 const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
@@ -125,11 +126,7 @@ test('install --apply writes a launcher that runs the newest cached copy, an env
 	git('commit', '-q', '--allow-empty', '-m', 'x');
 	// claude and launchctl are not the point: record what would have been asked of them (claude has no plugin installed)
 	for (const n of ['claude', 'launchctl', 'plutil'])
-		fs.writeFileSync(
-			path.join(bin, n),
-			'#!/bin/sh\necho "$0 $@" >> "$HOME/calls.log"\ncase "$*" in "plugin list --json"*) echo "[]" ;; esac\nexit 0\n',
-			{ mode: 0o755 },
-		);
+		writeStub(path.join(bin, n), '#!/bin/sh\necho "$0 $@" >> "$HOME/calls.log"\ncase "$*" in "plugin list --json"*) echo "[]" ;; esac\nexit 0\n');
 	const env = {
 		...process.env,
 		HOME: home,
@@ -150,7 +147,7 @@ test('install --apply writes a launcher that runs the newest cached copy, an env
 	const cache = path.join(home, '.claude/plugins/cache/dev-factory/dev-factory');
 	for (const v of ['0.9.0', '0.10.0']) {
 		fs.mkdirSync(path.join(cache, v, 'bin'), { recursive: true });
-		fs.writeFileSync(path.join(cache, v, 'bin/dev-factory'), `#!/bin/sh\necho "version ${v} $@"\n`, { mode: 0o755 });
+		writeStub(path.join(cache, v, 'bin/dev-factory'), `#!/bin/sh\necho "version ${v} $@"\n`);
 	}
 	assert.equal(spawnSync(launcher, ['hello'], { encoding: 'utf8', env }).stdout.trim(), 'version 0.10.0 hello');
 	fs.rmSync(path.join(home, '.claude'), { recursive: true });

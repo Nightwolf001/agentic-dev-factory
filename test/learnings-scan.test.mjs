@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { writeStub } from './stub.mjs';
 
 const script = new URL('../scripts/learnings-scan.mjs', import.meta.url).pathname;
 
@@ -21,9 +22,7 @@ function scan(prs, args) {
 	const bin = path.join(dir, 'bin');
 	fs.mkdirSync(bin);
 	fs.writeFileSync(path.join(dir, 'prs.json'), JSON.stringify(prs));
-	fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> "${dir}/args.log"; done\ncat "${dir}/prs.json"\n`, {
-		mode: 0o755,
-	});
+	writeStub(path.join(bin, 'gh'), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> "${dir}/args.log"; done\ncat "${dir}/prs.json"\n`);
 	try {
 		const r = spawnSync(process.execPath, [script, 'candidates', ...args], {
 			encoding: 'utf8',
@@ -118,7 +117,7 @@ function index(prs, args, { before } = {}) {
 	fs.mkdirSync(bin);
 	fs.mkdirSync(state);
 	fs.writeFileSync(path.join(dir, 'prs.json'), JSON.stringify(prs));
-	fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\necho called >> "${dir}/calls"\ncat "${dir}/prs.json"\n`, { mode: 0o755 });
+	writeStub(path.join(bin, 'gh'), `#!/bin/sh\necho called >> "${dir}/calls"\ncat "${dir}/prs.json"\n`);
 	const file = path.join(state, 'learnings.jsonl');
 	if (before) before(file);
 	try {

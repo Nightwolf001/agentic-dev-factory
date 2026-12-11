@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { readManaged, writeManaged } from '../scripts/mcp-scope.mjs';
 import { applyPlugins, desiredPlugins, legacyLocalNotes, planPlugins, pluginCatalog, userKept } from '../scripts/plugins.mjs';
+import { writeStub } from './stub.mjs';
 
 const SCRIPT = new URL('../scripts/plugins.mjs', import.meta.url).pathname;
 const SP = 'superpowers@claude-plugins-official';
@@ -28,7 +29,7 @@ const entry = (id, scope = 'user', more = {}) => ({ id, scope, enabled: true, ..
 function fakeClaude() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fake-claude-'));
 	const bin = path.join(dir, 'claude');
-	fs.writeFileSync(
+	writeStub(
 		bin,
 		`#!/usr/bin/env node
 const fs = require('node:fs');
@@ -38,7 +39,6 @@ if (args[0] === 'plugin' && args[1] === 'list') { console.log(process.env.DF_FAK
 if ((process.env.DF_FAKE_FAIL || '').split(',').includes(args[2])) { console.error('boom ' + args[2]); process.exit(1); }
 if (process.env.DF_FAKE_GONE && args[1] === 'uninstall') { console.error('Plugin ' + args[2] + ' is not installed'); process.exit(1); }
 `,
-		{ mode: 0o755 },
 	);
 	const log = path.join(dir, 'log.jsonl');
 	const calls = () =>

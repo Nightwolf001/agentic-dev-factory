@@ -14,13 +14,15 @@ This repository is the factory itself. Read `README.md` for what it does and `AG
 ## The checks
 
 ```bash
-node --test test/*.test.mjs                        # tests
+node --test test/*.test.mjs                        # tests (node test/run.mjs: the same, longest files first)
 npx prettier@3.2.5 --check "**/*.{md,json,mjs}"    # formatting (--write fixes); do not run npm install on the host
 bash scripts/lint-vocabulary.sh                    # vocabulary lint
 claude plugin validate .                           # plugin manifest
 ```
 
 The factory may be live on your Mac while you work on it. `test/sandboxed.sh` runs the same tests on a copy of your checkout in a sandbox (`test/sandbox/suite.sb`): nothing outside the copy is written, your factory state and Claude settings are not read, and no process outside is stopped. It takes test files and `--pattern <regex>` to run a part, and prints the failed tests, the totals and the time. A few tests fail only in there, so compare with a run on the base branch.
+
+Two habits keep the suite fast. Write a stand-in program (a fake `docker`, `claude`, `gh`) with `writeStub` of `test/stub.mjs`, because macOS takes about 0.3 s over the first start of every new script. Split a test file that runs for more than a minute, because the tests of one file run one after another; what the parts share goes in a `<name>-fixtures.mjs`.
 
 ## Rules that are easy to break
 

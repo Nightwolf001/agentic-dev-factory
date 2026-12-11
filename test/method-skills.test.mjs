@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { load } from '../scripts/config.mjs';
 import { build, passPlugins } from '../scripts/factory-settings.mjs';
 import { desiredPlugins, pluginCatalog } from '../scripts/plugins.mjs';
+import { writeStub } from './stub.mjs';
 
 const SP = 'superpowers@claude-plugins-official';
 const MP = 'mattpocock-skills@claude-plugins-official';
@@ -292,7 +293,7 @@ function fakeClaudeBin(script = '') {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-fake-claude-'));
 	const bin = path.join(dir, 'claude');
 	const log = path.join(dir, 'log.jsonl');
-	fs.writeFileSync(
+	writeStub(
 		bin,
 		`#!/usr/bin/env node
 const fs = require('node:fs');
@@ -300,7 +301,6 @@ const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
 ${script}
 `,
-		{ mode: 0o755 },
 	);
 	const calls = () =>
 		fs.existsSync(log)

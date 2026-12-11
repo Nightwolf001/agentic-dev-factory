@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { load, validate } from '../scripts/config.mjs';
 import { account, accountProblems, accountVars, allAccounts, ciAllowed, offered, remoteVars } from '../scripts/qa-accounts.mjs';
 import { evaluate } from '../scripts/guard-lib.mjs';
+import { writeStub } from './stub.mjs';
 
 const SCRIPTS = path.resolve(import.meta.dirname, '../scripts');
 // obviously fake values: none of them is a real account
@@ -119,13 +120,12 @@ function fixture({
 	);
 	if (envJson)
 		fs.writeFileSync(path.join(wt, '.dev-factory/env.json'), JSON.stringify({ device: { platform: 'ios', udid: 'UDID-1' }, ...envJson }));
-	fs.writeFileSync(
+	writeStub(
 		path.join(bin, 'maestro'),
 		`#!/bin/bash
 env | grep '^MAESTRO_' > "${home}/maestro-env.txt"
 echo "Input text $MAESTRO_QA_PASSWORD"
 exit 0`,
-		{ mode: 0o755 },
 	);
 	const env = {
 		...process.env,
@@ -484,7 +484,7 @@ function git(cwd, ...args) {
 // a Maestro that records its arguments and environment, prints what a verbose run would (the values included), and fails at a
 // step when FAIL_AT is set
 function failingMaestro(f) {
-	fs.writeFileSync(
+	writeStub(
 		path.join(f.home, 'bin', 'maestro'),
 		`#!/bin/bash
 echo "ARGV: $*" > "${f.home}/argv.txt"
@@ -494,7 +494,6 @@ echo " ║    ✅   Input text $MAESTRO_QA_PASSWORD"
 # Maestro starts with a clean environment: what to fail at comes from a file
 if [ -f "${f.home}/fail-at.txt" ]; then echo " ║    ❌   $(cat "${f.home}/fail-at.txt")"; exit 1; fi
 exit 0`,
-		{ mode: 0o755 },
 	);
 }
 
