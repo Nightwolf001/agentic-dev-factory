@@ -1637,7 +1637,7 @@ test('pio: up runs the configured image as fw, verify asks pio --version, and --
 	const yml = fs.readFileSync(fwFile(f), 'utf8');
 	assert.match(yml, /image: "example\/platformio:6\.1\.16"/);
 	assert.match(yml, /entrypoint: \["tail", "-f", "\/dev\/null"\]/, "the image's own entrypoint (often pio) would exit at once");
-	assert.doesNotMatch(yml, /IDF_GIT_SAFE_DIR/);
+	assert.doesNotMatch(yml, /GIT_CONFIG|IDF_GIT_SAFE_DIR/);
 	assert.match(f.log(), /exec -T fw pio --version/);
 	assert.match(envJson(f).exec, / exec -T fw$/);
 	assert.equal(f.run('verify').status, 0);
@@ -1661,7 +1661,10 @@ test('qemu: up runs the idf image, installs the QEMU of the target into fw, and 
 	assert.equal(r.status, 0, r.stderr);
 	const yml = fs.readFileSync(fwFile(f), 'utf8');
 	assert.match(yml, /image: "espressif\/idf:v5\.4\.1"/, 'the same pinned idf image');
-	assert.match(yml, /IDF_GIT_SAFE_DIR/);
+	// git is told through its own environment: with IDF_GIT_SAFE_DIR the image's entrypoint runs `git config` in the mounted worktree,
+	// whose .git file points outside the mount, and git exits 128 before any command runs
+	assert.match(yml, /GIT_CONFIG_COUNT: "1"\n +GIT_CONFIG_KEY_0: "safe\.directory"\n +GIT_CONFIG_VALUE_0: "\/project"/);
+	assert.doesNotMatch(yml, /IDF_GIT_SAFE_DIR/);
 	const log = f.log();
 	// installed in the container, through the image's own idf_tools.py, after the container is up and before verify
 	assert.match(log, /exec -T fw \/opt\/esp\/entrypoint\.sh bash -c .*idf_tools\.py.* qemu xtensa/);
@@ -1894,7 +1897,8 @@ test('mixed, type none: up writes one toolchain service per touched project, rec
 	assert.doesNotMatch(yml, /^ {2}fw:$/m);
 	assert.match(yml, /image: "espressif\/idf:v5\.4\.1"/);
 	assert.match(yml, /image: "example\/platformio:6\.1\.16"/);
-	assert.equal((yml.match(/IDF_GIT_SAFE_DIR/g) ?? []).length, 1, 'only the idf service runs through the idf entrypoint');
+	assert.equal((yml.match(/GIT_CONFIG_COUNT/g) ?? []).length, 1, 'only the idf service needs git to read the mount');
+	assert.doesNotMatch(yml, /IDF_GIT_SAFE_DIR/);
 	assert.equal((yml.match(/target: \/project$/gm) ?? []).length, 2, 'each mounts the whole worktree');
 	const log = f.log();
 	assert.match(log, /compose -f \S+compose\.fw\.yml -p df-dev-2 up -d/);
