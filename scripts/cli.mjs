@@ -24,9 +24,13 @@
 // `dev-factory` is bin/dev-factory (on PATH while the plugin is enabled in a Claude Code session) and the launcher that
 // `install` writes to ~/.dev-factory/bin/dev-factory (always the newest installed version).
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isMain } from './is-main.mjs';
 import { PLUGIN_ROOT } from './plugin-root.mjs';
+
+const SELF = fileURLToPath(import.meta.url);
 
 export const COMMANDS = {
 	doctor: ['bash', 'scripts/doctor.sh'],
@@ -70,11 +74,20 @@ export function stateDirFor(env = process.env) {
 // install and import-env work on the machine folder itself.
 const MACHINE_WIDE = new Set(['install', 'import-env']);
 
+// The line about a command in the list at the top of this file, or just its name when it has none there (jira-mcp).
+function helpFor(name) {
+	const lines = fs.readFileSync(SELF, 'utf8').match(/^\/\/ {3}dev-factory .*$/gm) ?? [];
+	const line = lines.find((l) => l.slice('//   dev-factory '.length).split(/ {2,}/)[0].split(/[ |]+/).includes(name));
+	return line ? line.slice('//   '.length) : `dev-factory ${name}`;
+}
+
 export function resolve(argv) {
 	const [name, ...rest] = argv;
 	if (name === 'path') return { print: PLUGIN_ROOT };
 	const found = COMMANDS[name];
 	if (!found) return { usage: `usage: dev-factory ${[...Object.keys(COMMANDS), 'path'].join('|')} [args]` };
+	// Answered here, because not every script knows the option and one that does not would do its work instead.
+	if (rest[0] === '--help' || rest[0] === '-h') return { print: helpFor(name) };
 	return { cmd: found[0], args: [path.join(PLUGIN_ROOT, found[1]), ...found.slice(2), ...rest] };
 }
 

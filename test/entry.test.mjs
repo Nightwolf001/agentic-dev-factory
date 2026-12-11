@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { resolve } from '../scripts/cli.mjs';
+import { COMMANDS, resolve } from '../scripts/cli.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,4 +79,31 @@ test('dev-factory migrate resolves to the project-folder migration, with its fix
 	assert.equal(r.args[0], path.join(ROOT, 'scripts/project-dir.mjs'));
 	assert.deepEqual(r.args.slice(1), ['migrate', '--apply']);
 	assert.deepEqual(resolve(['migrate']).args.slice(1), ['migrate']);
+});
+
+// `update --help` used to update, because the script ignored a word it did not know.
+test('--help after a command prints its line and runs nothing', () => {
+	for (const name of Object.keys(COMMANDS))
+		for (const flag of ['--help', '-h']) {
+			const r = resolve([name, flag]);
+			assert.equal(r.cmd, undefined, `${name} ${flag} runs something`);
+			assert.match(r.print, new RegExp(`dev-factory .*${name}`), `${name} ${flag}`);
+		}
+	assert.match(resolve(['update', '--help']).print, /update \[--check\]/);
+	assert.ok(resolve(['update', '--check']).cmd, 'another option still runs the command');
+
+	const r = spawnSync('node', [path.join(ROOT, 'scripts/cli.mjs'), 'update', '--help'], { encoding: 'utf8' });
+	assert.equal(r.status, 0);
+	assert.match(r.stdout, /^ *dev-factory update/);
+});
+
+test('update refuses an argument it does not know, before it changes anything', () => {
+	for (const arg of ['--help', '--chekc']) {
+		const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts/update.mjs'), arg], {
+			encoding: 'utf8',
+			env: { ...process.env, PATH: '/nonexistent' },
+		});
+		assert.equal(r.status, 3, `${arg}: ${r.stderr || r.error}`);
+		assert.match(r.stderr, /usage: update\.mjs \[--check\]/);
+	}
 });

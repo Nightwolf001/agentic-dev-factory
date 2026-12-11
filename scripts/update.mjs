@@ -204,6 +204,11 @@ export function syncAfterUpdate({ dir = pluginsDir(), run = defaultRun, fallback
 }
 
 if (isMain(import.meta.url)) {
+	const unknown = process.argv.slice(2).find((a) => a !== '--check');
+	if (unknown !== undefined) {
+		console.error(`update: unknown argument ${unknown}\nusage: update.mjs [--check]`);
+		process.exit(3);
+	}
 	const check = process.argv.includes('--check');
 	try {
 		const r = update({ check });
