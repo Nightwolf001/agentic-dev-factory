@@ -5,7 +5,7 @@
 //   dev-factory mcp list|enable|connect... optional MCP servers
 //   dev-factory plugins sync|list          companion plugins, for all projects or this one
 //   dev-factory settings [list|set|reset]  every server, plugin, secret and setting with its value and source; edit them on a page
-//   dev-factory boards list|add|remove|online   the hardware bench: the dev boards hil runs may claim (add, remove and online are a person's)
+//   dev-factory boards list|ports|add|remove|online   the hardware bench: the dev boards hil runs may claim (add, remove and online are a person's)
 //   dev-factory migrate [--apply]          move this repository's old settings and QA files into .devfactory/
 //   dev-factory tasks list|create|init...  tasks in the configured task source
 //   dev-factory config get|validate|...    read the layered configuration; write-from-env fills .devfactory/ from DF_PROJECT_*

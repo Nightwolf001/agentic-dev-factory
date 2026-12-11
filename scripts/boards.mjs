@@ -5,10 +5,13 @@
 //   boards.mjs add --id ID --chip CHIP --usb-serial SERIAL --never-provisioned [--role LABEL] [--port PATH] [--projects a,b]
 //                  [--efuse-summary FILE] [--hub LOC --hub-port N] [--relay-command TEMPLATE] [--golden-image FILE [--golden-offset HEX]]
 //                                                            a person registers a board (dev-factory boards add); the last four are what
-//                                                            the recovery ladder (scripts/recovery.mjs) may use on it
+//                                                            the recovery ladder (scripts/recovery.mjs) may use on it. A board
+//                                                            whose USB chip has no serial number takes --usb-location LOC --mac MAC
+//                                                            in place of --usb-serial
+//   boards.mjs ports                                         the serial ports plugged in now, each with its USB serial and location
 //   boards.mjs remove --id ID                                a person takes one off the bench (refused while a live run holds it)
 //   boards.mjs online --id ID                                a person brings back a board the recovery ladder took offline
-//   boards.mjs claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME]
+//   boards.mjs claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME] [--python PY]
 //                                                            e2e-env.sh up: a free matching board that is plugged in, locked for W.
 //                                                            Prints {ok, board, port, ...}; exit 0 held, 75 none free (retry on a
 //                                                            later pass), 1 no registered board matches
@@ -37,8 +40,15 @@
 // A board is found by its USB serial number, never by a port name alone: a port name is whatever the system gave the device plugged
 // in last. Linux lists /dev/serial/by-id, whose names carry the serial; macOS has no such folder, so `ioreg` is read for the device
 // with that serial and the /dev/cu.* port (IOCalloutDevice) under it.
+//
+// Some USB-serial chips (the CH340 of many cheap boards) have no serial number, and some carry the same one on every board. Such a
+// board is registered by its USB location, the socket it is in (1-1.2: bus 1, port 1 of the machine, port 2 of the hub there), and
+// its chip's MAC address. The location says where to look and the MAC proves which board is there: the claim reads it (esptool
+// chip_id, under the lock, because reading resets the chip) and never hands out another chip, and the walk reads it again before
+// every flash, because a socket can get another board at any time.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { enablesSecurity, imageConfigs } from './firmware-guard.mjs';
 import { isMain } from './is-main.mjs';
@@ -49,6 +59,11 @@ export const CHIPS = ['esp32', 'esp32s2', 'esp32s3', 'esp32c2', 'esp32c3', 'esp3
 const NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const SERIAL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const PORT = /^\/dev\/(cu\.[A-Za-z0-9._-]+|tty(USB|ACM)\d+|serial\/by-id\/[A-Za-z0-9._:+-]+)$/;
+// a USB device's place, as Linux names it in sysfs and pyserial prints it: the bus, then the port of each hub on the way
+const LOCATION = /^\d{1,3}-\d{1,2}(\.\d{1,2}){0,6}$/;
+const MAC = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+const SYSFS_USB = '/sys/bus/usb/devices';
+const IDENTIFY_SECONDS = 30;
 const GRACE_MS = 10000;
 // uhubctl's hub location (1-1, 20-2.1) and one port of it
 const HUB = /^\d{1,3}(-\d{1,3}(\.\d{1,3}){0,6})?$/;
@@ -204,10 +219,12 @@ export function goldenProblems(golden, { readFile = (p) => fs.readFileSync(p, 'u
 // -> { board } or { problems: [...] }. `existing` is the registry the board would join; `efuse` a parsed summary, when given.
 export function checkBoard(input, { existing = [], efuse, golden: goldenOpts } = {}) {
 	const problems = [];
+	const bySocket = input.usbLocation != null || input.mac != null;
 	const b = {
 		id: input.id,
 		chip: input.chip,
-		usbSerial: input.usbSerial,
+		usbSerial: input.usbSerial ?? null,
+		...(bySocket ? { usbLocation: input.usbLocation ?? null, mac: typeof input.mac === 'string' ? input.mac.toLowerCase() : null } : {}),
 		role: input.role ?? null,
 		port: input.port ?? null,
 		projects: input.projects ?? [],
@@ -226,8 +243,18 @@ export function checkBoard(input, { existing = [], efuse, golden: goldenOpts } =
 		);
 	if (!(typeof b.id === 'string' && NAME.test(b.id))) problems.push('--id must be a short name: lower-case letters, digits, - and _ (up to 40)');
 	if (!CHIPS.includes(b.chip)) problems.push(`--chip must be one of ${CHIPS.join(', ')}`);
-	if (!(typeof b.usbSerial === 'string' && SERIAL.test(b.usbSerial)))
-		problems.push('--usb-serial must be the USB serial number of the board (letters, digits, . _ : -), as ioreg or /dev/serial/by-id shows it');
+	if (bySocket) {
+		if (b.usbSerial != null) problems.push('give --usb-serial, or --usb-location with --mac for a board without a serial number, not both');
+		if (!(typeof b.usbLocation === 'string' && LOCATION.test(b.usbLocation)))
+			problems.push('--usb-location must be the USB socket of the board, like 1-1.2, as dev-factory boards ports shows it, given with --mac');
+		if (!(b.mac && MAC.test(b.mac)))
+			problems.push(
+				"--mac must be the MAC address of the board's chip, like 02:00:00:aa:bb:01, as esptool chip_id prints it, given with --usb-location",
+			);
+	} else if (!(typeof b.usbSerial === 'string' && SERIAL.test(b.usbSerial)))
+		problems.push(
+			'--usb-serial must be the USB serial number of the board (letters, digits, . _ : -), as dev-factory boards ports shows it; a board without one is registered with --usb-location and --mac',
+		);
 	if (b.role != null && !(typeof b.role === 'string' && NAME.test(b.role)))
 		problems.push('--role must be a short label: lower-case letters, digits, - and _');
 	if (b.port != null && !(typeof b.port === 'string' && PORT.test(b.port)))
@@ -253,7 +280,13 @@ export function checkBoard(input, { existing = [], efuse, golden: goldenOpts } =
 	}
 	if ('golden' in b) problems.push(...goldenProblems(b.golden, goldenOpts));
 	if (existing.some((e) => e.id === b.id)) problems.push(`a board named ${b.id} is registered already (remove it first)`);
-	if (existing.some((e) => e.usbSerial === b.usbSerial)) problems.push(`the board with USB serial ${b.usbSerial} is registered already`);
+	const taken = (field) => b[field] != null && existing.some((e) => e[field] === b[field]);
+	if (taken('usbSerial')) problems.push(`the board with USB serial ${b.usbSerial} is registered already`);
+	if (taken('usbLocation')) problems.push(`a board at USB location ${b.usbLocation} is registered already`);
+	if (taken('mac')) problems.push(`the board with MAC address ${b.mac} is registered already`);
+	const summaryMacs = macsIn(String(valueOf(efuse?.MAC) ?? ''));
+	if (b.mac && summaryMacs.length && !summaryMacs.includes(b.mac))
+		problems.push(`the eFuse summary is of another chip: its MAC address is ${summaryMacs[0]}, not ${b.mac}`);
 	if (efuse !== undefined) for (const p of efuseProblems(efuse)) problems.push(`the eFuse summary shows a provisioned board: ${p}`);
 	if (problems.length) return { problems };
 	if (efuse !== undefined) b.efuseCheckedAt = new Date().toISOString();
@@ -298,21 +331,73 @@ export function setOnline(id, { file = registryFile() } = {}) {
 	return { ok: true };
 }
 
-// ---- finding a board's port by its USB serial number ----
+// ---- finding a board's port, by its USB serial number or its USB location ----
 
-// The /dev/cu.* port of each USB device in `ioreg -r -c IOUSBHostDevice -l` text, by serial number. Each matched device starts a
-// block at the left margin; its serial comes before the serial port nub under it.
-export function parseIoreg(text) {
-	const out = new Map();
-	let serial = null;
+// What a port is looked up by: the board's serial number, or the socket it is in.
+export const usbOf = (b) => b.usbSerial ?? (b.usbLocation ? { location: b.usbLocation } : null);
+// The same for a person to read.
+export const usbText = (b) => b.usbSerial ?? `USB location ${b.usbLocation}, MAC ${b.mac}`;
+
+// macOS packs the location in 32 bits: the bus in the top byte, then one hex digit per hub port, ended by zeros.
+const locationOf = (hex) => {
+	const ports = hex.slice(2).replace(/0.*$/, '');
+	return ports ? `${parseInt(hex.slice(0, 2), 16)}-${[...ports].map((d) => parseInt(d, 16)).join('.')}` : null;
+};
+
+// The USB devices with a serial port in `ioreg -r -c IOUSBHostDevice -l` text -> [{ port, serial, location }]. Devices behind a hub
+// are nested in the hub's block, so a property belongs to the nearest USB device above it in the tree, by indentation: taken in
+// reading order, the serial of one device would be given to the port of the next one that has none.
+function ioregPorts(text) {
+	const out = [];
+	let above = [];
 	for (const line of String(text ?? '').split('\n')) {
-		if (/^\+-o /.test(line)) serial = null;
+		const at = line.search(/\+-o /);
+		if (at >= 0 && /^[\s|]*$/.test(line.slice(0, at))) {
+			above = above.filter((d) => d.at < at);
+			if (/<class IOUSBHostDevice\b/.test(line)) {
+				const loc = /@([0-9a-f]{8})\s+<class/i.exec(line);
+				above.push({ at, serial: null, location: loc ? locationOf(loc[1]) : null, found: false });
+			}
+			continue;
+		}
+		const dev = above.at(-1);
+		if (!dev) continue;
 		const s = /"(?:USB Serial Number|kUSBSerialNumberString)"\s*=\s*"([^"]*)"/.exec(line);
-		if (s) serial = s[1];
+		if (s) dev.serial ??= s[1] || null;
 		const c = /"IOCalloutDevice"\s*=\s*"(\/dev\/cu\.[^"]+)"/.exec(line);
-		if (c && serial && !out.has(serial)) out.set(serial, c[1]);
+		if (c && !dev.found) {
+			dev.found = true;
+			out.push({ port: c[1], serial: dev.serial, location: dev.location });
+		}
 	}
 	return out;
+}
+
+// The /dev/cu.* port of each USB device that has a serial number, by that number.
+export function parseIoreg(text) {
+	const out = new Map();
+	for (const d of ioregPorts(text)) if (d.serial && !out.has(d.serial)) out.set(d.serial, d.port);
+	return out;
+}
+
+// The tty of the USB device at a location, through sysfs: its interfaces are folders named <location>:<config>.<interface>, holding
+// ttyUSB<n> (a USB-serial chip) or tty/ttyACM<n> (a chip's own USB port).
+function sysfsPort(location, readdir) {
+	const ls = (d) => {
+		try {
+			return readdir(d);
+		} catch {
+			return [];
+		}
+	};
+	for (const i of ls(SYSFS_USB)
+		.filter((n) => n.startsWith(`${location}:`))
+		.sort()) {
+		const inside = ls(`${SYSFS_USB}/${i}`);
+		const tty = [...inside, ...(inside.includes('tty') ? ls(`${SYSFS_USB}/${i}/tty`) : [])].find((n) => /^tty(USB|ACM)\d+$/.test(n));
+		if (tty) return `/dev/${tty}`;
+	}
+	return null;
 }
 
 // A /dev/serial/by-id name carries the serial as a word of its own: usb-<vendor>_<product>_<serial>-if00[-port0].
@@ -320,17 +405,48 @@ const byIdHas = (name, serial) => {
 	const esc = serial.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	return new RegExp(`(^|[_-])${esc}(-if\\d+|-port\\d+|$)`).test(name);
 };
+const readIoreg = (run) => ioregPorts(run('ioreg', ['-r', '-c', 'IOUSBHostDevice', '-l', '-w', '0']).stdout);
 
-// -> (usbSerial) => port | null. The system is read once per resolver.
+// Every USB serial port plugged in now -> [{ port, serial, location }]: what a person registering a board reads. Opens none of them.
+export function serialPorts({
+	platform = process.platform,
+	run = runCmd,
+	readdir = fs.readdirSync,
+	readFile = (f) => fs.readFileSync(f, 'utf8'),
+} = {}) {
+	if (platform === 'darwin') return readIoreg(run);
+	let names = [];
+	try {
+		names = readdir(SYSFS_USB);
+	} catch {
+		/* no USB here */
+	}
+	const serialOf = (location) => {
+		try {
+			return readFile(`${SYSFS_USB}/${location}/serial`).trim() || null;
+		} catch {
+			return null;
+		}
+	};
+	return names
+		.filter((n) => LOCATION.test(n))
+		.map((location) => ({ port: sysfsPort(location, readdir), serial: serialOf(location), location }))
+		.filter((d) => d.port);
+}
+
+// -> (usbOf(board)) => port | null. The system is read once per resolver.
 export function portResolver({ platform = process.platform, run = runCmd, readdir = fs.readdirSync } = {}) {
 	let ports = null;
-	return (serial) => {
-		if (typeof serial !== 'string' || !serial) return null;
+	return (usb) => {
+		const serial = typeof usb === 'string' && usb ? usb : null;
+		const location = typeof usb?.location === 'string' && LOCATION.test(usb.location) ? usb.location : null;
+		if (!serial && !location) return null;
 		if (platform === 'darwin') {
-			if (!ports) ports = parseIoreg(run('ioreg', ['-r', '-c', 'IOUSBHostDevice', '-l', '-w', '0']).stdout);
-			const p = ports.get(serial);
+			if (!ports) ports = readIoreg(run);
+			const p = ports.find((d) => (serial ? d.serial === serial : d.location === location))?.port;
 			return p && PORT.test(p) ? p : null;
 		}
+		if (location) return sysfsPort(location, readdir);
 		if (!ports) {
 			try {
 				ports = readdir('/dev/serial/by-id');
@@ -341,6 +457,32 @@ export function portResolver({ platform = process.platform, run = runCmd, readdi
 		const name = ports.find((n) => byIdHas(n, serial));
 		return name ? `/dev/serial/by-id/${name}` : null;
 	};
+}
+
+// The MAC addresses in esptool or espefuse text, lower case. Some chips print a long address and then the base one.
+function macsIn(text) {
+	return [...String(text ?? '').matchAll(/(?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])/gi)].map((m) => m[0].toLowerCase());
+}
+// Whether esptool's output is of the board: 'ok', 'wrong' (another chip answered), or 'unread' (it names no MAC address).
+export function macState(board, output) {
+	const macs = macsIn(output);
+	if (!macs.length) return { state: 'unread', mac: null };
+	return macs.includes(board.mac) ? { state: 'ok', mac: board.mac } : { state: 'wrong', mac: macs[0] };
+}
+// environment.hil.python as a path: a leading ~/ is the home folder.
+const hostPython = (setting) => (setting?.startsWith('~/') ? path.join(os.homedir(), setting.slice(2)) : setting || 'python3');
+// Reads which chip is on `port`, for a board registered by its USB location. It resets the chip, so only the holder of the board's
+// lock calls it. -> { state: ok|wrong|unread, mac, output, exitCode }
+export function identifyBoard(board, port, { python = 'python3', exec = spawnSync } = {}) {
+	const r = exec(python, ['-m', 'esptool', '--chip', board.chip, '--port', port, 'chip_id'], {
+		encoding: 'utf8',
+		timeout: IDENTIFY_SECONDS * 1000,
+		killSignal: 'SIGKILL',
+	});
+	const missing = r.error?.code === 'ENOENT';
+	const output = `${r.stdout ?? ''}${r.stderr ?? ''}${missing ? `\n[${python} could not be started]\n` : ''}`;
+	const exitCode = missing ? 127 : r.status ?? 124;
+	return { ...(exitCode === 0 ? macState(board, output) : { state: 'unread', mac: null }), output, exitCode };
 }
 
 // ---- the lock ----
@@ -474,6 +616,7 @@ export function claim({
 	file = registryFile(),
 	dir = locksDir(),
 	resolve = portResolver(),
+	identify = identifyBoard,
 	...rest
 } = {}) {
 	if (!worktree || !path.isAbsolute(worktree)) throw new Error('an absolute --worktree is required');
@@ -499,9 +642,10 @@ export function claim({
 		(a, b) => Number(readOwner(lockOf(dir, b.id))?.worktree === wt) - Number(readOwner(lockOf(dir, a.id))?.worktree === wt),
 	);
 	const unplugged = [];
+	const wrong = [];
 	let busy = 0;
 	for (const b of mineFirst) {
-		const port = resolve(b.usbSerial);
+		const port = resolve(usbOf(b));
 		if (!port) {
 			unplugged.push(b.id);
 			continue;
@@ -513,7 +657,8 @@ export function claim({
 			...(start ? { start: squash(start) } : {}),
 			board: b.id,
 			port,
-			usbSerial: b.usbSerial,
+			usbSerial: b.usbSerial ?? null,
+			...(b.mac ? { usbLocation: b.usbLocation, mac: b.mac } : {}),
 			chip: b.chip,
 			claimedAt: new Date().toISOString(),
 		};
@@ -523,13 +668,24 @@ export function claim({
 			busy++;
 			continue;
 		}
+		// Another chip in the board's socket is not the board. One that does not answer may be: it is claimed, so the walk can climb the
+		// recovery ladder for it, and the walk flashes nothing before the MAC address matches.
+		if (b.mac) {
+			const id = identify(b, port);
+			if (id.state === 'wrong') {
+				dropLock(lock);
+				wrong.push(`${b.id} has another chip in its socket ${b.usbLocation} (MAC ${id.mac}, not ${b.mac})`);
+				continue;
+			}
+		}
 		// a board it held before and could not keep (unplugged since) is given back: a run holds one board
 		for (const h of heldLocks(wt, dir)) if (h.id !== b.id) dropLock(h.lock);
 		return { ok: true, board: b, port, lock, owner, renewed: got === 'mine' };
 	}
 	const parts = [
 		busy && `${busy} held by other runs`,
-		unplugged.length && `${unplugged.join(', ')} not plugged in (no USB device with its serial)`,
+		unplugged.length && `${unplugged.join(', ')} not plugged in (no USB device with its serial, or none in its socket)`,
+		...wrong,
 	].filter(Boolean);
 	return { ok: false, code: 75, reason: `no free board for ${wanted({ board, chip })}: ${parts.join('; ')}` };
 }
@@ -578,7 +734,7 @@ export function repoint({ worktree, port, dir = locksDir() } = {}) {
 	return true;
 }
 
-// The board `worktree` holds while its owner is running -> { id, port, usbSerial, chip, key } | null. Read from the lock folder,
+// The board `worktree` holds while its owner is running -> { id, port, usbSerial, chip, key, mac? } | null. Read from the lock folder,
 // which a run cannot write (the machine folder), never from env.json, which it can.
 // anyOwner: the lock names the worktree, whether or not its owner still runs (e2e-env.sh verify of a resumed task, whose pass ended:
 // up takes the lock back for the new owner, and only another claim could have taken it meanwhile).
@@ -587,8 +743,8 @@ export function heldBoard({ worktree, dir = locksDir(), anyOwner = false, ...res
 	const opts = lockOptions(rest);
 	const h = heldLocks(worktree, dir).find((x) => anyOwner || ownerAlive(x.owner, opts));
 	if (!h) return null;
-	const { port = null, usbSerial = null, chip = null, key = null } = h.owner;
-	return { id: h.id, port, usbSerial, chip, key, lock: h.lock };
+	const { port = null, usbSerial = null, chip = null, key = null, mac = null } = h.owner;
+	return { id: h.id, port, usbSerial, chip, key, ...(mac ? { mac } : {}), lock: h.lock };
 }
 
 // The lock the shell guard hands to firmware-guard.mjs: only for the flasher role, and only when the lock folder says the run's own
@@ -646,7 +802,7 @@ if (isMain(import.meta.url)) {
 							b.id,
 							b.chip,
 							b.role ?? '-',
-							b.usbSerial,
+							usbText(b),
 							b.port ?? '-',
 							b.projects?.length ? b.projects.join(',') : 'all projects',
 							b.offline
@@ -656,6 +812,11 @@ if (isMain(import.meta.url)) {
 									: 'free',
 						].join('  '),
 					);
+		} else if (verb === 'ports') {
+			const ports = serialPorts();
+			if (argv.includes('--json')) out({ ports });
+			else if (!ports.length) console.log('no USB serial port is plugged in (a charge-only cable shows none)');
+			else for (const p of ports) console.log(`${p.port}  USB serial ${p.serial ?? 'none'}  USB location ${p.location ?? 'unknown'}`);
 		} else if (verb === 'add') {
 			let efuse;
 			if (val('efuse-summary') !== undefined) {
@@ -677,6 +838,8 @@ if (isMain(import.meta.url)) {
 					id: val('id'),
 					chip: val('chip'),
 					usbSerial: val('usb-serial'),
+					usbLocation: val('usb-location'),
+					mac: val('mac'),
 					role: val('role'),
 					port: val('port'),
 					projects,
@@ -691,7 +854,7 @@ if (isMain(import.meta.url)) {
 			);
 			if (!r.ok) fail(r.problems);
 			console.log(
-				`boards: added ${r.board.id} (${r.board.chip}, USB serial ${r.board.usbSerial})${r.board.efuseCheckedAt ? ', eFuse summary checked' : ''}`,
+				`boards: added ${r.board.id} (${r.board.chip}, ${r.board.usbSerial ? 'USB serial ' : ''}${usbText(r.board)})${r.board.efuseCheckedAt ? ', eFuse summary checked' : ''}`,
 			);
 		} else if (verb === 'remove') {
 			const r = removeBoard(val('id'));
@@ -712,6 +875,7 @@ if (isMain(import.meta.url)) {
 				board: val('board') || undefined,
 				chip: val('chip') || undefined,
 				project: val('project') || undefined,
+				identify: (b, port) => identifyBoard(b, port, { python: hostPython(val('python')) }),
 			});
 			if (!r.ok) {
 				out({ ok: false, reason: r.reason });
@@ -722,7 +886,8 @@ if (isMain(import.meta.url)) {
 				id: r.board.id,
 				chip: r.board.chip,
 				role: r.board.role ?? null,
-				usbSerial: r.board.usbSerial,
+				usbSerial: r.board.usbSerial ?? null,
+				...(r.board.mac ? { usbLocation: r.board.usbLocation, mac: r.board.mac } : {}),
 				port: r.port,
 				lock: r.lock,
 				renewed: r.renewed,
@@ -738,7 +903,7 @@ if (isMain(import.meta.url)) {
 			console.log(argv.includes('--json') ? JSON.stringify(n) : String(n.free));
 		} else {
 			console.error(
-				'usage: boards.mjs list [--json] | add --id ID --chip CHIP --usb-serial SERIAL --never-provisioned [--role LABEL] [--port PATH] [--projects a,b] [--efuse-summary FILE] [--hub LOC --hub-port N] [--relay-command TEMPLATE] [--golden-image FILE [--golden-offset HEX]] | remove --id ID | online --id ID | claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME] | release --worktree W | held --worktree W [--any-owner] | free [--board LABEL] [--chip CHIP] [--project NAME] [--json]',
+				'usage: boards.mjs list [--json] | ports [--json] | add --id ID --chip CHIP (--usb-serial SERIAL | --usb-location LOC --mac MAC) --never-provisioned [--role LABEL] [--port PATH] [--projects a,b] [--efuse-summary FILE] [--hub LOC --hub-port N] [--relay-command TEMPLATE] [--golden-image FILE [--golden-offset HEX]] | remove --id ID | online --id ID | claim --worktree W --key KEY [--board LABEL] [--chip CHIP] [--project NAME] [--python PY] | release --worktree W | held --worktree W [--any-owner] | free [--board LABEL] [--chip CHIP] [--project NAME] [--json]',
 			);
 			process.exit(3);
 		}

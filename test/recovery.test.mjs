@@ -403,3 +403,39 @@ test('recovery.mjs log reads the last entries; run refuses another role', () => 
 	assert.equal(run.status, 1);
 	assert.match(run.stderr, /for the reviewer role/);
 });
+
+test('a board known by its MAC address: the ladder never erases another chip found on its socket', () => {
+	const MAC = '02:00:00:aa:bb:01';
+	const bySocket = { usbSerial: undefined, usbLocation: '1-1.2', mac: MAC, relay: undefined };
+	const bench = (mac, heals) => {
+		const calls = [];
+		let healed = !heals;
+		const exec = (cmd, args) => {
+			calls.push([cmd, ...args]);
+			if (args.includes('write_flash')) healed = true;
+			if (args.at(-1) === 'chip_id' && !healed && args.includes('hard_reset')) return { status: 2, stdout: '', stderr: 'Failed to connect' };
+			return { status: 0, stdout: args.at(-1) === 'chip_id' ? `MAC: ${mac}\n` : 'ok\n', stderr: '' };
+		};
+		return { exec, calls };
+	};
+	const seen = [];
+	const resolve = (u) => (seen.push(u), PORT);
+	const b = heldBench(bySocket);
+	const other = bench('02:00:00:aa:bb:02', false);
+	const r = recoverBoard(opts(b, other.exec, { resolve }));
+	assert.equal(r.recovered, false);
+	assert.equal(r.offline, true);
+	assert.match(r.lastError, /another chip/);
+	assert.equal(
+		other.calls.some((c) => c.includes('erase_flash') || c.includes('write_flash')),
+		false,
+		'nothing was erased or written',
+	);
+	assert.deepEqual(seen[0], { location: '1-1.2' }, 'found by its socket');
+	// the board itself is erased and written as any other
+	const own = heldBench(bySocket);
+	const mine = bench(MAC, true);
+	const ok = recoverBoard(opts(own, mine.exec, { resolve }));
+	assert.equal(ok.by, 'erase_golden', JSON.stringify(ok));
+	assert.equal(mine.calls.filter((c) => c.includes('erase_flash')).length, 1);
+});

@@ -32,6 +32,7 @@ import {
 	goldenProblems,
 	heldBoard,
 	locksDir,
+	macState,
 	portResolver,
 	readRegistry,
 	registryFile,
@@ -39,6 +40,7 @@ import {
 	release,
 	repoint,
 	setOffline,
+	usbOf,
 } from './boards.mjs';
 import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
@@ -86,23 +88,37 @@ function step(exec, cmd, args, seconds) {
 }
 
 // The board driver: each operation -> { result: ok|failed|skipped|refused, output, port? }. exec(cmd, args, {timeout}) is spawnSync's
-// shape; python the host Python with esptool (environment.hil.python); resolve(usbSerial) -> port, read afresh each time (a power
-// cycle can give the board a new port name).
+// shape; python the host Python with esptool (environment.hil.python); resolve(usbOf(board)) -> port, read afresh each time (a power
+// cycle can give the board a new port name). A board registered by its USB location is known by its MAC address: a chip_id that reads
+// another one has failed, and the erase is preceded by one, so a board swapped into the socket is never erased.
 export function driver({ exec = defaultExec, python = 'python3', resolve = (s) => portResolver()(s), sleep = sleepSync } = {}) {
-	const esptool = (board, port, before, after, ...cmd) =>
-		step(
+	const esptool = (board, port, before, after, ...cmd) => {
+		const asksId = cmd[0] === 'chip_id';
+		const r = step(
 			exec,
 			python,
 			['-m', 'esptool', '--chip', board.chip, '--port', port, '--before', before, '--after', after, ...cmd],
-			cmd[0] === 'chip_id' ? ESPTOOL_SECONDS : WRITE_SECONDS,
+			asksId ? ESPTOOL_SECONDS : WRITE_SECONDS,
 		);
+		if (!(r.ok && asksId && board.mac)) return r;
+		const id = macState(board, r.output);
+		if (id.state === 'ok') return r;
+		const why =
+			id.state === 'wrong'
+				? `another chip answered: its MAC address is ${id.mac}, not ${board.mac}`
+				: 'esptool printed no MAC address to know the board by';
+		return { ok: false, output: `${r.output}\n${why}` };
+	};
 	const relay = (board, action) => {
 		const words = relayWords(board.relay, { board: board.id, action });
 		if (!words) return { ok: false, output: `the relay command of ${board.id} is not a plain command template` };
 		return step(exec, words[0], words.slice(1), 30);
 	};
-	const portOf = (board) => resolve(board.usbSerial) ?? null;
-	const notOnUsb = (board) => ({ result: 'failed', output: `no USB device with serial ${board.usbSerial}` });
+	const portOf = (board) => resolve(usbOf(board)) ?? null;
+	const notOnUsb = (board) => ({
+		result: 'failed',
+		output: board.usbSerial ? `no USB device with serial ${board.usbSerial}` : `no serial port at USB location ${board.usbLocation}`,
+	});
 	const run = (steps) => {
 		const outs = [];
 		for (const s of steps) {
@@ -146,6 +162,8 @@ export function driver({ exec = defaultExec, python = 'python3', resolve = (s) =
 			const steps = [];
 			if (board.relay) steps.push(() => relay(board, 'download'));
 			const at = () => portOf(board);
+			if (board.mac)
+				steps.push(() => (at() ? esptool(board, at(), before, 'no_reset', 'chip_id') : { ok: false, output: notOnUsb(board).output }));
 			steps.push(() => (at() ? esptool(board, at(), before, 'no_reset', 'erase_flash') : { ok: false, output: notOnUsb(board).output }));
 			steps.push(() =>
 				at()

@@ -42,7 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fwCaseLines, listCaseFiles, casesDirFor, serialVerdict } from '../bin/qa.mjs';
-import { heldBoard } from './boards.mjs';
+import { heldBoard, identifyBoard } from './boards.mjs';
 import { firmwareProject, get, load, projectConfig } from './config.mjs';
 import { SECURE_WHY, enablesSecurity } from './firmware-guard.mjs';
 import { pendingCapture } from './debug-lib.mjs';
@@ -224,14 +224,15 @@ export function walk({
 	}
 	const heapMinFree = get('qa.firmware.heapMinFreeBytes', { config: projectSettings(cfg, app) }) ?? null;
 	const lines = { expect, fail, heapOff, heapMinFree: Number.isInteger(heapMinFree) ? heapMinFree : null };
-	let { text, exitCode } = capture(port);
-	let c = classifyCapture(text, { exitCode, ...lines });
+	let { text, exitCode, notIt } = capture(port);
+	const judge = () => (notIt ? { verdict: 'infra_error', reasons: [`bench problem ${notIt}`] } : classifyCapture(text, { exitCode, ...lines }));
+	let c = judge();
 	if (c.verdict === 'infra_error') {
 		const bench = benchProblem(text, { exitCode });
 		const again = recoverable(bench) ? tryRecover(bench.signature, text) : null;
 		if (again) {
-			({ text, exitCode } = capture(again));
-			c = classifyCapture(text, { exitCode, ...lines });
+			({ text, exitCode, notIt } = capture(again));
+			c = judge();
 		}
 	}
 	fs.writeFileSync(log, text);
@@ -240,8 +241,22 @@ export function walk({
 	else if (c.verdict === 'infra_error' && reasons.length) reasons[reasons.length - 1] += failedRecovery();
 	return finish(c.verdict, reasons, exitCode);
 
-	// one pytest-embedded run on the board's port -> { text, exitCode }
+	// one pytest-embedded run on the board's port -> { text, exitCode, notIt }. A board registered by its USB location is known by its
+	// MAC address, read first: the run flashes whatever is on the port, and the socket may hold another board by now (notIt says why
+	// nothing was run).
 	function capture(onPort) {
+		if (board.mac) {
+			const id = identifyBoard(board, onPort, { python, exec: run });
+			if (id.state !== 'ok')
+				return {
+					text: id.output,
+					exitCode: id.exitCode,
+					notIt:
+						id.state === 'wrong'
+							? `(wrong board): the chip at ${onPort} has MAC address ${id.mac}, not ${board.mac} of ${board.id}`
+							: `(board not identified): the MAC address of ${board.id} could not be read at ${onPort}`,
+				};
+		}
 		const argv = [
 			'-m',
 			'pytest',

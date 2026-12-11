@@ -402,7 +402,7 @@ BOARD_JSON=""
 hil_project() { local common; common="$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0; basename "$(dirname "$common")"; }
 hil_claim() {
   local rc
-  BOARD_JSON="$(node "$SELF_DIR/boards.mjs" claim --worktree "$WORKTREE" --key "$KEY" --chip "$HIL_CHIP" --board "$HIL_BOARD" --project "$(hil_project)")"; rc=$?
+  BOARD_JSON="$(node "$SELF_DIR/boards.mjs" claim --worktree "$WORKTREE" --key "$KEY" --chip "$HIL_CHIP" --board "$HIL_BOARD" --project "$(hil_project)" --python "$(cfg hil.python)")"; rc=$?
   [ "$rc" = 0 ] && return 0
   local why; why="$(printf '%s' "$BOARD_JSON" | node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(0,"utf8")).reason||""))}catch(e){}')"
   [ "$rc" = 75 ] && refuse "${why:-no free board}"
@@ -413,7 +413,7 @@ record_board() {
   ENV_JSON="$ENV_JSON" node -e '
     const f = process.env.ENV_JSON, b = JSON.parse(process.argv[1]);
     const j = JSON.parse(require("fs").readFileSync(f, "utf8"));
-    j.boardLock = { id: b.id, chip: b.chip, role: b.role, port: b.port, usbSerial: b.usbSerial, lock: b.lock };
+    j.boardLock = { id: b.id, chip: b.chip, role: b.role, port: b.port, usbSerial: b.usbSerial, ...(b.mac ? { usbLocation: b.usbLocation, mac: b.mac } : {}), lock: b.lock };
     require("fs").writeFileSync(f, JSON.stringify(j, null, 2));' "$BOARD_JSON"
 }
 # hil_release: every board this worktree holds goes back (down, and a failed up's teardown)
