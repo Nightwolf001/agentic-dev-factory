@@ -6,6 +6,7 @@
 //   4. env       the DF_* variables of ENV_OVERRIDES, applied by get()
 // The plugin carries no organisation: a team's tracker, branches and environments live in its repository.
 //   config.mjs get <dotted.path>        print one value (JSON for objects and arrays)
+//   config.mjs vars <dotted.path>...    many values as shell assignments, for scripts/settings-once.sh
 //   config.mjs agent <role>             print the model and effort a role runs with (also orchestrator, the scheduled pass,
 //                                       and improve-scan, the improvement scan); exit 1 naming the role on an invalid value
 //   config.mjs models [--doctor]        print the model and effort of every operation and where each comes from; --doctor
@@ -1464,13 +1465,25 @@ function forProject(cfg) {
 if (isMain(import.meta.url)) {
 	const [cmd, arg] = process.argv.slice(2);
 	const flag = (name) => process.argv.slice(3).includes(name);
+	const shown = (v) => (typeof v === 'object' ? JSON.stringify(v) : String(v));
 	if (cmd === 'get') {
 		const v = get(arg);
 		if (v === undefined || v === null) {
 			console.error(`config: no value for ${arg}`);
 			process.exit(1);
 		}
-		console.log(typeof v === 'object' ? JSON.stringify(v) : v);
+		console.log(shown(v));
+	} else if (cmd === 'vars') {
+		// many settings in one start, as shell assignments scripts/settings-once.sh evaluates: in single quotes nothing in a value is
+		// special to the shell but the quote itself. A path becomes part of a variable name, so it is letters, digits and dots only.
+		const paths = process.argv.slice(3);
+		const odd = paths.filter((p) => !/^[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$/.test(p));
+		if (!paths.length || odd.length) {
+			console.error(`config: vars takes dotted paths of letters and digits${odd.length ? `, not ${odd.join(', ')}` : ''}`);
+			process.exit(3);
+		}
+		const config = load();
+		for (const p of paths) console.log(`SETTING_${p.replaceAll('.', '_')}='${shown(get(p, { config }) ?? '').replaceAll("'", `'\\''`)}'`);
 	} else if (cmd === 'agent') {
 		if (!ROLES.includes(arg) && !SESSION_ROLES.includes(arg)) {
 			console.error(`config: no such agent role: ${arg} (one of ${[...ROLES, ...SESSION_ROLES].join(', ')})`);
@@ -1597,7 +1610,7 @@ if (isMain(import.meta.url)) {
 		process.exit(code);
 	} else {
 		console.error(
-			'usage: config.mjs get <path> | agent <role> | models [--doctor] | firmware-toolchain [--project DIR] | firmware-image [--project DIR] | firmware-projects [--dirs A,B] | validate | write-from-env [--if-set] [--force]',
+			'usage: config.mjs get <path> | vars <path>... | agent <role> | models [--doctor] | firmware-toolchain [--project DIR] | firmware-image [--project DIR] | firmware-projects [--dirs A,B] | validate | write-from-env [--if-set] [--force]',
 		);
 		process.exit(3);
 	}

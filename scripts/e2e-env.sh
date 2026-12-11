@@ -66,20 +66,30 @@ STATE_DIR="${DF_STATE_DIR:-$HOME/.dev-factory}"
 PORTS_DIR="$STATE_DIR"; [ "$(dirname "$STATE_DIR")" = "$HOME/.dev-factory" ] && PORTS_DIR="$HOME/.dev-factory"
 # How many stacks may be live at once: one per task a pass builds (caps.maxConcurrent), and never fewer than 2, so a resumed task's
 # stack and a fresh one fit beside each other even at the default of one task. DF_MAX_STACKS overrides it as given.
+# The settings this script reads, in one start of node.
+. "$SELF_DIR/settings-once.sh"
+settings_load caps.maxConcurrent environment.type environment.firmware environment.composeFile environment.service environment.user \
+  environment.pingUrl environment.webBaseUrl environment.processCheck environment.readyTimeout environment.checkTimeout \
+  environment.directEnv environment.directHost environment.hosts environment.submodules environment.setup environment.idf.version \
+  environment.qemu.target environment.wokwi.toolchain environment.wokwi.cliVersion environment.hil.toolchain environment.hil.chip \
+  environment.hil.board environment.hil.python
 MAX_STACKS="${DF_MAX_STACKS:-}"
 if [ -z "$MAX_STACKS" ]; then
-  MAX_STACKS="$(node "$SELF_DIR/config.mjs" get caps.maxConcurrent 2>/dev/null || true)"
+  MAX_STACKS="$(setting caps.maxConcurrent)"
   case "$MAX_STACKS" in ''|*[!0-9]*) MAX_STACKS=2 ;; esac
   [ "$MAX_STACKS" -lt 2 ] && MAX_STACKS=2
 fi
 
 # one value of the environment block; empty when unset
-cfg() { node "$SELF_DIR/config.mjs" get "environment.$1" 2>/dev/null || true; }
+cfg() { setting "environment.$1"; }
 ENV_TYPE="$(cfg type)"; ENV_TYPE="${ENV_TYPE:-none}"
 # a firmware toolchain environment: its one service is always fw, and it serves nothing a ping could reach
 FW=""; case "$ENV_TYPE" in idf|pio|qemu|wokwi|hil) FW="$ENV_TYPE" ;; esac
 # the declared firmware projects of a mixed repository (environment.firmware, type none or compose), one JSON line each
-FW_DECLARED=""; [ -z "$FW" ] && FW_DECLARED="$(node "$SELF_DIR/config.mjs" firmware-projects 2>/dev/null || true)"
+FW_DECLARED=""
+if [ -z "$FW" ]; then
+  case "$(cfg firmware)" in ''|'[]') ;; *) FW_DECLARED="$(node "$SELF_DIR/config.mjs" firmware-projects 2>/dev/null || true)" ;; esac
+fi
 # what it builds with: idf or pio (qemu is ESP-IDF's own support, so idf; wokwi and hil are environment.<type>.toolchain, idf by default)
 FW_TOOL=""
 case "$FW" in idf|qemu) FW_TOOL=idf ;; pio) FW_TOOL=pio ;; wokwi|hil) FW_TOOL="$(cfg "$FW.toolchain")"; FW_TOOL="${FW_TOOL:-idf}" ;; esac

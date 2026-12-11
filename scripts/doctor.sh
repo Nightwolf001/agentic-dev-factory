@@ -16,7 +16,9 @@ ok()   { printf 'ok    %s\n' "$1"; }
 bad()  { printf 'FAIL  %s\n' "$1"; fail=1; }
 warn() { printf 'warn  %s\n' "$1"; }
 
-cfg() { node "$DIR/scripts/config.mjs" get "$1" 2>/dev/null || true; }
+. "$DIR/scripts/settings-once.sh"
+settings_load tasks.source environment.type environment.hil.board environment.hil.chip mobile.appDir sources.local.dir usage.enabled
+cfg() { setting "$1"; }
 SOURCE="$(cfg tasks.source)"; ENV_TYPE="$(cfg environment.type)"
 ok "plugin at $DIR; repository $REPO; runtime $RUNTIME"
 
