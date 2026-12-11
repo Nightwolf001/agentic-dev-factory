@@ -1,0 +1,15 @@
+(version 1)
+; The sandbox test/sandboxed.sh runs the suite in. The factory may be live on this machine, so a test can write only in its own copy
+; (WORK), never reads the person's factory state or Claude settings, and reaches no network but this machine's.
+(allow default)
+(deny network*)
+(allow network* (local unix))
+(allow network-bind (local ip))
+(allow network-inbound (local ip))
+(allow network-outbound (remote ip "localhost:*"))
+(deny file-write*)
+(allow file-write* (subpath (param "WORK")) (literal "/dev/null") (subpath "/dev/fd") (literal "/dev/tty"))
+(deny file-read* (subpath (param "STATE")) (subpath (param "CLAUDE")) (literal (param "CLAUDE_JSON")))
+; a test stops what it started, its detached children too, and nothing else
+(deny signal (target others))
+(allow signal (target same-sandbox))

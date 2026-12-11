@@ -2194,6 +2194,7 @@ function runBounded(words, { cwd, timeoutMs }) {
 			clearTimeout(timer);
 			for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeListener(s, onSignal);
 			if (child?.pid) killGroup(); // anything the command left running in its group
+			child?.unref(); // a kill the system refused leaves the command running: this process does not wait for it
 			child?.stdout?.destroy();
 			child?.stderr?.destroy();
 			resolve({ exitCode, timedOut, bytes, text: Buffer.concat(chunks).toString('utf8') + extra });

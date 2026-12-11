@@ -20,6 +20,8 @@ bash scripts/lint-vocabulary.sh                    # vocabulary lint
 claude plugin validate .                           # plugin manifest
 ```
 
+The factory may be live on your Mac while you work on it. `test/sandboxed.sh` runs the same tests on a copy of your checkout in a sandbox (`test/sandbox/suite.sb`): nothing outside the copy is written, your factory state and Claude settings are not read, and no process outside is stopped. It takes test files and `--pattern <regex>` to run a part, and prints the failed tests, the totals and the time. A few tests fail only in there, so compare with a run on the base branch.
+
 ## Rules that are easy to break
 
 -   Name no company, tracker site, project key or host. A new tracker is a file under `scripts/sources/` plus `skills/task-source/<name>.md`; a new MCP server is an entry in `mcp/catalog.json`.
