@@ -21,6 +21,7 @@
 		"taskEstimateWeekPct": 1.5
 	},
 	"runtime": { "mode": "auto", "scheduler": "launchd" },
+	"scheduler": { "ticketsPerSession": 1 },
 	"environment": { "hil": { "python": "~/.venvs/hil/bin/python" } },
 	"alerts": { "notify": true },
 	"mcp": { "servers": { "context7": true } }

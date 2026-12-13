@@ -554,7 +554,7 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 		'the claim step re-reads the pass spend before each claim',
 	);
 	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
-	assert.match(tick, /skipped=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)` or ` deferred=<n> \(disk\)`/);
+	assert.match(tick, /skipped=<n> left=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)` or ` deferred=<n> \(disk\)`/);
 	// a disk the scheduler found low (DF_DISK_LOW) stops new claims, whatever the gate says
 	assert.match(tick, /`DF_DISK_LOW` is `1`[^\n]*Claim no new task this pass, whatever the gate says[^\n]*`deferred=<n> \(disk\)`/);
 });
@@ -999,4 +999,19 @@ test('every "section 6" pointer still resolves: each moved section keeps its hea
 	assert.match(tick, /Every "section 6" above means this/);
 	assert.match(tick, /^## 5b\. Validation of merged work$/m);
 	assert.match(tick, /^### Bugbot \(only when `review\.bugbot` is true\)$/m);
+});
+
+test('the tick claims at most the tickets its session was given, finishes them, and reports what it left', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /DF_TICK_TICKETS/, 'the session is told its ticket budget');
+	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	assert.match(claim, /DF_TICK_TICKETS/, 'and the claim step reads it');
+	const exit = tick.slice(tick.indexOf('## 7. Exit'));
+	assert.match(exit, /left=/, 'the result line says how many startable tasks are still waiting');
+	assert.match(exit, /fresh context|a session that ends/i, 'and why the session ends rather than claiming more');
+	// a free slot may still be refilled inside the session's budget (caps.maxConcurrent above 1), but not past it: claiming
+	// "until the queue is empty" is what grew one context across every ticket of a pass
+	assert.doesNotMatch(tick, /until the queue is empty or the budget is near its end/);
+	assert.match(tick, /as long as this session's ticket budget \(section 3\) has a ticket left/);
+	assert.match(tick, /With the budget spent, finish the tasks in flight and end the session/);
 });

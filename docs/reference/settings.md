@@ -43,40 +43,41 @@ dev-factory config models                     # the model and effort of every op
 
 #### Variables that override a setting
 
-| Setting                     | Variable                        |
-| --------------------------- | ------------------------------- |
-| `caps.maxOpenPrs`           | `DF_MAX_OPEN_PRS`               |
-| `caps.maxStackedPrs`        | `DF_MAX_STACKED_PRS`            |
-| `caps.maxCiFixRounds`       | `DF_MAX_CI_FIX_ROUNDS`          |
-| `review.fixFailedChecks`    | `DF_FIX_FAILED_CHECKS`          |
-| `caps.maxConcurrent`        | `DF_MAX_CONCURRENT`             |
-| `caps.maxBudgetUsd`         | `DF_MAX_BUDGET_USD`             |
-| `caps.maxResumes`           | `DF_MAX_RESUMES`                |
-| `caps.frontierRepeatHours`  | `DF_FRONTIER_REPEAT_HOURS`      |
-| `tasks.source`              | `DF_TASK_SOURCE`                |
-| `tasks.label`               | `DF_TASK_LABEL`                 |
-| `sources.github.repo`       | `DF_GITHUB_REPO`                |
-| `sources.notion.databaseId` | `DF_NOTION_DATABASE_ID`         |
-| `sources.notion.project`    | `DF_NOTION_PROJECT`             |
-| `sources.jira.cloudId`      | `DF_JIRA_CLOUD_ID`              |
-| `sources.jira.projects`     | `DF_JIRA_PROJECTS`              |
-| `models.orchestrator`       | `DF_MODEL`                      |
-| `models.builder`            | `DF_BUILDER_MODEL`              |
-| `models.reviewer`           | `DF_REVIEWER_MODEL`             |
-| `models.debugger`           | `DF_DEBUGGER_MODEL`             |
-| `models.effort`             | `DF_EFFORT`                     |
-| `mobile.metroPort`          | `DF_METRO_PORT`                 |
-| `runtime.scheduler`         | `DF_SCHEDULER`                  |
-| `improvement.factoryRepo`   | `DF_FACTORY_REPO`               |
-| `blocked.agentDecides`      | `DF_AGENT_DECIDES`              |
-| `tasks.missingCriteria`     | `DF_MISSING_CRITERIA`           |
-| `tasks.stackOnAnyPr`        | `DF_STACK_ON_ANY_PR`            |
-| `caps.maxAssumed`           | `DF_MAX_ASSUMED`                |
-| `scheduler.intervalMinutes` | `DF_SCHEDULER_INTERVAL_MINUTES` |
-| `scheduler.wake`            | `DF_SCHEDULER_WAKE`             |
-| `usage.enabled`             | `DF_USAGE_ENABLED`              |
-| `usage.factoryShare`        | `DF_USAGE_SHARE`                |
-| `usage.mode`                | `DF_USAGE_MODE`                 |
+| Setting                       | Variable                        |
+| ----------------------------- | ------------------------------- |
+| `caps.maxOpenPrs`             | `DF_MAX_OPEN_PRS`               |
+| `caps.maxStackedPrs`          | `DF_MAX_STACKED_PRS`            |
+| `caps.maxCiFixRounds`         | `DF_MAX_CI_FIX_ROUNDS`          |
+| `review.fixFailedChecks`      | `DF_FIX_FAILED_CHECKS`          |
+| `caps.maxConcurrent`          | `DF_MAX_CONCURRENT`             |
+| `caps.maxBudgetUsd`           | `DF_MAX_BUDGET_USD`             |
+| `caps.maxResumes`             | `DF_MAX_RESUMES`                |
+| `caps.frontierRepeatHours`    | `DF_FRONTIER_REPEAT_HOURS`      |
+| `tasks.source`                | `DF_TASK_SOURCE`                |
+| `tasks.label`                 | `DF_TASK_LABEL`                 |
+| `sources.github.repo`         | `DF_GITHUB_REPO`                |
+| `sources.notion.databaseId`   | `DF_NOTION_DATABASE_ID`         |
+| `sources.notion.project`      | `DF_NOTION_PROJECT`             |
+| `sources.jira.cloudId`        | `DF_JIRA_CLOUD_ID`              |
+| `sources.jira.projects`       | `DF_JIRA_PROJECTS`              |
+| `models.orchestrator`         | `DF_MODEL`                      |
+| `models.builder`              | `DF_BUILDER_MODEL`              |
+| `models.reviewer`             | `DF_REVIEWER_MODEL`             |
+| `models.debugger`             | `DF_DEBUGGER_MODEL`             |
+| `models.effort`               | `DF_EFFORT`                     |
+| `mobile.metroPort`            | `DF_METRO_PORT`                 |
+| `runtime.scheduler`           | `DF_SCHEDULER`                  |
+| `improvement.factoryRepo`     | `DF_FACTORY_REPO`               |
+| `blocked.agentDecides`        | `DF_AGENT_DECIDES`              |
+| `tasks.missingCriteria`       | `DF_MISSING_CRITERIA`           |
+| `tasks.stackOnAnyPr`          | `DF_STACK_ON_ANY_PR`            |
+| `caps.maxAssumed`             | `DF_MAX_ASSUMED`                |
+| `scheduler.intervalMinutes`   | `DF_SCHEDULER_INTERVAL_MINUTES` |
+| `scheduler.ticketsPerSession` | `DF_TICK_TICKETS`               |
+| `scheduler.wake`              | `DF_SCHEDULER_WAKE`             |
+| `usage.enabled`               | `DF_USAGE_ENABLED`              |
+| `usage.factoryShare`          | `DF_USAGE_SHARE`                |
+| `usage.mode`                  | `DF_USAGE_MODE`                 |
 
 Secrets are read from `~/.dev-factory/.env.local` (the state folder) and from nowhere else. `dev-factory import-env` moves the values of an older setup into it: a dry run unless you pass `--apply`, it lists names and never prints a value, appends only names the state file does not have (mode 600), and never copies `DF_TAKEOVER`. A command you type by hand (`dev-factory tasks list`) fills only `JIRA_EMAIL`, `JIRA_API_TOKEN` and `NOTION_TOKEN` from that file, read as text and never executed. A `.env.local` inside the plugin's own directory is not read: a run working in a clone of the plugin can write one, and the scheduler would have loaded it. `dev-factory doctor` warns when it finds such a file; move its values to the state folder and delete it.
 
@@ -188,12 +189,13 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Scheduler
 
-| Key                         | Default | What it does                                                                                                                                                                                                                                                                                                                                                                                         |
-| --------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scheduler.intervalMinutes` | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used.                                                                      |
-| `scheduler.wake`            | `false` | `true`: GitHub events (a person's comment or review, a label, an edit, a failed check suite) wake the scheduled pass before its interval is up. A wake only runs the pass early: the lock, the preflight, the caps and the usage gate all still apply, and a comment the factory wrote (it carries a `[dev-factory]` marker line) wakes nothing. See [Event wake-ups](scheduling.md#event-wake-ups). |
-| `scheduler.wakeWorkflows`   | `[]`    | With `scheduler.wake`, the names of the repository's GitHub Actions CI workflows whose failed runs wake the GitHub Actions pass (`workflow_run`). Empty: an Actions failure is seen on the next interval. Never `dev-factory tick` itself. Run `cloud init --github-actions` again after changing it.                                                                                                |
-| `alerts.notify`             | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                                                                                              |
+| Key                           | Default | What it does                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scheduler.ticketsPerSession` | `1`     | New tasks one session of a pass may claim, from 1 to 10. A pass is a sequence of sessions: a session claims at most this many, finishes them, reports what it left on its result line and ends, so the next session starts at the same base context instead of carrying the last ticket's. Raise it only if the tickets of a project are small enough that sharing one context costs less than starting another. |
+| `scheduler.intervalMinutes`   | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used.                                                                                  |
+| `scheduler.wake`              | `false` | `true`: GitHub events (a person's comment or review, a label, an edit, a failed check suite) wake the scheduled pass before its interval is up. A wake only runs the pass early: the lock, the preflight, the caps and the usage gate all still apply, and a comment the factory wrote (it carries a `[dev-factory]` marker line) wakes nothing. See [Event wake-ups](scheduling.md#event-wake-ups).             |
+| `scheduler.wakeWorkflows`     | `[]`    | With `scheduler.wake`, the names of the repository's GitHub Actions CI workflows whose failed runs wake the GitHub Actions pass (`workflow_run`). Empty: an Actions failure is seen on the next interval. Never `dev-factory tick` itself. Run `cloud init --github-actions` again after changing it.                                                                                                            |
+| `alerts.notify`               | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                                                                                                          |
 
 #### Git
 

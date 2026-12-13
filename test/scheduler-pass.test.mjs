@@ -429,3 +429,15 @@ test('a pass stops at its session ceiling rather than loop on a session that alw
 	assert.equal(f.sessions(), 10, logOf(f));
 	assert.match(logOf(f), /session ceiling/);
 });
+
+test('the pass tells each session how many new tasks it may claim', () => {
+	const f = passFixture(RESULT, { config: { scheduler: { ticketsPerSession: 3 } } });
+	f.tick();
+	assert.equal(fs.readFileSync(path.join(f.home, 'session-env'), 'utf8').match(/^DF_TICK_TICKETS=(.*)$/m)[1], '3');
+});
+
+test('a session is given one ticket by default, so its context ends with the ticket', () => {
+	const f = passFixture(RESULT);
+	f.tick();
+	assert.equal(fs.readFileSync(path.join(f.home, 'session-env'), 'utf8').match(/^DF_TICK_TICKETS=(.*)$/m)[1], '1');
+});

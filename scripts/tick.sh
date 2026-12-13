@@ -138,6 +138,9 @@ if [ -n "$WINDOW" ]; then
     echo "$(date -u +%FT%TZ) CLAUDE_CODE_AUTO_COMPACT_WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW is set and overrides models.builderContextWindow" >> "$LOG"
 fi
 
+# how many new tasks one session may claim (scheduler.ticketsPerSession): the prompt reads this and ends once it has finished them
+DF_TICK_TICKETS="$(df_setting scheduler.ticketsPerSession 1)"; export DF_TICK_TICKETS
+
 # A pass is a sequence of sessions, not one long one. A session's context grows with every ticket it handles and every turn re-reads
 # all of it, so a session that has finished what it claimed ends and the next one starts at the same base context. A session says
 # what it left behind on its result line (`left=<n>`); the loop goes on only while that is above 0 and everything else still allows

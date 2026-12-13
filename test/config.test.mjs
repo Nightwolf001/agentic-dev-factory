@@ -1866,3 +1866,17 @@ test('config.mjs firmware-projects and firmware-image --project resolve each pro
 	assert.equal(cli('firmware-toolchain', '--project', 'firmware/main-dfr1154').stdout.trim(), 'idf');
 	assert.equal(cli('firmware-image', '--project', 'nope').status, 1);
 });
+
+test('scheduler.ticketsPerSession is a whole number from 1 to 10, and the message names the key', () => {
+	const c = structuredClone(load());
+	assert.equal(c.scheduler.ticketsPerSession, 1, 'one ticket a session by default: the context ends with the ticket');
+	assert.deepEqual(validate(c), []);
+	for (const good of [1, 3, 10]) {
+		c.scheduler.ticketsPerSession = good;
+		assert.deepEqual(validate(c), [], String(good));
+	}
+	for (const bad of [0, -1, 11, 2.5, '2', null]) {
+		c.scheduler.ticketsPerSession = bad;
+		assert.deepEqual(validate(c), ['scheduler.ticketsPerSession must be a whole number of tickets from 1 to 10'], String(bad));
+	}
+});

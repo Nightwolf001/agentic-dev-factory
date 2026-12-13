@@ -217,6 +217,7 @@
 	},
 	"scheduler": {
 		"intervalMinutes": 5,
+		"ticketsPerSession": 1,
 		"wake": false,
 		"wakeWorkflows": []
 	},
