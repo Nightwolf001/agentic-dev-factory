@@ -10,7 +10,7 @@ import { githubSource } from '../scripts/sources/github.mjs';
 import { jiraSource, jql, normalise as jiraNormalise } from '../scripts/sources/jira.mjs';
 import { localSource } from '../scripts/sources/local.mjs';
 import { notionSource } from '../scripts/sources/notion.mjs';
-import { makeSource, missingCredentials } from '../scripts/sources/index.mjs';
+import { SCRIPTED, makeSource, missingCredentials } from '../scripts/sources/index.mjs';
 
 const cfgFor = (over) => merge(load(), over);
 
@@ -323,13 +323,47 @@ const NOTION_SCHEMA = { Name: { type: 'title' }, Status: { type: 'status' }, Tag
 function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {}, schema = NOTION_SCHEMA, blocks = {} } = {}) {
 	const calls = [];
 	let made = 100;
+	let wrote = 0;
+	let uploaded = 0;
 	const fetchImpl = async (url, init = {}) => {
 		const u = new URL(url);
-		const body = init.body ? JSON.parse(init.body) : undefined;
-		calls.push({ method: init.method, path: u.pathname, search: u.search, body });
-		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j });
+		// a file upload sends FormData, not JSON
+		const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+		calls.push({ method: init.method, path: u.pathname, search: u.search, body, form: init.body instanceof FormData ? init.body : undefined });
+		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j, text: async () => JSON.stringify(j) });
+		if (init.method === 'POST' && u.pathname === '/v1/file_uploads') {
+			const id = `${'a'.repeat(31)}${++uploaded}`;
+			return respond({ id, upload_url: `https://api.notion.com/v1/file_uploads/${id}/send` });
+		}
+		if (/^\/v1\/file_uploads\/[^/]+\/send$/.test(u.pathname)) {
+			const id = u.pathname.split('/')[3];
+			return fail.send ? respond({ message: 'too big' }, fail.send) : respond({ id, status: 'uploaded' });
+		}
+		// a failure is keyed by the path, or by "METHOD path" when only one method of it must fail
+		if (fail[`${init.method} ${u.pathname}`]) return respond({}, fail[`${init.method} ${u.pathname}`]);
 		if (fail[u.pathname]) return respond({}, fail[u.pathname]);
 		if (u.pathname === '/v1/databases/db1') return respond({ properties: schema });
+		if (init.method === 'POST' && u.pathname === '/v1/comments') {
+			const made = {
+				id: `made-${++wrote}`,
+				created_time: '2026-10-15T13:00:00.000Z',
+				created_by: { id: 'u-bot' },
+				rich_text: body?.rich_text ?? [],
+			};
+			(comments[body?.parent?.page_id ?? body?.discussion_id] ??= []).push(made);
+			return respond(made);
+		}
+		if (init.method === 'PATCH' && /^\/v1\/comments\/[^/]+$/.test(u.pathname)) {
+			const id = u.pathname.split('/').pop();
+			for (const list of Object.values(comments)) {
+				const found = list.find((c) => c.id === id);
+				if (found) {
+					found.rich_text = body?.rich_text ?? [];
+					return respond(found);
+				}
+			}
+			return respond({}, 404);
+		}
 		if (init.method === 'POST' && u.pathname === '/v1/pages') {
 			const n = ++made;
 			const page = {
@@ -407,9 +441,9 @@ test('notion comments are read oldest first across pages', async () => {
 	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
 	const got = await src.comments('TASK-7');
 	assert.deepEqual(got, [
-		{ id: 'c1', author: 'u-bot', created: '2026-10-15T10:00:00.000Z', body: '[dev-factory] phase: claim started' },
-		{ id: 'c2', author: 'u-person', created: '2026-10-15T11:00:00.000Z', body: 'Which format?' },
-		{ id: 'c3', author: 'u-person', created: '2026-10-15T12:00:00.000Z', body: 'Use CSV' },
+		{ id: 'c1', editId: 'c1', author: 'u-bot', created: '2026-10-15T10:00:00.000Z', body: '[dev-factory] phase: claim started' },
+		{ id: 'c2', editId: 'c2', author: 'u-person', created: '2026-10-15T11:00:00.000Z', body: 'Which format?' },
+		{ id: 'c3', editId: 'c3', author: 'u-person', created: '2026-10-15T12:00:00.000Z', body: 'Use CSV' },
 	]);
 	const query = calls.find((c) => c.path === '/v1/databases/db1/query');
 	assert.deepEqual(query.body.filter, { property: 'ID', unique_id: { equals: 7 } });
@@ -888,4 +922,109 @@ test('notion: link names a files property it cannot write instead of dropping th
 	const out = await notionSrc(api).link('TASK-1', { evidence: ['/tmp/a.png', '/tmp/b.png'] });
 	assert.deepEqual(out.skipped, ['Evidence']);
 	assert.deepEqual(out.written, []);
+});
+
+// ---- notion comments (the last thing a pass needed the MCP server for) ----
+
+test('notion: self is the integration the factory writes as, so a person’s comment is never edited', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], users: { me: { id: 'u-bot', name: 'factory' } } });
+	assert.equal(await notionSrc(api).self(), 'u-bot');
+	const unreadable = notionApi({ pages: [notionPage('p1', 1)] });
+	assert.equal(await notionSrc(unreadable).self(), null, 'an integration that may not read users still works, it just never edits');
+});
+
+test('notion: comment posts to the page and returns the id of what it wrote', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const made = await notionSrc(api).comment('TASK-1', 'phase: build done');
+	assert.match(made.id, /^made-/);
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/comments');
+	assert.deepEqual(post.body.parent, { page_id: 'p1' });
+	assert.equal(post.body.rich_text.map((t) => t.text.content).join(''), 'phase: build done');
+});
+
+test('notion: a comment carries the id that rewrites it, and editComment rewrites that one', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		comments: { p1: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'phase: claim started', 'u-bot')] },
+		per: 10,
+	});
+	const src = notionSrc(api);
+	const [first] = await src.comments('TASK-1');
+	assert.equal(first.editId, 'c1', 'the status comment can be found again');
+	await src.editComment('TASK-1', 'c1', 'phase: build done');
+	const patch = api.calls.find((c) => c.method === 'PATCH' && c.path === '/v1/comments/c1');
+	assert.equal(patch.body.rich_text.map((t) => t.text.content).join(''), 'phase: build done');
+	assert.equal(patch.body.markdown, undefined, 'the endpoint takes rich_text or markdown, never both');
+});
+
+test('notion: a comment the integration did not write is not its to edit', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { 'PATCH /v1/comments/c1': 404 } });
+	await assert.rejects(() => notionSrc(api).editComment('TASK-1', 'c1', 'x'), /not mine to edit/i);
+});
+
+test('notion: a write refused for want of the insert-comment capability says which capability to grant', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { 'POST /v1/comments': 403 } });
+	await assert.rejects(() => notionSrc(api).comment('TASK-1', 'x'), /insert comment/i);
+	await assert.rejects(() => notionSrc(api).comment('TASK-1', 'x'), /integration/i, 'and where to grant it');
+});
+
+test('notion is a source the scripts drive: its writes need no MCP server', () => {
+	assert.ok(SCRIPTED.includes('notion'));
+	assert.ok(!SCRIPTED.includes('jira'), 'jira still writes through its own server');
+});
+
+// The QA screenshots go on the task's Evidence property, which is what the gallery view in a Notion database shows. The upload is
+// two calls plus a page update, and scripts/notion-upload-lib.mjs is the guard on which file and which URL may be touched.
+const evidenceFile = (key, run, name) => {
+	const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-ev-')), '.dev-factory', 'evidence', key, `run-${run}`);
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, name);
+	// the smallest real PNG, so the guard's own checks run on a true image
+	fs.writeFileSync(
+		file,
+		Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'),
+	);
+	return file;
+};
+
+test('notion: link uploads each screenshot and adds it to the Evidence files property', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: [evidenceFile('TASK-1', 3, 'quote.png'), evidenceFile('TASK-1', 3, 'card.png')] });
+	assert.deepEqual(out.skipped, [], 'nothing was dropped');
+	assert.deepEqual(out.written, ['Evidence']);
+	assert.equal(api.calls.filter((c) => c.method === 'POST' && c.path === '/v1/file_uploads').length, 2, 'one upload per screenshot');
+	assert.equal(api.calls.filter((c) => c.form).length, 2, 'and each file is actually sent');
+	const files = patchOf(api, 'p1').body.properties.Evidence.files;
+	assert.deepEqual(
+		files.map((f) => f.type),
+		['file_upload', 'file_upload'],
+	);
+	assert.match(files[0].file_upload.id, /^a+1$/);
+});
+
+test('notion: link keeps the evidence already on the page and reports a screenshot it could not send', async () => {
+	const page = notionPage('p1', 1, { Evidence: { files: [{ type: 'file_upload', file_upload: { id: 'old-1' } }] } });
+	const api = notionApi({ pages: [page], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } }, fail: { send: 400 } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: [evidenceFile('TASK-1', 3, 'quote.png')] });
+	assert.deepEqual(out.skipped, ['Evidence'], 'the caller is told, so the comment can say the PR carries them');
+	assert.equal(api.calls.filter((c) => c.form).length, 1, 'the send was attempted and refused, not skipped');
+	assert.equal(patchOf(api, 'p1'), undefined, 'and the files already there are left alone');
+});
+
+test('notion: link refuses a file outside the run’s evidence folder', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const stray = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-ev-')), 'secret.png');
+	fs.writeFileSync(stray, 'x');
+	const out = await notionSrc(api).link('TASK-1', { evidence: [stray] });
+	assert.deepEqual(out.skipped, ['Evidence']);
+	assert.equal(
+		api.calls.some((c) => c.form),
+		false,
+		'nothing was sent',
+	);
+	assert.equal(
+		api.calls.some((c) => c.path === '/v1/file_uploads'),
+		true,
+		'the upload was asked for; the guard stopped the file itself',
+	);
 });

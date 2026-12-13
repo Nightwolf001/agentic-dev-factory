@@ -41,7 +41,7 @@ Dependencies are written in the description as a `Blocked by:` line (`Blocked by
 
 Phase comments are the resume position: every phase exit of a run is a STATUS, whose comment ends with the marker `[dev-factory] phase: <name> <state> run=<run-id> head=<sha>`; comments that must notify a person (blocks, decisions, the run record, and what the scheduler writes after a run) stay standalone COMMENTs, some of them phase comments too. Read phases only through `node "${CLAUDE_PLUGIN_ROOT}/scripts/comment.mjs" phases --file <comments file>`, which lists each phase once, oldest first, from both kinds; its newest entry says where to continue; a comment starting with `tasks.fixComment` (default `dev-factory fix`, the slash is optional; the rest of the comment is the instruction) asks for a fix pass.
 
-## Scripted sources (`local`, `github`)
+## Scripted sources (`local`, `github`, `notion`)
 
 No MCP server is involved; `scripts/tasks.mjs` performs the operations and prints JSON:
 
@@ -50,7 +50,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state ready            # L
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state inProgress --stale-minutes 90
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --label factory-blocked --updated-within-minutes 360
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" list --state ready --not-label factory-question --not-state done   # exclude a label or a state
-node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" comments GH-12                # the comments, for `comment.mjs replies` (also jira and notion, with their token)
+node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" comments GH-12                # the comments, for `comment.mjs replies` (also jira, with its token)
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" people GH-12                  # the assignee and reporter a question asks
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" unblock GH-12                  # remove the blocked and question labels
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" get GH-12                      # GET
@@ -63,9 +63,11 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" create --title T --file body.md [
 node "${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs" init                           # labels or folder, once
 ```
 
-## MCP sources (`notion`, `jira`)
+Notion needs `NOTION_TOKEN` in `.env.local` and an integration with the capabilities `notion.md` names; `local` and `github` need no credential of their own.
 
-Reads for the scheduler's cheap preflight use an API token from `.env.local`; everything a pass writes goes through the tracker's MCP server (enable it with `node "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs" enable notion|atlassian`). See `notion.md` and `jira.md`. `tasks.mjs list` also works for them when the token is set.
+## The MCP source (`jira`)
+
+Reads for the scheduler's cheap preflight use an API token from `.env.local`; everything a pass writes goes through the tracker's MCP server (enable it with `node "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs" enable atlassian`). See `jira.md`. `tasks.mjs list`, `comments` and `people` also work for it when the token is set.
 
 ## Rules that hold for every source
 

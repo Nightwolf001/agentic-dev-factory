@@ -601,7 +601,10 @@ test('tick reads phase history through comment.mjs phases and writes phases thro
 	assert.match(source, /\| `STATUS key run phase/);
 	for (const f of ['github.md', 'local.md']) assert.match(read(`../skills/task-source/${f}`), /tasks\.mjs" status/, f);
 	assert.match(read('../skills/task-source/jira.md'), /editJiraIssueComment/);
-	assert.match(read('../skills/task-source/notion.md'), /STATUS[^\n]*new comment/);
+	// notion rewrites the run's status comment in place, and says what happens to one it may not rewrite
+	const notion = read('../skills/task-source/notion.md');
+	assert.match(notion, /\*\*STATUS\*\*[^\n]*rewritten in place/);
+	assert.match(notion, /new comment instead, so a phase is never lost/);
 	assert.match(read('build.md'), /STATUS the phase `claim started/, '/dev-factory:build claims the same way');
 });
 

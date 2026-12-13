@@ -8,9 +8,15 @@
 // property named "Blocked by" (to the same database) expresses dependencies. When sources.notion.project is set, a
 // "Project" property (select or text) holding that name keeps the factory to its own repository's tasks.
 import { get } from '../config.mjs';
+import { upload } from '../notion-upload-lib.mjs';
 import { asList, matches, stateOf } from './common.mjs';
 
 const VERSION = '2022-06-28';
+// The integration may only rewrite comments it wrote itself; Notion answers 404 for anyone else's, which is not an error to
+// report but a fact to act on: the caller writes a new comment instead (scripts/tasks.mjs status).
+export const NOT_MINE = 'not_mine';
+const CONTENT_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+const contentType = (name) => CONTENT_TYPES[String(name).split('.').pop().toLowerCase()] ?? 'application/octet-stream';
 
 export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {}) {
 	const g = (k) => get(k, { config: cfg, env });
@@ -22,11 +28,25 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 	const headers = { Authorization: `Bearer ${env.NOTION_TOKEN}`, 'Notion-Version': VERSION, 'Content-Type': 'application/json' };
 	const call = async (method, path, body) => {
 		const r = await fetchImpl(`https://api.notion.com/v1${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
-		if (!r.ok) throw new Error(`notion ${method} ${path} ${r.status}`);
+		if (!r.ok) throw Object.assign(new Error(`notion ${method} ${path} ${r.status}`), { status: r.status });
 		return r.json();
 	};
 
 	let schema;
+	let selfId;
+	// A comment write the integration is not allowed to make. The capability is off by default and is a person's to grant, so the
+	// message says which one and where, instead of a bare 403 a pass cannot act on.
+	const refusals = async (fn) => {
+		try {
+			return await fn();
+		} catch (e) {
+			if (e.status === 403)
+				throw new Error(
+					`Notion refused the comment: the integration needs the insert comment capability (grant it on the integration's page, beside read comments) (${e.message})`,
+				);
+			throw e;
+		}
+	};
 	const typeOf = async (name, fallback) => {
 		schema ??= (await call('GET', `/databases/${db}`)).properties ?? {};
 		return schema[name]?.type ?? fallback;
@@ -119,6 +139,23 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 		}
 	};
 	const patch = (pageId, properties) => call('PATCH', `/pages/${pageId}`, { properties });
+	// One screenshot into Notion's file store: ask for an upload, send the bytes, and answer with the upload's id, or null when
+	// anything refused it. scripts/notion-upload-lib.mjs is the guard on what may be sent and where: only an image under the run's
+	// own .dev-factory/evidence/<KEY>/run-<N>/ folder, only to the URL Notion just handed out, only up to its single-part limit.
+	const sendFile = async (file) => {
+		try {
+			const name = String(file).split('/').pop();
+			const made = await call('POST', '/file_uploads', { filename: name, content_type: contentType(name) });
+			if (!made?.upload_url || !made?.id) return null;
+			const sent = await upload(
+				{ file, url: made.upload_url, headers: [`Authorization: Bearer ${env.NOTION_TOKEN}`, `Notion-Version: ${VERSION}`] },
+				fetchImpl,
+			);
+			return sent.ok ? made.id : null;
+		} catch {
+			return null;
+		}
+	};
 	// The source's own name for a logical state; the first when the setting lists several.
 	const stateName = (state) => asList(states[state])[0];
 	const RELATION = 'Blocked by';
@@ -180,11 +217,44 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 			return all
 				.map((c) => ({
 					id: String(c.id),
+					// the id that rewrites this one comment; the same value as `id` here, kept separate because the github adapter's
+					// two ids differ and scripts/status-lib.mjs reads editId from both
+					editId: String(c.id),
 					author: c.created_by?.id ?? null,
 					created: c.created_time,
 					body: (c.rich_text ?? []).map((t) => t.plain_text ?? '').join(''),
 				}))
 				.sort((a, b) => Date.parse(a.created) - Date.parse(b.created));
+		},
+		// The integration the factory writes as, so a status comment is edited only when it is the factory's own. An integration
+		// that may not read users answers null, and then nothing is ever edited: a new comment carries each phase.
+		async self() {
+			if (selfId === undefined)
+				selfId = await call('GET', '/users/me').then(
+					(u) => u?.id ?? null,
+					() => null,
+				);
+			return selfId;
+		},
+		// A comment on the task's page. parentId names a discussion to reply in, when the caller has one.
+		async comment(key, text, { parentId } = {}) {
+			const parent = parentId ? { discussion_id: parentId } : { page_id: (await pageFor(key)).id };
+			const made = await refusals(() =>
+				call('POST', '/comments', { ...(parentId ? { discussion_id: parentId } : { parent }), rich_text: rich(text) }),
+			);
+			return { id: String(made.id) };
+		},
+		// Rewrites one comment: the run's status comment, so a run's phases stay in one place instead of one comment per phase.
+		async editComment(key, editId, text) {
+			if (!editId) throw new Error('editComment needs the id of the comment to rewrite');
+			try {
+				const out = await refusals(() => call('PATCH', `/comments/${editId}`, { rich_text: rich(text) }));
+				return { id: String(out.id) };
+			} catch (e) {
+				if (e.status === 404)
+					throw Object.assign(new Error(`Notion comment ${editId} is not mine to edit (another author wrote it)`), { code: NOT_MINE });
+				throw e;
+			}
 		},
 		// who to ask: the first person in the Assignee property, and whoever created the page
 		async people(key) {
@@ -247,7 +317,6 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 				[P.branch, branch],
 				[P.pullRequest, pr],
 				[P.qaVerdict, qaVerdict],
-				[P.evidence, asList(evidence).length ? asList(evidence).map((f) => String(f).split('/').pop()) : null],
 			];
 			const properties = {};
 			const skipped = [];
@@ -256,6 +325,30 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 				const v = valueFor(await typeOf(name, null), value);
 				if (v) properties[name] = v;
 				else skipped.push(name);
+			}
+			// The screenshots: a files property takes them as uploads, which is what a Notion gallery view shows. A text property
+			// takes their names instead. Either way a screenshot that cannot go up is reported, never dropped in silence: the PR
+			// carries them too, and the run's comment can say so.
+			const shots = asList(evidence).filter(Boolean);
+			if (shots.length && (await has(P.evidence))) {
+				const type = await typeOf(P.evidence, null);
+				if (type === 'files') {
+					const page = await pageFor(key);
+					const ids = [];
+					for (const file of shots) {
+						const made = await sendFile(file);
+						if (made) ids.push({ type: 'file_upload', file_upload: { id: made } });
+					}
+					if (ids.length === shots.length) properties[P.evidence] = { files: [...(page.properties?.[P.evidence]?.files ?? []), ...ids] };
+					else skipped.push(P.evidence);
+				} else {
+					const v = valueFor(
+						type,
+						shots.map((f) => String(f).split('/').pop()),
+					);
+					if (v) properties[P.evidence] = v;
+					else skipped.push(P.evidence);
+				}
 			}
 			if (!Object.keys(properties).length) return { key, written: [], skipped };
 			const page = await pageFor(key);

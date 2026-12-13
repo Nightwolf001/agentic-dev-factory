@@ -89,7 +89,8 @@ export function disable(ids, file) {
 // folder's .env.local read as text), else `atlassian`, whose login at least works by hand. `file`, `env`, `dir` and `listing` are for tests.
 export function recommend(cfg, cat = catalog(), { file, env = process.env, dir, listing = '' } = {}) {
 	const source = get('tasks.source', { config: cfg });
-	const tracker = source === 'jira' ? 'jira' : source === 'notion' ? 'notion' : null;
+	// only a source whose writes go through a server is part of the setup it needs; notion's are in scripts/sources/notion.mjs
+	const tracker = source === 'jira' ? 'jira' : null;
 	const required = requiredServers(cfg ?? {}, cat);
 	const ids = Object.entries(cat)
 		.filter(([id, s]) => required.includes(id) || s.recommended || s.tracker === tracker || suits(s, cfg))
