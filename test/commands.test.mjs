@@ -48,7 +48,9 @@ test('no command or skill assumes a particular tracker, organisation or host', (
 });
 
 test('every command that touches tasks points at the task-source skill instead of a tracker', () => {
-	for (const f of ['tick.md', 'build.md', 'plan.md', 'status.md', 'improve.md']) assert.match(read(f), /task-source/, f);
+	for (const f of ['tick.md', 'build.md', 'plan.md', 'improve.md']) assert.match(read(f), /task-source/, f);
+	// status.md reads no task at all: scripts/status-report.mjs asks the source, so the command needs neither the skill nor a tracker
+	assert.doesNotMatch(read('status.md'), /task-source|notion|jira|LIST /i);
 });
 
 test('plan sizes the work from a quick change to an initiative and keeps blockers in the description', () => {
@@ -553,20 +555,15 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 	assert.match(tick, /`DF_DISK_LOW` is `1`[^\n]*Claim no new task this pass, whatever the gate says[^\n]*`deferred=<n> \(disk\)`/);
 });
 
-test('status.md runs the usage report first', () => {
+test('status.md is one script call and its output, with no model work of its own', () => {
 	const status = read('status.md');
-	const cmd = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/usage.mjs" report --json';
-	assert.ok(status.includes(cmd), 'section 0 runs the report');
-	assert.ok(status.indexOf(cmd) < status.indexOf('1. Frontier'), 'before the frontier');
-	assert.match(status, /^0\. Usage/m);
-	assert.match(status, /Usage: unavailable \(<msg>\)/, 'a failing report is one line, not a stop');
-	assert.match(status, /do not stop[^\n]*rest of the report|rest of (the )?status/i);
-	assert.match(status, /Scheduled passes only/);
-	// spec section 6: headroom per window, and the snapshot's age and source
-	assert.match(status, /headroom[^\n]*cap minus[^\n]*used/i);
-	assert.match(status, /age[^\n]*`snapshot\.fetchedAt`/);
-	assert.match(status, /source[^\n]*`snapshot\.source`/);
-	assert.match(status, /ignoredScoped/);
+	assert.ok(status.includes('node "${CLAUDE_PLUGIN_ROOT}/scripts/status-report.mjs"'), 'the script is the report');
+	// everything below was the session's work before: the script does it now, so a status check costs one turn on a cheap model
+	for (const gone of ['usage.mjs', 'tasks.mjs', 'open-prs.mjs', 'gh pr list', 'docker compose', 'boards.mjs', 'wokwi-run.mjs'])
+		assert.ok(!status.includes(gone), `status.md still does ${gone} itself`);
+	assert.match(status, /^model: haiku$/m, 'it formats script output, so it needs no expensive model');
+	assert.match(status, /print exactly what it wrote|verbatim/i, 'the session adds nothing');
+	assert.match(status, /exits non-zero/, 'a failing script is reported, not worked around');
 });
 
 test('improve.md says a dry run prints the final answer on the terminal', () => {
