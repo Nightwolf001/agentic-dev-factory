@@ -395,7 +395,7 @@ const SHIPPED_CONFIG = fileURLToPath(new URL('../config.json', import.meta.url))
 // budget off) is replaced by the shipped default, and the person is told on stderr.
 export function fixBudget(value, warn = (m) => process.stderr.write(m)) {
 	if (Number.isInteger(value) && value >= 0) return value;
-	let fallback = 5;
+	let fallback = 3;
 	try {
 		const shipped = loadConfig(SHIPPED_CONFIG).caps?.maxQaFixAttempts;
 		if (Number.isInteger(shipped) && shipped >= 0) fallback = shipped;
@@ -1979,9 +1979,34 @@ export function ledgerProblem(root, file, record = null, env = process.env) {
 	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand${open ? '' : `, and the ${LEDGER_MIGRATION_DAYS} days in which records made before it are accepted have passed`}; run the review again`;
 }
 
-// The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch
-// for the same change (see diffHash). -> { record, carriedFrom } or null
-function reviewAt(root, head, axis, base) {
+// Whether a record made at `record.head` still answers for `head` although the change has moved on: the head descends from it and
+// nothing the commits between them touched is in `globs`, the axis's own scope. A specialist axis is asked a question about the
+// files its globs name (migrations, workflows, firmware configuration), so a fix elsewhere cannot change its answer, and sending a
+// fresh reviewer to read the same files again costs a whole context for the answer already on disk. An axis with no scope (spec,
+// standards, peer) is never carried this way: their question is about the change as a whole.
+export function carriedByScope(root, record, head, base, globs) {
+	const list = (globs ?? []).filter(Boolean);
+	if (!list.length || !record?.head || !head || record.head === head) return false;
+	try {
+		execFileSync('git', ['merge-base', '--is-ancestor', record.head, head], { cwd: root, stdio: 'ignore' });
+	} catch {
+		return false;
+	}
+	let changed;
+	try {
+		changed = git(root, 'diff', '--name-only', '--no-renames', `${record.head}..${head}`).split('\n').filter(Boolean);
+	} catch {
+		// the files the fix touched cannot be read: never a reason to skip a review
+		return false;
+	}
+	const res = list.map(globToRegExp);
+	return !changed.some((f) => res.some((re) => re.test(f)));
+}
+
+// The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch for the
+// same change (see diffHash), else - for an axis with globs of its own - the newest whose scope the commits since have not touched.
+// -> { record, carriedFrom } or null
+function reviewAt(root, head, axis, base, globs = null) {
 	const exact = reviewFile(root, head, axis);
 	if (fs.existsSync(exact)) return { record: readJson(exact), carriedFrom: null };
 	const dir = reviewDir(root);
@@ -1990,7 +2015,7 @@ function reviewAt(root, head, axis, base) {
 		.readdirSync(dir)
 		.filter((f) => f.endsWith(`-${axis}.json`))
 		.map((f) => readJson(path.join(dir, f)))
-		.filter((r) => r.head !== head && carried(root, r, head, base))
+		.filter((r) => r.head !== head && (carried(root, r, head, base) || carriedByScope(root, r, head, base, globs)))
 		.sort((x, y) => String(y.at).localeCompare(String(x.at)));
 	return older.length ? { record: older[0], carriedFrom: older[0].head } : null;
 }
@@ -2010,9 +2035,18 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 	// the peer step is required only when the owner turned it on; off, a peer record is ignored as if it were not there
 	const peerOn = peer?.enabled === true;
 	const required = [...AXES, ...triggered, ...(peerOn ? [PEER_AXIS] : [])];
+	// The files an axis is about, for carrying its record across a fix that touched none of them. The firmware axis also triggers
+	// on a C or C++ source under the QA profile's firmwareGlobs, so those globs join its scope whole: matching more files than the
+	// trigger does can only make the carry less likely, which is the safe direction.
+	const scopeFor = (axis) => {
+		if (!SPECIALIST_AXES.includes(axis)) return null;
+		const globs = specialistAxes[axis] ?? [];
+		if (!globs.length) return null;
+		return axis === 'firmware' ? [...globs, ...firmwareGlobsFor(root)] : globs;
+	};
 	for (const axis of ALL_AXES) {
 		if (axis === PEER_AXIS && !peerOn) continue;
-		const found = reviewAt(root, full, axis, base);
+		const found = reviewAt(root, full, axis, base, scopeFor(axis));
 		if (!required.includes(axis) && !found) continue;
 		if (!found) {
 			out.axes[axis] = null;
