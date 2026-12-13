@@ -617,3 +617,30 @@ test('no split without a QA start in the agent lifetime, without message times, 
 	assert.equal(ship.split, undefined);
 	assert.equal(ship.until, 'ship');
 });
+
+// A pass runs as a sequence of sessions, and the 75% cushion is the pass's: a session that starts with most of the budget already
+// spent must not claim new work just because its own stream is still cheap.
+test('the watcher counts what earlier sessions of the pass spent, so reached75 is the pass’s and not one session’s', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-watch-spent-'));
+	const stream = path.join(dir, 's2.jsonl');
+	fs.writeFileSync(stream, '');
+	const ac = new AbortController();
+	const hit = [];
+	const done = watch({
+		streamFile: stream,
+		stateDir: dir,
+		budgetUsd: 40,
+		spentUsd: 31,
+		pollMs: 10,
+		idleMs: 30,
+		signal: ac.signal,
+		onBudget75: (x) => hit.push(x),
+	});
+	// this session has spent little; the pass has spent 31 of 40 already
+	fs.appendFileSync(stream, `${JSON.stringify({ type: 'result', total_cost_usd: 0.5, num_turns: 1 })}\n`);
+	const out = await done;
+	assert.equal(out.reached75, true, 'the pass is past 75% of 40 once the earlier sessions are counted');
+	assert.equal(hit.length, 1);
+	assert.ok(out.costEquivUsd >= 31, `the figure is the pass's, got ${out.costEquivUsd}`);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'pass-spend.json'), 'utf8')).reached75, true);
+});

@@ -198,13 +198,15 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 							.filter(Boolean)
 					: [];
 			const branch = typeof a.branch === 'string' ? await branchUrl(a.branch, resolver) : undefined;
-			await src.link(a._[0], {
+			// the adapter says what it wrote and what it could not (a property the tracker lacks, a screenshot it refused): the caller
+			// needs both, or a fact the task was meant to carry goes missing without a word
+			const linked = await src.link(a._[0], {
 				branch,
 				pr: typeof a.pr === 'string' ? a.pr : undefined,
 				qaVerdict: typeof a['qa-verdict'] === 'string' ? a['qa-verdict'] : undefined,
 				evidence,
 			});
-			return { ok: true };
+			return { ok: true, ...(linked && typeof linked === 'object' ? linked : {}) };
 		}
 		case 'block': {
 			// a question waits for a person's answer (and carries the question label, so it is not counted as a failure and a reply

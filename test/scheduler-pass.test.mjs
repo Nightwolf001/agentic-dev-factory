@@ -441,3 +441,34 @@ test('a session is given one ticket by default, so its context ends with the tic
 	f.tick();
 	assert.equal(fs.readFileSync(path.join(f.home, 'session-env'), 'utf8').match(/^DF_TICK_TICKETS=(.*)$/m)[1], '1');
 });
+
+test('a pass that starts no session records its own nothing, never the previous pass’s result', () => {
+	// the budget floor stops the loop before the first session: with no budget there is nothing a session could finish
+	const f = passFixture(RESULT, { config: { caps: { maxBudgetUsd: 0.5, maxConcurrent: 1 } } });
+	// a result file left by an earlier pass, as one always is
+	fs.mkdirSync(f.state, { recursive: true });
+	fs.writeFileSync(
+		path.join(f.state, 'last-pass.json'),
+		JSON.stringify({ type: 'result', result: 'tick: claimed=9', total_cost_usd: 99, num_turns: 999 }),
+	);
+	f.tick();
+	assert.equal(fs.existsSync(path.join(f.home, 'session-count')), false, 'no session was started');
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes.length, 1);
+	assert.notEqual(passes[0].costUsd, 99, 'a pass that spent nothing must not record what the last one spent');
+	assert.equal(passes[0].costUsd, null);
+	assert.equal(passes[0].turns, null);
+	assert.equal(passes[0].sessions, undefined, 'and it ran no session');
+});
+
+test('the session count is what ran, not what was tried', () => {
+	const f = passFixture(
+		{ result: 'tick: claimed=1 left=2', is_error: false, subtype: 'success', total_cost_usd: 39.6 },
+		{ config: { caps: { maxBudgetUsd: 40, maxConcurrent: 1 } } },
+	);
+	f.tick();
+	assert.equal(f.sessions(), 1);
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes[0].sessions, 1, 'the session the floor refused to start is not one of them');
+	assert.match(logOf(f), /sessions=1/);
+});

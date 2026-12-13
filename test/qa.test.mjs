@@ -3186,13 +3186,31 @@ test('a peer axis closed by an empty find does not stand once the code changes',
 	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null, 'the next round finds nothing to carry');
 });
 
-test('verify accepts a peer axis closed by an empty find', () => {
+test('verify accepts a peer axis closed by an empty find, so the ticket can ship', () => {
 	const root = peerRepo();
+	const run = passedRun(root);
 	const h = head(root);
-	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
-	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
 	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
 	assert.equal(reviewStatus({ root, head: h, peer: PEER_ON }).clean, true);
+	// the gate the ship phase runs: a record no reviewer wrote is refused unless it says why none did
+	assert.equal(verify({ root, head: h, run, requireReview: true, peer: PEER_ON }).ok, true);
+});
+
+test('a peer record with no reviewer and no reason is still refused: only an empty find closes the axis itself', () => {
+	const root = peerRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	// the same record without the mark qa.mjs puts on it: a hand-written one, or one from an agent with no `by`
+	const file = path.join(root, '.dev-factory', 'review', `${h}-peer.json`);
+	const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+	delete record.closedBy;
+	fs.writeFileSync(file, JSON.stringify(record));
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /not recorded by a reviewer agent/);
 });
 
 // ---- a clean specialist step is carried across a fix round ----
@@ -3294,4 +3312,26 @@ test('a ticket already past a lowered budget is refused by start with the spent-
 	assert.equal(r.status, 4, r.stderr);
 	assert.match(r.stderr, /QA fix budget spent/);
 	assert.match(r.stderr, /raising caps\.maxQaFixAttempts/, 'and how a person grants more');
+});
+
+test('a specialist step carried across a fix round still lets the peer step record: every reader uses the same scope', async () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	const axes = { specialistAxes: AXES_CFG, base: 'origin-develop' };
+	for (const axis of ['spec', 'standards', 'infra'])
+		reviewRecord({ root, ...axes, axis, head: first, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	const next = fixRound(root, { 'src/a.js': 'export const a = 2;\n' });
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, ...axes, axis, head: next, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	// reviewStatus carries the infra record, so the scheduler dispatches no infra reviewer for this commit
+	assert.equal(reviewStatus({ root, ...axes }).axes.infra.carriedFrom, first);
+	// the peer step must see the same thing, or the axis the scheduler asks it to record can never be recorded
+	peerStage(root, 'find');
+	reviewStage({ root, stage: 'find', head: next, findings: JSON.stringify(CLAIM) });
+	peerStage(root, 'verify');
+	await reviewRun({ root, head: next, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: next, findings: '[]' });
+	peerStage(root, 'recheck');
+	const r = reviewRecord({ root, ...axes, axis: 'peer', head: next, summary: PEER_SUMMARY, findings: '[]', by: 'reviewer', stage: 'recheck' });
+	assert.equal(r.axis, 'peer');
+	assert.equal(reviewStatus({ root, ...axes, peer: PEER_ON }).clean, true);
 });

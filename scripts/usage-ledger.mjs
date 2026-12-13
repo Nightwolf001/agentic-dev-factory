@@ -485,6 +485,8 @@ export async function watch({
 	streamFile,
 	stateDir,
 	budgetUsd = null,
+	// what earlier sessions of this pass already spent: the budget and its 75% cushion are the pass's, not one session's
+	spentUsd = 0,
 	onThrottle,
 	onBudget75,
 	pollMs = 1000,
@@ -501,11 +503,13 @@ export async function watch({
 	let sawResult = false;
 	let lastGrowth = Date.now();
 	let reached75 = false;
-	let spend = { costEquivUsd: 0, budgetUsd, reached75: false };
+	const before = isNum(Number(spentUsd)) && Number(spentUsd) > 0 ? Number(spentUsd) : 0;
+	let spend = { costEquivUsd: before, budgetUsd, reached75: false };
 	let written = null;
 	const flush = () => {
 		const records = buildRecords(lines, { stateDir, passId });
-		const cost = records.reduce((n, r) => n + r.costEquivUsd, 0); // with the result line: the session total, reconcile record included
+		// with the result line: the session total, reconcile record included, plus what the pass spent before this session
+		const cost = before + records.reduce((n, r) => n + r.costEquivUsd, 0);
 		if (!reached75 && isNum(budgetUsd) && budgetUsd > 0 && cost >= BUDGET_SHARE * budgetUsd) {
 			reached75 = true;
 			onBudget75?.({ costEquivUsd: cost, budgetUsd });
@@ -584,7 +588,7 @@ const USAGE =
 
 function parseArgs(argv) {
 	const [cmd, ...rest] = argv;
-	const allowed = { ingest: ['--stream', '--state', '--pass'], watch: ['--stream', '--state', '--budget', '--owner'] }[cmd];
+	const allowed = { ingest: ['--stream', '--state', '--pass'], watch: ['--stream', '--state', '--budget', '--spent', '--owner'] }[cmd];
 	if (!allowed) return null;
 	const flags = {};
 	for (let i = 0; i < rest.length; i += 2) {
@@ -594,6 +598,7 @@ function parseArgs(argv) {
 	if (!flags.stream || !flags.state) return null;
 	if (cmd === 'ingest' && !flags.pass) return null;
 	if (flags.budget !== undefined && !(Number(flags.budget) > 0)) return null;
+	if (flags.spent !== undefined && !(Number(flags.spent) >= 0)) return null;
 	if (flags.owner !== undefined && !/^[1-9]\d*$/.test(flags.owner)) return null;
 	return { cmd, flags };
 }
@@ -635,6 +640,7 @@ async function main(argv) {
 		streamFile: flags.stream,
 		stateDir,
 		budgetUsd: flags.budget === undefined ? null : Number(flags.budget),
+		spentUsd: flags.spent === undefined ? 0 : Number(flags.spent),
 		signal: ac.signal,
 		ownerAlive: flags.owner === undefined ? undefined : () => alive(Number(flags.owner)),
 	});

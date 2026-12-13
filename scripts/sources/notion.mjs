@@ -1,7 +1,8 @@
-// Notion task source. Listing, a task's comments and its people go over the Notion API with NOTION_TOKEN (an internal
-// integration shared with the database, with the read-comments capability), so a scheduled pass can decide cheaply whether
-// there is work and see a reply to a question; everything that writes is done by the session through the Notion MCP, as
-// skills/task-source/notion.md describes.
+// Notion task source, read and written over the Notion API with NOTION_TOKEN (an internal integration shared with the database).
+// Everything scripts/tasks.mjs asks of a source is done here, as it is for local and github: listing, a task's description and
+// comments, moving it, its labels, the run's status comment, the branch and PR links, the QA screenshots and creating a task. A
+// scheduled pass therefore needs no Notion MCP server at all. The capabilities the integration needs are in
+// skills/task-source/notion.md.
 //
 // The database needs a title, a Status (status or select) property, a Tags (multi-select) property carrying
 // tasks.label, and a unique-ID property so each page has a stable key such as TASK-12. An optional relation
@@ -15,6 +16,10 @@ const VERSION = '2022-06-28';
 // The integration may only rewrite comments it wrote itself; Notion answers 404 for anyone else's, which is not an error to
 // report but a fact to act on: the caller writes a new comment instead (scripts/tasks.mjs status).
 export const NOT_MINE = 'not_mine';
+// Notion's own bounds: characters in one rich_text element, elements in one of its arrays, and blocks in one children request.
+const RICH_TEXT_LIMIT = 2000;
+const RICH_TEXT_ELEMENTS = 100;
+const BLOCKS_PER_REQUEST = 100;
 const CONTENT_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
 const contentType = (name) => CONTENT_TYPES[String(name).split('.').pop().toLowerCase()] ?? 'application/octet-stream';
 
@@ -111,7 +116,16 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 	// Whether the database has a property at all: one it lacks is left out of a write rather than guessed at, because Notion
 	// refuses a whole page update for one unknown property and the task would stop moving.
 	const has = async (name) => Boolean(name) && (await typeOf(name, null)) !== null;
-	const rich = (text) => [{ type: 'text', text: { content: String(text).slice(0, 2000) } }];
+	// Notion's 2,000-character limit is per rich_text element, not per comment, so a long body goes as several elements rather
+	// than being cut: a run's status comment carries every phase and its Summary, Coverage and Evidence sections, and parseStatus
+	// reads the `[dev-factory] phase:` marker off the last line, which a cut would take away with the rest of the tail.
+	const rich = (text) => {
+		const whole = String(text);
+		const out = [];
+		for (let i = 0; i < whole.length && out.length < RICH_TEXT_ELEMENTS; i += RICH_TEXT_LIMIT)
+			out.push({ type: 'text', text: { content: whole.slice(i, i + RICH_TEXT_LIMIT) } });
+		return out.length ? out : [{ type: 'text', text: { content: '' } }];
+	};
 	// A value in the shape the property's own type takes. null means this property cannot hold it, so the write leaves it out.
 	const valueFor = (type, value) => {
 		const list = asList(value).filter((v) => v != null && v !== '');
@@ -321,7 +335,13 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 			const properties = {};
 			const skipped = [];
 			for (const [name, value] of wanted) {
-				if (value == null || value === '' || !(await has(name))) continue;
+				if (value == null || value === '') continue;
+				// a property the database does not have, or one whose type cannot hold the value, is named back to the caller: the
+				// run's comment then carries the fact instead of it going missing
+				if (!name || !(await has(name))) {
+					skipped.push(name || '(unnamed property)');
+					continue;
+				}
 				const v = valueFor(await typeOf(name, null), value);
 				if (v) properties[name] = v;
 				else skipped.push(name);
@@ -373,12 +393,18 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 			const text = [body, !related && blockedBy.length ? `\nBlocked by: ${blockedBy.join(', ')}` : '', parent ? `\nParent: ${parent}` : '']
 				.filter(Boolean)
 				.join('\n');
-			const children = text
+			const blocks = text
 				.split('\n')
 				.filter((l) => l.trim())
-				.slice(0, 100)
 				.map((line) => ({ object: 'block', type: 'paragraph', paragraph: { rich_text: rich(line) } }));
-			const page = await call('POST', '/pages', { parent: { database_id: db }, properties, children });
+			const page = await call('POST', '/pages', {
+				parent: { database_id: db },
+				properties,
+				children: blocks.slice(0, BLOCKS_PER_REQUEST),
+			});
+			// a description longer than one request takes: the rest is appended, never dropped
+			for (let i = BLOCKS_PER_REQUEST; i < blocks.length; i += BLOCKS_PER_REQUEST)
+				await call('PATCH', `/blocks/${page.id}/children`, { children: blocks.slice(i, i + BLOCKS_PER_REQUEST) });
 			return { key: keyOf(page) ?? page.id };
 		},
 		// What the database must have for the factory to work in it. Nothing is created: a Notion schema is a person's.

@@ -146,20 +146,24 @@ DF_TICK_TICKETS="$(df_setting scheduler.ticketsPerSession 1)"; export DF_TICK_TI
 # what it left behind on its result line (`left=<n>`); the loop goes on only while that is above 0 and everything else still allows
 # it: the session ended cleanly, the pass has budget left, the usage gate still lets a session start, and the ceiling is not reached.
 SESSION=0; SPENT=0; TURNS=0; STREAM_ARGS=(); rc=0; clean=0; HAVE_ANY=0
+# the result object of whatever pass ran last is still here: a pass that starts no session must not record it as its own
+rm -f "$STATE/last-pass.json"
 # a session that always reports work left (a prompt that cannot claim, a stuck queue) must not spin: the budget bounds the spend,
 # this bounds the number of base contexts paid for
 MAX_SESSIONS="${DF_MAX_SESSIONS:-10}"
 while :; do
-  SESSION=$((SESSION + 1))
-  # the first session keeps the pass's own name, so everything that reads one stream per pass still finds it
-  if [ "$SESSION" = 1 ]; then STREAM="$STATE/passes/$STARTED.jsonl"; else STREAM="$STATE/passes/$STARTED-$((SESSION - 1)).jsonl"; fi
   SESSION_BUDGET="$(df_session_budget "$BUDGET" "$SPENT")"
   if [ -z "$SESSION_BUDGET" ]; then
     echo "$(date -u +%FT%TZ) the pass budget of $BUDGET is spent ($SPENT): no further session" >> "$LOG"
     break
   fi
+  # counted once it is started: a session the floor refused is not one the pass ran
+  SESSION=$((SESSION + 1))
+  # the first session keeps the pass's own name, so everything that reads one stream per pass still finds it
+  if [ "$SESSION" = 1 ]; then STREAM="$STATE/passes/$STARTED.jsonl"; else STREAM="$STATE/passes/$STARTED-$((SESSION - 1)).jsonl"; fi
   : > "$STREAM"; STREAM_ARGS+=(--stream "$STREAM")
-  df_ledger_watch "$STREAM" "$STATE" "$SESSION_BUDGET" "$LOG"
+  # the watcher judges the 75% cushion against the whole pass budget, with what the sessions before this one spent
+  df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG" "$SPENT"
   claude -p "/dev-factory:tick" \
     --plugin-dir "$DIR" \
     ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
@@ -223,8 +227,9 @@ USAGE_END=""; [ "$DF_USAGE_ON" = 1 ] && USAGE_END="$(df_usage_read)"
 # A pass whose sessions reported nothing has nothing to total, and records the nulls it always did.
 TOTAL_ARGS=()
 [ "$HAVE_ANY" = 1 ] && TOTAL_ARGS=(--cost-usd "$SPENT" --turns "$TURNS")
+[ "$SESSION" -gt 0 ] && TOTAL_ARGS+=(--sessions "$SESSION")
 node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" \
-  ${STREAM_ARGS[@]+"${STREAM_ARGS[@]}"} ${TOTAL_ARGS[@]+"${TOTAL_ARGS[@]}"} --sessions "$SESSION" \
+  ${STREAM_ARGS[@]+"${STREAM_ARGS[@]}"} ${TOTAL_ARGS[@]+"${TOTAL_ARGS[@]}"} \
   --usage-start "$USAGE_START" --usage-end "$USAGE_END" >> "$LOG" 2>&1 || true
 echo "$(date -u +%FT%TZ) pass end rc=$rc sessions=$SESSION" >> "$LOG"
 exit $rc

@@ -1752,7 +1752,7 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, s
 	if (axis === PEER_AXIS) list = peerFindings({ root, full, list, stage, specialistAxes, base });
 	if (SPECIALIST_AXES.includes(axis)) {
 		// a record made before a merge of the base stands for the same change (see diffHash), so it counts here too
-		const std = reviewAt(root, full, 'standards', base);
+		const std = reviewAt(root, full, 'standards', base, specialistAxes);
 		if (!std) throw new QaError(`the standards step has not been recorded at this commit; run it before ${axis}`);
 		if (blocking(std.record.counts) > 0)
 			throw new QaError(`the standards step has open Critical or High findings at this commit; fix them before ${axis}`);
@@ -1805,7 +1805,9 @@ function peerFindings({ root, full, list, stage, specialistAxes, base }) {
 		if (wrong) throw new QaError(`the peer step cannot be recorded: ${wrong}`);
 	}
 	for (const prior of [...AXES, ...triggeredAxes({ root, head: full, specialistAxes, base })]) {
-		const r = reviewAt(root, full, prior, base);
+		// the same scope reviewStatus used to decide whether that axis needed a reviewer at this commit: a record carried across a
+		// fix the axis is not about is the axis's answer, and the peer step must not ask for one the scheduler never dispatched
+		const r = reviewAt(root, full, prior, base, specialistAxes);
 		if (!r) throw new QaError(`the ${prior} step has not been recorded at this commit; the peer step comes after it`);
 		if (blocking(r.record.counts) > 0)
 			throw new QaError(`the ${prior} step has open Critical or High findings at this commit; fix them before the peer step`);
@@ -1979,6 +1981,16 @@ export function ledgerProblem(root, file, record = null, env = process.env) {
 	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand${open ? '' : `, and the ${LEDGER_MIGRATION_DAYS} days in which records made before it are accepted have passed`}; run the review again`;
 }
 
+// The files an axis is asked about, or null for one with no scope of its own (spec, standards and peer judge the change as a
+// whole and are never carried this way). The firmware axis also triggers on a C or C++ source under the QA profile's
+// firmwareGlobs, so those globs join its scope whole: matching more files than the trigger does can only stop a carry.
+export function axisScope(root, axis, specialistAxes = {}) {
+	if (!SPECIALIST_AXES.includes(axis)) return null;
+	const globs = specialistAxes[axis] ?? [];
+	if (!globs.length) return null;
+	return axis === 'firmware' ? [...globs, ...firmwareGlobsFor(root)] : globs;
+}
+
 // Whether a record made at `record.head` still answers for `head` although the change has moved on: the head descends from it and
 // nothing the commits between them touched is in `globs`, the axis's own scope. A specialist axis is asked a question about the
 // files its globs name (migrations, workflows, firmware configuration), so a fix elsewhere cannot change its answer, and sending a
@@ -2006,7 +2018,8 @@ export function carriedByScope(root, record, head, base, globs) {
 // The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch for the
 // same change (see diffHash), else - for an axis with globs of its own - the newest whose scope the commits since have not touched.
 // -> { record, carriedFrom } or null
-function reviewAt(root, head, axis, base, globs = null) {
+function reviewAt(root, head, axis, base, specialistAxes = {}) {
+	const globs = axisScope(root, axis, specialistAxes);
 	const exact = reviewFile(root, head, axis);
 	if (fs.existsSync(exact)) return { record: readJson(exact), carriedFrom: null };
 	const dir = reviewDir(root);
@@ -2035,18 +2048,9 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 	// the peer step is required only when the owner turned it on; off, a peer record is ignored as if it were not there
 	const peerOn = peer?.enabled === true;
 	const required = [...AXES, ...triggered, ...(peerOn ? [PEER_AXIS] : [])];
-	// The files an axis is about, for carrying its record across a fix that touched none of them. The firmware axis also triggers
-	// on a C or C++ source under the QA profile's firmwareGlobs, so those globs join its scope whole: matching more files than the
-	// trigger does can only make the carry less likely, which is the safe direction.
-	const scopeFor = (axis) => {
-		if (!SPECIALIST_AXES.includes(axis)) return null;
-		const globs = specialistAxes[axis] ?? [];
-		if (!globs.length) return null;
-		return axis === 'firmware' ? [...globs, ...firmwareGlobsFor(root)] : globs;
-	};
 	for (const axis of ALL_AXES) {
 		if (axis === PEER_AXIS && !peerOn) continue;
-		const found = reviewAt(root, full, axis, base, scopeFor(axis));
+		const found = reviewAt(root, full, axis, base, specialistAxes);
 		if (!required.includes(axis) && !found) continue;
 		if (!found) {
 			out.axes[axis] = null;
@@ -2059,6 +2063,7 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 			by: r.by ?? null,
 			at: r.at,
 			...(found.carriedFrom ? { carriedFrom: found.carriedFrom } : {}),
+			...(r.closedBy ? { closedBy: r.closedBy } : {}),
 			...(r.skipped ? { skipped: true, reason: r.reason ?? null } : {}),
 			...(!found.carriedFrom && (r.findings ?? []).some((f) => f.repeatOf) ? { repeated: r.findings.filter((f) => f.repeatOf).length } : {}),
 		};
@@ -2499,6 +2504,10 @@ export function verify({
 				else if (String(a.reason ?? '').trim().length < MIN_SKIP_REASON_CHARS)
 					problems.push(`review step ${axis} was skipped without a reason`);
 				else peerSkipped = a.reason;
+			} else if (a.closedBy === 'find-empty') {
+				// qa.mjs closed the peer axis itself because the find stage claimed nothing: there was nothing for the verify and
+				// recheck reviewers to do, so no reviewer wrote this record and none should have
+				if (axis !== PEER_AXIS) problems.push(`review step ${axis} cannot be closed by an empty find`);
 			} else if (a.by !== 'reviewer') problems.push(`review step ${axis} was not recorded by a reviewer agent`);
 			else if (a.blocking > 0) problems.push(`review step ${axis} has ${a.blocking} open Critical or High finding(s)`);
 			if (a) {

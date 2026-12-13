@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
+import { NOT_MINE } from '../scripts/sources/notion.mjs';
 import { statusBody } from '../scripts/status-lib.mjs';
 import { run } from '../scripts/tasks.mjs';
 
@@ -537,7 +538,7 @@ test('notion: a phase edits the run status comment the integration itself wrote'
 });
 
 test('notion: a status comment the integration cannot edit is replaced by a new one, so the phase is never lost', async () => {
-	const src = statusSource({ comments: [priorStatus()], editFails: 'not_mine' });
+	const src = statusSource({ comments: [priorStatus()], editFails: NOT_MINE });
 	const out = await run(['status', 'TASK-1', '--run', '17', '--phase', 'build done head=abc1234'], { cfg: notionWriteCfg(), source: src });
 	assert.equal(out.action, 'create');
 	assert.deepEqual(
@@ -553,4 +554,22 @@ test('notion: a write other than a comment is the adapter’s now, not the MCP s
 	const out = r.cli('link', 'TASK-1', '--pr', 'https://x/pull/1');
 	assert.notEqual(out.status, 4, out.stderr);
 	assert.doesNotMatch(out.stderr, /MCP server/);
+});
+
+test('link reports back what it could not write, so the run can say where those facts went instead', async () => {
+	const did = [];
+	const src = {
+		name: 'notion',
+		async link(key, fields) {
+			did.push(fields);
+			return { key, written: ['Branch'], skipped: ['Evidence', 'Pull request'] };
+		},
+	};
+	const out = await run(['link', 'TASK-1', '--branch', 'https://example.test/tree/x', '--evidence', 'a.png'], {
+		cfg: notionWriteCfg(),
+		source: src,
+	});
+	assert.deepEqual(out.skipped, ['Evidence', 'Pull request'], 'the caller is told, as skills/task-source/notion.md says it is');
+	assert.deepEqual(out.written, ['Branch']);
+	assert.deepEqual(did[0].evidence, ['a.png']);
 });

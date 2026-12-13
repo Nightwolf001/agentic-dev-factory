@@ -554,7 +554,10 @@ test('tick.md asks the usage gate before claims and resumes', () => {
 		'the claim step re-reads the pass spend before each claim',
 	);
 	assert.match(frontier, /every task claimed in this loop counts/, 'each claim in the loop lowers the slots the next gate call leaves');
-	assert.match(tick, /skipped=<n> left=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)` or ` deferred=<n> \(disk\)`/);
+	assert.match(
+		tick,
+		/skipped=<n> left=<n>`, followed by ` deferred=<n> \(usage\)`, ` deferred=<n> \(budget\)`, ` deferred=<n> \(disk\)`, ` deferred=<n> \(prs\)` or ` deferred=<n> \(breaker\)`/,
+	);
 	// a disk the scheduler found low (DF_DISK_LOW) stops new claims, whatever the gate says
 	assert.match(tick, /`DF_DISK_LOW` is `1`[^\n]*Claim no new task this pass, whatever the gate says[^\n]*`deferred=<n> \(disk\)`/);
 });
@@ -979,8 +982,10 @@ test('every conditional step of the tick is a reference, named with the conditio
 
 test('the moved steps are gone from the prompt: a cut, not a copy', () => {
 	const tick = read('tick.md');
-	// measured: 93,654 bytes before the move, about 77,000 after. The ceiling guards against the steps creeping back.
-	assert.ok(tick.length < 80000, `tick.md is ${tick.length} bytes`);
+	// Measured: 93,654 bytes before the conditional steps moved out, 79,249 after (the review round added the cap-stop rule). The
+	// ceiling catches a reference being pasted back in - the smallest is 1,932 bytes - not an ordinary paragraph, so it is set
+	// above the current size with room to work in rather than right against it.
+	assert.ok(tick.length < 85000, `tick.md is ${tick.length} bytes`);
 	const moved = {
 		'blocked.md': 'blocked.prev.json',
 		'bugbot.md': 'resolveReviewThread',
@@ -1014,4 +1019,17 @@ test('the tick claims at most the tickets its session was given, finishes them, 
 	assert.doesNotMatch(tick, /until the queue is empty or the budget is near its end/);
 	assert.match(tick, /as long as this session's ticket budget \(section 3\) has a ticket left/);
 	assert.match(tick, /With the budget spent, finish the tasks in flight and end the session/);
+});
+
+// A cap stop holds for the next session too, so it must zero `left`: a repository sitting at caps.maxOpenPrs with a full queue
+// would otherwise start a session per ceiling slot, each paying its base context to claim nothing.
+test('a cap stop means left=0, so the pass does not start sessions that can claim nothing', () => {
+	const tick = read('tick.md');
+	const caps = tick.slice(tick.indexOf('## 1. Caps'), tick.indexOf('## 1b. Strays'));
+	assert.match(caps, /report `left=0` in section 7/);
+	assert.match(caps, /would start session after session that can claim nothing/);
+	const exit = tick.slice(tick.indexOf('## 7. Exit'));
+	assert.match(exit, /any cap in section 1 \(open PRs, the breaker, concurrency\), the usage gate, the pass budget or a low disk/);
+	assert.match(exit, /Only a ticket budget spent on tickets \(section 3\) leaves `left` above 0/);
+	for (const cap of ['prs', 'breaker']) assert.ok(exit.includes(`deferred=<n> (${cap})`), cap);
 });

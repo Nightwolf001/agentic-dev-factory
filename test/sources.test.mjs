@@ -9,7 +9,7 @@ import { normaliseRef, parseBlockedBy, stateOf } from '../scripts/sources/common
 import { githubSource } from '../scripts/sources/github.mjs';
 import { jiraSource, jql, normalise as jiraNormalise } from '../scripts/sources/jira.mjs';
 import { localSource } from '../scripts/sources/local.mjs';
-import { notionSource } from '../scripts/sources/notion.mjs';
+import { NOT_MINE, notionSource } from '../scripts/sources/notion.mjs';
 import { SCRIPTED, makeSource, missingCredentials } from '../scripts/sources/index.mjs';
 
 const cfgFor = (over) => merge(load(), over);
@@ -957,9 +957,13 @@ test('notion: a comment carries the id that rewrites it, and editComment rewrite
 	assert.equal(patch.body.markdown, undefined, 'the endpoint takes rich_text or markdown, never both');
 });
 
-test('notion: a comment the integration did not write is not its to edit', async () => {
+test('notion: a comment the integration did not write is not its to edit, and says so in the code the caller reads', async () => {
 	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { 'PATCH /v1/comments/c1': 404 } });
-	await assert.rejects(() => notionSrc(api).editComment('TASK-1', 'c1', 'x'), /not mine to edit/i);
+	await assert.rejects(
+		() => notionSrc(api).editComment('TASK-1', 'c1', 'x'),
+		// scripts/tasks.mjs status falls back to a new comment on this code alone: a message alone would lose the phase
+		(e) => e.code === NOT_MINE && /not mine to edit/i.test(e.message),
+	);
 });
 
 test('notion: a write refused for want of the insert-comment capability says which capability to grant', async () => {
@@ -1027,4 +1031,61 @@ test('notion: link refuses a file outside the run’s evidence folder', async ()
 		true,
 		'the upload was asked for; the guard stopped the file itself',
 	);
+});
+
+// A run's status comment carries every phase of the run, and its Summary, Coverage and Evidence sections: scripts/status-lib.mjs
+// keeps it within 30,000 characters. Notion's 2,000-character limit is per rich_text element, not per comment, so a long body is
+// sent as several elements. Cutting it instead would drop the `[dev-factory] phase:` marker off the end, and parseStatus reads
+// only the last line: the run would lose its phase history, and with it its resume position.
+test('notion: a comment longer than one rich_text element is sent whole, in several elements', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const body = `${'x'.repeat(9000)}\n[dev-factory] phase: ship done run=17 head=abc1234`;
+	await notionSrc(api).comment('TASK-1', body);
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/comments');
+	assert.equal(post.body.rich_text.map((t) => t.text.content).join(''), body, 'nothing is lost');
+	assert.ok(post.body.rich_text.length > 1, `one element holds 2000 characters; this needs several, got ${post.body.rich_text.length}`);
+	for (const t of post.body.rich_text) assert.ok(t.text.content.length <= 2000, 'no element is over the limit');
+	assert.match(
+		post.body.rich_text.at(-1).text.content,
+		/\[dev-factory\] phase: ship done run=17 head=abc1234$/,
+		'the marker is the last thing in it',
+	);
+});
+
+test('notion: editComment rewrites a long body whole as well', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		comments: { p1: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'phase: claim started', 'u-bot')] },
+	});
+	const body = `${'y'.repeat(5000)}\n[dev-factory] phase: build done run=17 head=abc1234`;
+	await notionSrc(api).editComment('TASK-1', 'c1', body);
+	const patch = api.calls.find((c) => c.method === 'PATCH' && c.path === '/v1/comments/c1');
+	assert.equal(patch.body.rich_text.map((t) => t.text.content).join(''), body);
+});
+
+// Notion takes at most 100 blocks in the request that creates a page, so a longer description needs the rest appended.
+test('notion: a description longer than one request is appended rather than cut', async () => {
+	const api = notionApi({ pages: [], schema: NOTION_SCHEMA });
+	const lines = Array.from({ length: 130 }, (_, i) => `line ${i + 1}`);
+	await notionSrc(api).create({ title: 'Long', body: lines.join('\n') });
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.equal(post.body.children.length, 100, 'the first request takes what it may');
+	const appended = api.calls.filter((c) => c.method === 'PATCH' && /\/v1\/blocks\/.*\/children$/.test(c.path));
+	assert.equal(appended.length, 1, 'and the rest follows');
+	const all = [...post.body.children, ...appended.flatMap((c) => c.body.children)];
+	assert.equal(all.length, 130);
+	assert.equal(
+		all
+			.at(-1)
+			.paragraph.rich_text.map((t) => t.text.content)
+			.join(''),
+		'line 130',
+	);
+});
+
+test('notion: link names a property the database does not have, instead of dropping the fact', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Branch: { type: 'url' } } });
+	const out = await notionSrc(api).link('TASK-1', { branch: 'https://example.test/tree/x', pr: 'https://example.test/pull/7' });
+	assert.deepEqual(out.written, ['Branch']);
+	assert.deepEqual(out.skipped, ['Pull request'], 'the database has no such property: the PR link has to go in the comment');
 });
