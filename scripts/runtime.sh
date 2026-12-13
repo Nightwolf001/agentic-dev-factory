@@ -33,6 +33,11 @@
 #   df_stream_result STREAM OUT   the last {"type":"result"} line of the stream into OUT as one JSON object; 1 when there is none
 #   df_stream_throttle STREAM LOG a stream whose last rate limit is `rejected` leaves the throttle in the snapshot (usage.mjs throttle)
 #   df_prune_passes DIR PREFIX    keep the 20 newest PREFIX*.jsonl streams in DIR
+#   df_session_left RESULT        the `left=<n>` a session's result line reports: startable tasks it did not take up; 0 when absent
+#   df_session_num FIELD RESULT   a number from a session's result object (total_cost_usd, num_turns); 0 when absent or not a number
+#   df_sum A B                    A + B, in decimal
+#   df_session_budget TOTAL SPENT what the next session of the pass may spend; nothing when less than a dollar is left,
+#                                 which is not enough to finish a ticket and would only pay for another base context
 # DIR is the plugin directory and must be set by the caller.
 df_runtime() {
   case "${DF_RUNTIME:-}" in local|cloud) echo "$DF_RUNTIME"; return ;; esac
@@ -284,4 +289,40 @@ df_prune_passes() {
   [ -d "$dir" ] || return 0
   ( cd "$dir" && ls -t -- $prefix*.jsonl 2>/dev/null | tail -n +21 ) | while IFS= read -r f; do rm -f "$dir/$f"; done
   return 0
+}
+
+# The work a session left behind, from its own result line: the pass starts another session while this is above 0. A session that
+# does not report it (an older prompt, a crash) says 0, so the pass runs once, as it always did.
+df_session_left() {
+  node -e '
+    const fs = require("fs");
+    try {
+      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const m = /(?:^|[^A-Za-z-])left=(\d+)/.exec(String(p.result ?? ""));
+      process.stdout.write(m ? m[1] : "0");
+    } catch { process.stdout.write("0"); }
+  ' "$1" 2>/dev/null || printf '0'
+}
+df_session_num() {
+  node -e '
+    const fs = require("fs");
+    try {
+      const v = Number(JSON.parse(fs.readFileSync(process.argv[2], "utf8"))[process.argv[1]]);
+      process.stdout.write(Number.isFinite(v) ? String(v) : "0");
+    } catch { process.stdout.write("0"); }
+  ' "$1" "$2" 2>/dev/null || printf '0'
+}
+df_sum() {
+  # six places, as the usage ledger keeps them: a cost of 0.41049 must not become 0.41, and binary addition must not leave 0.30000000000000004
+  node -e 'process.stdout.write(String(Number(((Number(process.argv[1]) || 0) + (Number(process.argv[2]) || 0)).toFixed(6))))' "$1" "$2" 2>/dev/null ||
+    printf '%s' "$1"
+}
+# A dollar is the floor: a session that cannot outlast its own base context is not worth starting.
+DF_SESSION_FLOOR="${DF_SESSION_FLOOR:-1}"
+df_session_budget() {
+  node -e '
+    const left = Number(((Number(process.argv[1]) || 0) - (Number(process.argv[2]) || 0)).toFixed(2));
+    if (!(left >= Number(process.argv[3]))) process.exit(1);
+    process.stdout.write(String(Number(left)));
+  ' "$1" "$2" "$DF_SESSION_FLOOR" 2>/dev/null
 }

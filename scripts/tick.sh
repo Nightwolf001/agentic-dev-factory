@@ -121,13 +121,10 @@ node "$DIR/scripts/factory-settings.mjs" "$STATE/settings.json" || { echo "$(dat
 # the MCP servers this pass starts from: the generated .devfactory/mcp.json, with the flags write-config chose
 df_mcp_args "$REPO" "$LOG"
 
-# the budget is a runaway guard for the whole pass: caps.maxBudgetUsd per task it may run side by side
+# the budget is a runaway guard for the whole pass: caps.maxBudgetUsd per task it may run side by side. It is the pass's, not one
+# session's: each session of the loop below is given what is left of it.
 BUDGET="$(df_pass_budget "$(df_setting caps.maxConcurrent 1)")"
-# the session's stream: the ledger reads it per task, the watcher follows it live (spend and rate limits)
 mkdir -p "$STATE/passes"
-STREAM="$STATE/passes/$STARTED.jsonl"
-: > "$STREAM"
-df_ledger_watch "$STREAM" "$STATE" "$BUDGET" "$LOG"
 # the builder's auto-compact window (models.builderContextWindow): Claude Code sets one per session or per fixed agent definition,
 # never per Agent-tool call, so it is the pass session's window and every agent the pass dispatches inherits it. null: Claude Code's own.
 # The flag is asked about once per pass: an older claude without it would refuse the whole session, so the pass then goes on
@@ -140,41 +137,91 @@ if [ -n "$WINDOW" ]; then
   [ -n "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" ] &&
     echo "$(date -u +%FT%TZ) CLAUDE_CODE_AUTO_COMPACT_WINDOW=$CLAUDE_CODE_AUTO_COMPACT_WINDOW is set and overrides models.builderContextWindow" >> "$LOG"
 fi
-claude -p "/dev-factory:tick" \
-  --plugin-dir "$DIR" \
-  ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
-  --settings "$STATE/settings.json" \
-  --permission-prompts none \
-  --model "$MODEL" \
-  --effort "$EFFORT" \
-  ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} \
-  --max-budget-usd "$BUDGET" \
-  --output-format stream-json --verbose \
-  --no-session-persistence > "$STREAM" 2>> "$LOG"
-rc=$?
-# the watcher is stopped before the ledger is written, so nothing is counted twice
-df_ledger_unwatch
-# last-pass.json stays the session's result object, as with --output-format json: the last result line of the stream
-rm -f "$STATE/last-pass.json"
-have_result=0; df_stream_result "$STREAM" "$STATE/last-pass.json" && have_result=1
-if [ "$have_result" = 1 ]; then cat "$STATE/last-pass.json" >> "$LOG"; else echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"; fi
-# the state the session actually ran with: the generated settings turn fast mode off (scripts/factory-settings.mjs), but managed
-# settings and CLAUDE_CODE_* overrides outrank them, and fast mode spends credits the plan's usage does not cover
-FAST="$(node -e 'try { const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(p.fast_mode_state == null ? "" : String(p.fast_mode_state)) } catch {}' "$STATE/last-pass.json" 2>/dev/null)"
-[ -n "$FAST" ] && [ "$FAST" != off ] &&
-  echo "$(date -u +%FT%TZ) fast mode was $FAST in this pass: it draws from credits (check managed settings and CLAUDE_CODE_* overrides)" >> "$LOG"
-df_stream_throttle "$STREAM" "$LOG"
-node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "$STARTED" >> "$LOG" 2>&1 || true
+
+# A pass is a sequence of sessions, not one long one. A session's context grows with every ticket it handles and every turn re-reads
+# all of it, so a session that has finished what it claimed ends and the next one starts at the same base context. A session says
+# what it left behind on its result line (`left=<n>`); the loop goes on only while that is above 0 and everything else still allows
+# it: the session ended cleanly, the pass has budget left, the usage gate still lets a session start, and the ceiling is not reached.
+SESSION=0; SPENT=0; TURNS=0; STREAM_ARGS=(); rc=0; clean=0; HAVE_ANY=0
+# a session that always reports work left (a prompt that cannot claim, a stuck queue) must not spin: the budget bounds the spend,
+# this bounds the number of base contexts paid for
+MAX_SESSIONS="${DF_MAX_SESSIONS:-10}"
+while :; do
+  SESSION=$((SESSION + 1))
+  # the first session keeps the pass's own name, so everything that reads one stream per pass still finds it
+  if [ "$SESSION" = 1 ]; then STREAM="$STATE/passes/$STARTED.jsonl"; else STREAM="$STATE/passes/$STARTED-$((SESSION - 1)).jsonl"; fi
+  SESSION_BUDGET="$(df_session_budget "$BUDGET" "$SPENT")"
+  if [ -z "$SESSION_BUDGET" ]; then
+    echo "$(date -u +%FT%TZ) the pass budget of $BUDGET is spent ($SPENT): no further session" >> "$LOG"
+    break
+  fi
+  : > "$STREAM"; STREAM_ARGS+=(--stream "$STREAM")
+  df_ledger_watch "$STREAM" "$STATE" "$SESSION_BUDGET" "$LOG"
+  claude -p "/dev-factory:tick" \
+    --plugin-dir "$DIR" \
+    ${DF_MCP_ARGS[@]+"${DF_MCP_ARGS[@]}"} \
+    --settings "$STATE/settings.json" \
+    --permission-prompts none \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
+    ${WINDOW_ARGS[@]+"${WINDOW_ARGS[@]}"} \
+    --max-budget-usd "$SESSION_BUDGET" \
+    --output-format stream-json --verbose \
+    --no-session-persistence > "$STREAM" 2>> "$LOG"
+  rc=$?
+  # the watcher is stopped before the ledger is written, so nothing is counted twice
+  df_ledger_unwatch
+  # last-pass.json stays the newest session's result object, as with --output-format json: the last result line of its stream
+  rm -f "$STATE/last-pass.json"
+  have_result=0; df_stream_result "$STREAM" "$STATE/last-pass.json" && have_result=1
+  if [ "$have_result" = 1 ]; then cat "$STATE/last-pass.json" >> "$LOG"; else echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"; fi
+  # the state the session actually ran with: the generated settings turn fast mode off (scripts/factory-settings.mjs), but managed
+  # settings and CLAUDE_CODE_* overrides outrank them, and fast mode spends credits the plan's usage does not cover
+  FAST="$(node -e 'try { const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(p.fast_mode_state == null ? "" : String(p.fast_mode_state)) } catch {}' "$STATE/last-pass.json" 2>/dev/null)"
+  [ -n "$FAST" ] && [ "$FAST" != off ] &&
+    echo "$(date -u +%FT%TZ) fast mode was $FAST in session $SESSION: it draws from credits (check managed settings and CLAUDE_CODE_* overrides)" >> "$LOG"
+  df_stream_throttle "$STREAM" "$LOG"
+  node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "$STARTED" >> "$LOG" 2>&1 || true
+  if [ "$have_result" = 1 ]; then
+    HAVE_ANY=1
+    SPENT="$(df_sum "$SPENT" "$(df_session_num total_cost_usd "$STATE/last-pass.json")")"
+    TURNS="$(df_sum "$TURNS" "$(df_session_num num_turns "$STATE/last-pass.json")")"
+  fi
+  # a session that crashed, said nothing, errored or aborted is the end of the pass, whatever it claims it left behind: the next
+  # pass reads the same queue rather than this one paying for a second context on a broken state
+  clean=0
+  if [ "$rc" = 0 ] && [ "$have_result" = 1 ] &&
+    ! grep -Eq '"is_error" *: *true' "$STATE/last-pass.json" 2>/dev/null &&
+    ! grep -q 'tick: aborted' "$STATE/last-pass.json" 2>/dev/null; then clean=1; fi
+  [ "$clean" = 1 ] || break
+  LEFT="$(df_session_left "$STATE/last-pass.json")"
+  [ "$LEFT" -gt 0 ] 2>/dev/null || break
+  if [ "$SESSION" -ge "$MAX_SESSIONS" ]; then
+    echo "$(date -u +%FT%TZ) session ceiling reached ($MAX_SESSIONS) with $LEFT startable task(s) left: the next pass takes them" >> "$LOG"
+    break
+  fi
+  # the gate decides again: a session each ticket long means the account's usage can move between them
+  if ! df_usage_gate "$STATE" "$LOG"; then
+    echo "$(date -u +%FT%TZ) usage: deferred ($DF_USAGE_REASON) after session $SESSION with $LEFT left" >> "$LOG"
+    break
+  fi
+  echo "$(date -u +%FT%TZ) session $SESSION left $LEFT startable task(s): starting another" >> "$LOG"
+done
 df_prune_passes "$STATE/passes" '[0-9]'
-# remember the frontier this session looked at only when it ended cleanly (a crash or budget stop must not hide tickets). A
-# pass that printed `tick: aborted <reason>` could not reach a tool it needs and looked at nothing: the next pass reads the same queue.
-if [ "$rc" = 0 ] && [ "$have_result" = 1 ] && ! grep -Eq '"is_error" *: *true' "$STATE/last-pass.json" 2>/dev/null && ! grep -q 'tick: aborted' "$STATE/last-pass.json" 2>/dev/null; then
+# remember the frontier the pass looked at only when its last session ended cleanly (a crash or budget stop must not hide tickets).
+# A pass that printed `tick: aborted <reason>` could not reach a tool it needs and looked at nothing: the next pass reads the same queue.
+if [ "$clean" = 1 ]; then
   node "$DIR/scripts/frontier.mjs" commit >> "$LOG" 2>&1 || true
 else
   node "$DIR/scripts/frontier.mjs" discard >> "$LOG" 2>&1 || true
 fi
 USAGE_END=""; [ "$DF_USAGE_ON" = 1 ] && USAGE_END="$(df_usage_read)"
-node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" --stream "$STREAM" \
+# one record for the pass, over every session it ran: the cost and the turns of all of them, and each stream for the method report.
+# A pass whose sessions reported nothing has nothing to total, and records the nulls it always did.
+TOTAL_ARGS=()
+[ "$HAVE_ANY" = 1 ] && TOTAL_ARGS=(--cost-usd "$SPENT" --turns "$TURNS")
+node "$DIR/scripts/run-record.mjs" pass --result-file "$STATE/last-pass.json" --started "$STARTED" --exit "$rc" \
+  ${STREAM_ARGS[@]+"${STREAM_ARGS[@]}"} ${TOTAL_ARGS[@]+"${TOTAL_ARGS[@]}"} --sessions "$SESSION" \
   --usage-start "$USAGE_START" --usage-end "$USAGE_END" >> "$LOG" 2>&1 || true
-echo "$(date -u +%FT%TZ) pass end rc=$rc" >> "$LOG"
+echo "$(date -u +%FT%TZ) pass end rc=$rc sessions=$SESSION" >> "$LOG"
 exit $rc

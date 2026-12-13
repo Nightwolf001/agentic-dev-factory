@@ -88,6 +88,13 @@ export function passFixture(claudeResult, opts = {}) {
 	spawnSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: f.repo });
 	const out = path.join(f.home, 'claude-result.json');
 	fs.writeFileSync(out, opts.stream ?? `${JSON.stringify({ type: 'result', ...claudeResult })}\n`);
+	// opts.results: what each session after the first answers, in order. Without it every session answers claudeResult.
+	(opts.results ?? []).forEach((r, i) =>
+		fs.writeFileSync(
+			path.join(f.home, `claude-result-${i + 2}.json`),
+			typeof r === 'string' ? r : `${JSON.stringify({ type: 'result', ...r })}\n`,
+		),
+	);
 	const probeAnswer = (pct) =>
 		JSON.stringify({
 			type: 'control_response',
@@ -123,11 +130,15 @@ for a in "$@"; do
 done
 printf '%s\\n' "$@" > "${path.join(f.home, 'claude-args')}"
 if [ "$1" = -p ]; then
+  n=$(cat "$HOME/session-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$HOME/session-count"
+  printf '%s\n' "$@" > "$HOME/claude-args-$n"
   echo "\${DF_USAGE_SLOTS-unset}" > "$HOME/slots"
   echo "\${DF_DISK_LOW-unset}" > "$HOME/disk-low"
   : > "$HOME/session-started"
   env > "$HOME/session-env"
   [ -f "$HOME/pass-sleep" ] && sleep "$(cat "$HOME/pass-sleep")"
+  [ -f "$HOME/before-session-$n" ] && . "$HOME/before-session-$n"
+  if [ -f "$HOME/claude-result-$n.json" ]; then cat "$HOME/claude-result-$n.json"; exit 0; fi
 fi
 cat "${out}"
 `,
@@ -147,7 +158,13 @@ cat "${out}"
 		fs.writeFileSync(pending, JSON.stringify({ fingerprint: 'abc', at: new Date().toISOString() }));
 		return spawnSync('bash', [path.join(ROOT, 'scripts/tick.sh')], { encoding: 'utf8', env: f.env, cwd: f.repo, timeout: 90000 });
 	};
-	return { ...f, pending, committed, tick, state };
+	const sessions = () => Number(fs.readFileSync(path.join(f.home, 'session-count'), 'utf8').trim());
+	const argsOf = (n) => fs.readFileSync(path.join(f.home, `claude-args-${n}`), 'utf8').split('\n');
+	const argOf = (n, flag) => {
+		const a = argsOf(n);
+		return a[a.indexOf(flag) + 1];
+	};
+	return { ...f, pending, committed, tick, state, sessions, argsOf, argOf };
 }
 
 // ---- the pass starts from the generated MCP config ----
