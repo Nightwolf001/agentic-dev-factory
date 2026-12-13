@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { RESULT, ROOT, passFixture, pluginWithoutDoctor } from './scheduler-fixtures.mjs';
+import { RESULT, ROOT, logOf, passFixture, pluginWithoutDoctor } from './scheduler-fixtures.mjs';
 
 test('a pass that ended with "tick: aborted" discards the frontier it was about to remember; a normal pass commits it', () => {
 	const aborted = passFixture({
@@ -305,4 +305,14 @@ test('a pass starts Claude with no QA account value in its environment, though t
 	const seen = fs.readFileSync(path.join(f.home, 'session-env'), 'utf8');
 	assert.doesNotMatch(seen, /fake-qa-user|fake-qa-pw-77|fake-remote-pw-88/);
 	assert.match(seen, /^OTHER_SETTING=kept$/m, 'the rest of the file still reaches the pass');
+});
+
+test('a pass whose session ran with fast mode on says so in the log', () => {
+	const on = passFixture({ ...RESULT, fast_mode_state: 'on' });
+	on.tick();
+	assert.match(logOf(on), /fast mode was on in this pass/, 'the person has to be able to see it drew from credits');
+
+	const off = passFixture({ ...RESULT, fast_mode_state: 'off' });
+	off.tick();
+	assert.doesNotMatch(logOf(off), /fast mode/, 'the usual case stays quiet');
 });

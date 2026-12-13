@@ -158,6 +158,11 @@ df_ledger_unwatch
 rm -f "$STATE/last-pass.json"
 have_result=0; df_stream_result "$STREAM" "$STATE/last-pass.json" && have_result=1
 if [ "$have_result" = 1 ]; then cat "$STATE/last-pass.json" >> "$LOG"; else echo "$(date -u +%FT%TZ) no result in the stream ($STREAM)" >> "$LOG"; fi
+# the state the session actually ran with: the generated settings turn fast mode off (scripts/factory-settings.mjs), but managed
+# settings and CLAUDE_CODE_* overrides outrank them, and fast mode spends credits the plan's usage does not cover
+FAST="$(node -e 'try { const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(p.fast_mode_state == null ? "" : String(p.fast_mode_state)) } catch {}' "$STATE/last-pass.json" 2>/dev/null)"
+[ -n "$FAST" ] && [ "$FAST" != off ] &&
+  echo "$(date -u +%FT%TZ) fast mode was $FAST in this pass: it draws from credits (check managed settings and CLAUDE_CODE_* overrides)" >> "$LOG"
 df_stream_throttle "$STREAM" "$LOG"
 node "$DIR/scripts/usage-ledger.mjs" ingest --stream "$STREAM" --state "$STATE" --pass "$STARTED" >> "$LOG" 2>&1 || true
 df_prune_passes "$STATE/passes" '[0-9]'
