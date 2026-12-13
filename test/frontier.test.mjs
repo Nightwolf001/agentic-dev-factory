@@ -1221,3 +1221,89 @@ test('preflight with stackOnAnyPr: an unreadable person’s PR keeps the fingerp
 	const state = { fingerprint: a.fingerprint, at: new Date().toISOString() };
 	assert.equal((await decide({ cfg: anyCfg, deps: d, state })).run, false, 'nothing new: no second pass');
 });
+
+// ---- autoMerge.enabled: a PR the scheduler could merge starts a pass (it marks the draft ready, a later pass merges) ----
+const amCfg = (extra = {}) => merge(load(), { autoMerge: { enabled: true, ...extra } });
+const mergeablePr = (head = 'h1', extra = {}) =>
+	openPr(head, {
+		author: 'bot',
+		isDraft: true,
+		mergeable: 'MERGEABLE',
+		mergeStateStatus: 'DRAFT',
+		additions: 10,
+		deletions: 2,
+		labels: [],
+		...extra,
+	});
+const amQueue = (pr, state = 'inReview', taskExtra = {}) => deps({ [state]: [task('AM-1', { state, ...taskExtra })] }, { 'AM-1': pr });
+
+test('with autoMerge on, a clean draft PR in review starts a pass; the draft made ready starts the second', async () => {
+	const first = await decide({ cfg: amCfg(), deps: amQueue(mergeablePr()), state: null });
+	assert.equal(first.run, true);
+	assert.match(first.reason, /AM-1/);
+	assert.match(first.reason, /auto-merge/);
+	const state = { fingerprint: first.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: amCfg(), deps: amQueue(mergeablePr()), state })).run, false, 'refused or unchanged: not again');
+	const ready = mergeablePr('h1', { isDraft: false, mergeStateStatus: 'CLEAN' });
+	const second = await decide({ cfg: amCfg(), deps: amQueue(ready), state });
+	assert.equal(second.run, true, 'the draft->ready change is a new decision');
+	const after = { fingerprint: second.fingerprint, at: new Date().toISOString() };
+	assert.equal((await decide({ cfg: amCfg(), deps: amQueue(ready), state: after })).run, false);
+	assert.equal((await decide({ cfg: amCfg(), deps: amQueue(mergeablePr('h2')), state: after })).run, true, 'a new head');
+	assert.equal((await decide({ cfg: amCfg(), deps: amQueue(ready), state: after, now: Date.now() + 7 * 3600_000 })).run, true, 'after the window');
+});
+
+test('with autoMerge on, a reviewed task whose clean PR could merge starts a pass', async () => {
+	const d = await decide({ cfg: amCfg(), deps: amQueue(mergeablePr('h1', { reviewDecision: 'APPROVED' }), 'reviewed'), state: null });
+	assert.equal(d.run, true);
+	assert.match(d.reason, /AM-1/);
+});
+
+test('with autoMerge off, a clean PR in review or reviewed starts nothing, as before', async () => {
+	assert.equal((await decide({ cfg: load(), deps: amQueue(mergeablePr()), state: null })).run, false);
+	assert.equal((await decide({ cfg: load(), deps: amQueue(mergeablePr(), 'reviewed'), state: null })).run, false);
+});
+
+test('a PR auto-merge could not take does not start a pass', async () => {
+	const no = async (pr, taskExtra, cfg = amCfg()) => (await decide({ cfg, deps: amQueue(pr, 'inReview', taskExtra), state: null })).run;
+	assert.equal(await no(mergeablePr('h1', { isDraft: false, mergeStateStatus: 'BLOCKED' })), false, 'not CLEAN');
+	assert.equal(await no(mergeablePr('h1', { isDraft: false, mergeStateStatus: 'UNKNOWN' })), false, 'not CLEAN yet');
+	assert.equal(await no(mergeablePr('h1', { additions: 400 })), false, 'too large and not labelled');
+	assert.equal(await no(mergeablePr('h1', { additions: 400 }), { labels: ['dev-factory', 'auto-merge'] }), true, 'labelled task');
+	assert.equal(await no(mergeablePr('h1', { additions: 400, labels: [{ name: 'auto-merge' }] })), true, 'labelled PR');
+	assert.equal(await no(mergeablePr('h1', { reviewDecision: 'CHANGES_REQUESTED' })), false, 'changes requested');
+	assert.equal(await no(mergeablePr('h1', { headRefName: 'ai-tooling/x' })), false, "the factory's own branch");
+	assert.equal(await no(mergeablePr('h1', { own: false })), false, 'not the factory’s PR');
+	assert.equal(await no(mergeablePr('h1'), { labels: ['dev-factory', load().tasks.blockedLabel] }), false, 'parked');
+	assert.equal(await no(mergeablePr('h1', { state: 'CLOSED' })), false, 'not open');
+	const stacked = mergeablePr('h1', {
+		baseRefName: 'task/b',
+		stack: { number: 2, branch: 'task/b', state: 'OPEN', baseRefName: 'develop', headRefOid: 'b1', containsHead: true, containsMerge: false },
+	});
+	assert.equal(await no(stacked), false, 'stacked on an unmerged blocker');
+});
+
+test('prStateFor reads isDraft, the size and the PR labels', () => {
+	const calls = [];
+	const run = (args) => {
+		calls.push(args);
+		if (args[1] === 'list') return JSON.stringify([{ number: 7, title: 'x [K-1]', state: 'OPEN' }]);
+		return JSON.stringify({
+			number: 7,
+			state: 'OPEN',
+			headRefOid: 'abc',
+			isDraft: true,
+			additions: 3,
+			deletions: 4,
+			labels: [{ name: 'a' }],
+			body: '',
+		});
+	};
+	const pr = prStateFor('K-1', run, {});
+	assert.equal(pr.isDraft, true);
+	assert.equal(pr.additions, 3);
+	assert.equal(pr.deletions, 4);
+	assert.deepEqual(pr.labels, ['a']);
+	const view = calls.find((a) => a[1] === 'view');
+	for (const f of ['isDraft', 'additions', 'deletions', 'labels']) assert.ok(view[view.indexOf('--json') + 1].split(',').includes(f), f);
+});

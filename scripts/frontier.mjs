@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { findFixRequest, findReplies, isFixLine } from './comment-lib.mjs';
 import { get, load } from './config.mjs';
 import { isMain } from './is-main.mjs';
+import { scope as autoMergeScope } from './automerge-lib.mjs';
 import { isStacked, planStack, parseStackNote, stackAction, stackSettings } from './stack-lib.mjs';
 import { fingerprintOf, isBuildable, makeSource, missingCredentials } from './sources/index.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
@@ -41,6 +42,7 @@ export function actionOptions(cfg) {
 		bugbotAuthor: g('review.bugbotAuthor'),
 		keepUpToDate: g('pr.keepUpToDate') !== false,
 		fixFailedChecks: g('review.fixFailedChecks') === true,
+		autoMerge: g('autoMerge.enabled') === true,
 		...stackSettingsFor(cfg),
 	};
 }
@@ -180,8 +182,8 @@ async function stackable(t, deps, opts, reviewing) {
 // conflicting PR carry the heads they were found at. With none of
 // these the fingerprint is the ready queue's alone, which is what older versions stored, so a fingerprint written before
 // this existed is still read.
-export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [], cis = [] }) {
-	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length && !cis.length) return queue;
+export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = [], steps = [], conflicts = [], cis = [], merges = [] }) {
+	if (!answers.length && !fixes.length && !stacks.length && !steps.length && !conflicts.length && !cis.length && !merges.length) return queue;
 	const rows = [
 		`q|${queue}`,
 		...answers.map((a) => `a|${a.key}|${a.ids.join(',')}`),
@@ -190,8 +192,35 @@ export function decisionFingerprint({ queue, answers = [], fixes = [], stacks = 
 		...steps.map((x) => `st|${x.key}|${x.action}|${x.token}`),
 		...conflicts.map((c) => `cf|${c.key}|${c.head}`),
 		...cis.map((c) => `ci|${c.key}|${c.head}`),
+		...merges.map((m) => `am|${m.key}|${m.head}|${m.draft ? 'draft' : 'ready'}`),
 	].sort();
 	return `v2:${createHash('sha1').update(rows.join('\n')).digest('hex')}`;
+}
+
+// autoMerge.enabled: whether an open PR of the factory's own is one the scheduler's auto-merge could take, as far as the preflight can
+// tell from the PR it already read and the task's labels. Auto-merge needs two passes (one marks the draft ready, a later one
+// merges), so such a PR is a row of the decision with its head and draft state: the draft made ready starts the second pass, and a
+// PR auto-merge refused (QA, review, decisions: facts only the session reads) is not started again until it changes or
+// caps.frontierRepeatHours passes. A draft is taken unless it conflicts; a ready PR only once GitHub calls its merge state CLEAN.
+function autoMergeCandidate(cfg, t, pr) {
+	if (!pr || pr.own === false || pr.state !== 'OPEN') return false;
+	const norm = (x) =>
+		String(x ?? '')
+			.trim()
+			.toLowerCase();
+	const prLabels = (Array.isArray(pr.labels) ? pr.labels : []).map((l) => (typeof l === 'string' ? l : l?.name));
+	const labels = [...(t.labels ?? []), ...prLabels];
+	if (autoMergeScope({ cfg, labels, pr }) === null) return false;
+	const have = new Set(labels.map(norm));
+	const parked = ['tasks.blockedLabel', 'tasks.questionLabel', 'tasks.confirmLabel', 'blocked.partialLabel', 'plan.signOffLabel']
+		.map((k) => norm(get(k, { config: cfg })))
+		.filter(Boolean);
+	if (parked.some((l) => have.has(l))) return false;
+	if (String(pr.headRefName ?? '').startsWith('ai-tooling/') || pr.reviewDecision === 'CHANGES_REQUESTED') return false;
+	// stacked on a blocker that is not merged yet: it waits for the blocker, and the stack steps move it afterwards
+	if (pr.stack && pr.stack.state !== 'MERGED') return false;
+	if (pr.isDraft) return pr.mergeable !== 'CONFLICTING' && pr.mergeStateStatus !== 'DIRTY';
+	return pr.mergeStateStatus === 'CLEAN';
 }
 
 // What decide() reads, from a task source: its list, the PR state from GitHub, and its comments when the source can read them
@@ -270,6 +299,11 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	// and a new push is a new item. The session caps the rounds (caps.maxCiFixRounds). failingHeads is every failing head seen
 	// now, remembered with the fingerprint; a head that stopped failing drops out of it.
 	const cis = [];
+	// autoMerge.enabled: an open PR auto-merge could take, with its head and draft state (autoMergeCandidate)
+	const merges = [];
+	const mergeRow = (t, pr) => {
+		if (opts.autoMerge && autoMergeCandidate(cfg, t, pr)) merges.push({ key: t.key, head: pr.headRefOid ?? '-', draft: pr.isDraft === true });
+	};
 	const failingHeads = [];
 	const triedHeads = new Set(Array.isArray(state?.ciHeads) ? state.ciHeads : []);
 	const STACK_STEPS = ['retarget', 'restack', 'abandoned'];
@@ -294,11 +328,12 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 		// a fix request written on the ticket itself, while its PR is open and until the factory has answered it
 		const ask = pr?.state === 'OPEN' ? findFixRequest(await readComments(t.key), { fixComment: opts.fixComment, prOpen: true }) : null;
 		if (ask) fixes.push({ key: t.key, id: String(ask.id ?? ask.created ?? ask.body) });
+		else if (!action) mergeRow(t, pr);
 	}
 	// reviewed is the people's stage unless a merge into a later branch is what finishes a task, its PR is stacked and its
 	// blocker moved (an approved dependent is retargeted all the same), or its open PR starts to conflict (pr.keepUpToDate: an
 	// approved PR gets the same conflict fix pass, once per head, and goes back to review at the new head)
-	if (opts.doneOn || opts.enabled || opts.keepUpToDate) {
+	if (opts.doneOn || opts.enabled || opts.keepUpToDate || opts.autoMerge) {
 		// without pr.doneOnMergeInto only an open PR can need anything: one list of open PRs, and a reviewed task without one in it
 		// (merged long ago) is not read. A list that cannot be read reads every reviewed task, as before.
 		let open = null;
@@ -318,6 +353,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			if (STACK_STEPS.includes(action)) steps.push({ key: t.key, action, token: stepToken(pr) });
 			else if (action === 'conflict') conflicts.push({ key: t.key, head: pr.headRefOid ?? '-' });
 			else if (opts.doneOn && action === 'done') return noted({ run: true, reason: `${t.key} reached ${opts.doneOn}` });
+			else if (pr.state === 'OPEN') mergeRow(t, pr);
 		}
 	}
 	// a person answered a question the factory asked
@@ -353,14 +389,16 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 			stacks.push({ key: t.key, token: s.token });
 		}
 	}
-	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length && !cis.length)
+	if (!frontier.length && !answers.length && !fixes.length && !steps.length && !conflicts.length && !cis.length && !merges.length)
 		return noted({ run: false, reason: 'frontier empty' });
-	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts, cis });
+	const fp = decisionFingerprint({ queue: fingerprintOf(frontier), answers, fixes, stacks, steps, conflicts, cis, merges });
 	const parts = [
 		steps.length && `${steps.length} stack step(s) (${steps.map((x) => `${x.key} PR ${ACTION_TEXT[x.action]}`).join(', ')})`,
 		conflicts.length &&
 			`${conflicts.length} conflict(s) with the base (${conflicts.map((c) => `${c.key} PR ${ACTION_TEXT.conflict}`).join(', ')})`,
 		cis.length && `${cis.length} failing check(s) (${cis.map((c) => `${c.key} PR ${ACTION_TEXT.ci}`).join(', ')})`,
+		merges.length &&
+			`${merges.length} PR(s) for auto-merge (${merges.map((m) => `${m.key} ${m.draft ? 'draft to mark ready' : 'ready to merge'}`).join(', ')})`,
 		answers.length && `${answers.length} answered question(s) (${answers.map((a) => a.key).join(', ')})`,
 		fixes.length && `${fixes.length} fix request(s) on the ticket (${fixes.map((f) => f.key).join(', ')})`,
 		frontier.length && `${frontier.length} claimable task(s)`,
@@ -368,7 +406,7 @@ export async function decide({ cfg, deps, state, now = Date.now() }) {
 	if (state?.fingerprint === fp && now - Date.parse(state.at) < repeatMs) {
 		return noted({
 			run: false,
-			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...cis.map((c) => c.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
+			reason: `nothing new since the last session looked (${parts.join('; ')}; ${[...steps.map((x) => x.key), ...conflicts.map((c) => c.key), ...cis.map((c) => c.key), ...merges.map((m) => m.key), ...frontier.map((t) => t.key), ...answers.map((a) => a.key), ...fixes.map((f) => f.key)].join(', ')})`,
 		});
 	}
 	return noted({ run: true, reason: parts.join('; '), fingerprint: fp });
@@ -484,7 +522,7 @@ export function prStateFor(
 			'view',
 			number,
 			'--json',
-			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeable,mergeStateStatus,body,statusCheckRollup',
+			'number,state,reviewDecision,author,commits,reviews,comments,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit,mergeable,mergeStateStatus,body,statusCheckRollup,isDraft,additions,deletions,labels',
 		]),
 	);
 	const last = pr.commits?.[pr.commits.length - 1];
@@ -520,6 +558,10 @@ export function prStateFor(
 		headRefOid: pr.headRefOid,
 		mergeable: pr.mergeable,
 		mergeStateStatus: pr.mergeStateStatus,
+		isDraft: pr.isDraft === true,
+		additions: pr.additions,
+		deletions: pr.deletions,
+		labels: (pr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean),
 		checks: checksOf(pr.statusCheckRollup),
 		onOrigin: pr.state === 'OPEN' && pr.isCrossRepository !== true,
 		own: isOwn,
