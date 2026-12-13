@@ -11,6 +11,12 @@ Only needed for scheduled passes. Everything else uses your normal login.
 3. **Unattended login**: in a normal terminal tab run `claude setup-token` and put the value in `~/.dev-factory/.env.local` as `CLAUDE_CODE_OAUTH_TOKEN`. The shell guard stops factory agents reading env files, and the file is read by `tick.sh` at run time.
 4. **Task source tokens**, only for `jira` (`JIRA_EMAIL`, `JIRA_API_TOKEN`) and `notion` (`NOTION_TOKEN`). They let the scheduler's preflight check for work without starting a paid session. `local` and `github` need none.
 
+The pass's prompt is `commands/tick.md`, which holds the loop every ticket goes through. A step that runs only under a condition - the blocked path, a Bugbot round, validating a merged bug, drafting missing criteria - lives in `references/tick/` and is read when the condition holds, because the prompt itself is re-sent on every one of the orchestrator's turns and a pass makes hundreds.
+
+A pass is a **sequence of sessions**, not one long one. A session's context grows with every ticket it handles, and every turn re-reads all of it, so a session that has finished what it claimed ends and the next one starts at the same base context. Each session reports on its result line how many startable tasks it left behind (`left=<n>`), and the pass starts another only while all of this holds: the session ended cleanly, the pass still has budget (each session is given what is left of `caps.maxBudgetUsd`, and under a dollar no session starts), the usage gate still lets one start, and the ceiling of ten sessions a pass is not reached. The first session's stream keeps the pass's own name and later ones get `-1`, `-2` and so on; the pass is still one record, whose cost and turns are the totals over its sessions and whose `sessions` field says how many there were.
+
+A pass runs with **fast mode off**, whatever your own Claude settings say: fast mode draws from credits even while your plan still has usage left, and an unattended pass must not spend them. The settings the pass runs with state it (`scripts/factory-settings.mjs`); managed settings and `CLAUDE_CODE_*` overrides still outrank them, so when a session ran with it on anyway, the tick log says which state it had.
+
 Choose where the schedule runs with `runtime.scheduler` (default `auto`):
 
 | Scheduler        | Runs on                     | Set up with                                                                                                              |

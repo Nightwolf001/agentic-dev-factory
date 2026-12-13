@@ -29,7 +29,7 @@ For an interactive session that hands changes to this directory to subagents. Ev
 
 | Concern                            | File                                                                                                                                                                                                |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The scheduled pass                 | `commands/tick.md`, `scripts/tick.sh`, `scripts/handoff.mjs`                                                                                                                                        |
+| The scheduled pass                 | `commands/tick.md` (the loop), `references/tick/*.md` (its conditional steps, read on demand), `scripts/tick.sh`, `scripts/handoff.mjs`                                                             |
 | The per-ticket phases              | `agents/factory-builder.md`, `skills/*`                                                                                                                                                             |
 | Review                             | `agents/factory-reviewer.md`, `skills/review/SKILL.md`, `skills/review/*.md` (specialist checklists), `scripts/pin-lint.mjs`                                                                        |
 | What an agent may run or edit      | `scripts/guard-lib.mjs`, `scripts/guard-paths.mjs`, `hooks/hooks.json`                                                                                                                              |

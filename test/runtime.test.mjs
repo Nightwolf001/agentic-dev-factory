@@ -89,3 +89,28 @@ test("a repository's own folder links the machine's secrets and launcher, and th
 	assert.equal(inRepo(home, repo, 'df_machine_dir', { DF_STATE_DIR: own }).stdout, machine);
 	assert.equal(inRepo(home, repo, 'df_load_env; printf %s "$OWNER_TOKEN"', { DF_STATE_DIR: own }).stdout, 'from-machine');
 });
+
+// A pass keeps one stream per session now, so pruning by file would cut the history the improvement scan reads from 20 passes to
+// as few as two. The unit kept is the pass.
+test('pruning the pass streams keeps the newest 20 passes, with every session of each', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-prune-'));
+	const stamp = (n) => `2026-12-${String(n).padStart(2, '0')}T00:00:00Z`;
+	// 25 passes, oldest first, each with three sessions
+	for (let i = 1; i <= 25; i++)
+		for (const suffix of ['', '-1', '-2']) {
+			const file = path.join(dir, `${stamp(i)}${suffix}.jsonl`);
+			fs.writeFileSync(file, 'x');
+			fs.utimesSync(file, i * 1000, i * 1000);
+		}
+	fs.writeFileSync(path.join(dir, 'improve-2026-12-01T00:00:00Z.jsonl'), 'x');
+	const r = spawnSync('bash', ['-c', `DIR="${PLUGIN}"; . "${PLUGIN}/scripts/runtime.sh"; df_prune_passes "${dir}" '[0-9]'`], { encoding: 'utf8' });
+	assert.equal(r.status, 0, r.stderr);
+	const left = fs.readdirSync(dir).sort();
+	const passes = [...new Set(left.filter((f) => /^[0-9]/.test(f)).map((f) => f.replace(/(-\d+)?\.jsonl$/, '')))];
+	assert.equal(passes.length, 20, `20 passes kept, got ${passes.length}: ${passes.join(' ')}`);
+	assert.equal(passes.includes(stamp(25)), true, 'the newest pass is kept');
+	assert.equal(passes.includes(stamp(5)), false, 'the oldest are gone');
+	for (const p of passes)
+		for (const suffix of ['', '-1', '-2']) assert.ok(left.includes(`${p}${suffix}.jsonl`), `${p}${suffix} is part of a kept pass`);
+	assert.ok(left.includes('improve-2026-12-01T00:00:00Z.jsonl'), 'another prefix is not touched');
+});

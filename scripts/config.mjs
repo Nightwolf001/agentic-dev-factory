@@ -137,6 +137,7 @@ export const ENV_OVERRIDES = {
 	'caps.maxCiFixRounds': 'DF_MAX_CI_FIX_ROUNDS',
 	'review.fixFailedChecks': 'DF_FIX_FAILED_CHECKS',
 	'scheduler.intervalMinutes': 'DF_SCHEDULER_INTERVAL_MINUTES',
+	'scheduler.ticketsPerSession': 'DF_TICK_TICKETS',
 	'scheduler.wake': 'DF_SCHEDULER_WAKE',
 	'usage.enabled': 'DF_USAGE_ENABLED',
 	'usage.factoryShare': 'DF_USAGE_SHARE',
@@ -1329,6 +1330,10 @@ export function validate(config, { env = process.env } = {}) {
 	const interval = dig(config, 'scheduler.intervalMinutes');
 	if (interval !== undefined && !(Number.isInteger(interval) && interval >= 1 && interval <= 1440))
 		problems.push('scheduler.intervalMinutes must be a whole number of minutes from 1 to 1440');
+	// A session's context grows with every ticket it takes, so the few that are worth sharing one are the bound here.
+	const perSession = dig(config, 'scheduler.ticketsPerSession');
+	if (perSession !== undefined && !(Number.isInteger(perSession) && perSession >= 1 && perSession <= 10))
+		problems.push('scheduler.ticketsPerSession must be a whole number of tickets from 1 to 10');
 	const notify = dig(config, 'alerts.notify');
 	if (notify !== undefined && typeof notify !== 'boolean') problems.push('alerts.notify must be true or false');
 	const trackerHosts = dig(config, 'guard.trackerHosts');

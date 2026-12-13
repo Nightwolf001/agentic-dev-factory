@@ -395,7 +395,7 @@ const SHIPPED_CONFIG = fileURLToPath(new URL('../config.json', import.meta.url))
 // budget off) is replaced by the shipped default, and the person is told on stderr.
 export function fixBudget(value, warn = (m) => process.stderr.write(m)) {
 	if (Number.isInteger(value) && value >= 0) return value;
-	let fallback = 5;
+	let fallback = 3;
 	try {
 		const shipped = loadConfig(SHIPPED_CONFIG).caps?.maxQaFixAttempts;
 		if (Number.isInteger(shipped) && shipped >= 0) fallback = shipped;
@@ -1752,7 +1752,7 @@ export function reviewRecord({ root, axis, head, summary, findings, by = null, s
 	if (axis === PEER_AXIS) list = peerFindings({ root, full, list, stage, specialistAxes, base });
 	if (SPECIALIST_AXES.includes(axis)) {
 		// a record made before a merge of the base stands for the same change (see diffHash), so it counts here too
-		const std = reviewAt(root, full, 'standards', base);
+		const std = reviewAt(root, full, 'standards', base, specialistAxes);
 		if (!std) throw new QaError(`the standards step has not been recorded at this commit; run it before ${axis}`);
 		if (blocking(std.record.counts) > 0)
 			throw new QaError(`the standards step has open Critical or High findings at this commit; fix them before ${axis}`);
@@ -1805,7 +1805,9 @@ function peerFindings({ root, full, list, stage, specialistAxes, base }) {
 		if (wrong) throw new QaError(`the peer step cannot be recorded: ${wrong}`);
 	}
 	for (const prior of [...AXES, ...triggeredAxes({ root, head: full, specialistAxes, base })]) {
-		const r = reviewAt(root, full, prior, base);
+		// the same scope reviewStatus used to decide whether that axis needed a reviewer at this commit: a record carried across a
+		// fix the axis is not about is the axis's answer, and the peer step must not ask for one the scheduler never dispatched
+		const r = reviewAt(root, full, prior, base, specialistAxes);
 		if (!r) throw new QaError(`the ${prior} step has not been recorded at this commit; the peer step comes after it`);
 		if (blocking(r.record.counts) > 0)
 			throw new QaError(`the ${prior} step has open Critical or High findings at this commit; fix them before the peer step`);
@@ -1979,9 +1981,45 @@ export function ledgerProblem(root, file, record = null, env = process.env) {
 	return `${rel} is not in the review ledger (only qa.mjs review record and review skip write it there): it predates the review ledger or was written by hand${open ? '' : `, and the ${LEDGER_MIGRATION_DAYS} days in which records made before it are accepted have passed`}; run the review again`;
 }
 
-// The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch
-// for the same change (see diffHash). -> { record, carriedFrom } or null
-function reviewAt(root, head, axis, base) {
+// The files an axis is asked about, or null for one with no scope of its own (spec, standards and peer judge the change as a
+// whole and are never carried this way). The firmware axis also triggers on a C or C++ source under the QA profile's
+// firmwareGlobs, so those globs join its scope whole: matching more files than the trigger does can only stop a carry.
+export function axisScope(root, axis, specialistAxes = {}) {
+	if (!SPECIALIST_AXES.includes(axis)) return null;
+	const globs = specialistAxes[axis] ?? [];
+	if (!globs.length) return null;
+	return axis === 'firmware' ? [...globs, ...firmwareGlobsFor(root)] : globs;
+}
+
+// Whether a record made at `record.head` still answers for `head` although the change has moved on: the head descends from it and
+// nothing the commits between them touched is in `globs`, the axis's own scope. A specialist axis is asked a question about the
+// files its globs name (migrations, workflows, firmware configuration), so a fix elsewhere cannot change its answer, and sending a
+// fresh reviewer to read the same files again costs a whole context for the answer already on disk. An axis with no scope (spec,
+// standards, peer) is never carried this way: their question is about the change as a whole.
+export function carriedByScope(root, record, head, base, globs) {
+	const list = (globs ?? []).filter(Boolean);
+	if (!list.length || !record?.head || !head || record.head === head) return false;
+	try {
+		execFileSync('git', ['merge-base', '--is-ancestor', record.head, head], { cwd: root, stdio: 'ignore' });
+	} catch {
+		return false;
+	}
+	let changed;
+	try {
+		changed = git(root, 'diff', '--name-only', '--no-renames', `${record.head}..${head}`).split('\n').filter(Boolean);
+	} catch {
+		// the files the fix touched cannot be read: never a reason to skip a review
+		return false;
+	}
+	const res = list.map(globToRegExp);
+	return !changed.some((f) => res.some((re) => re.test(f)));
+}
+
+// The record of one axis valid at `head`: the one made at exactly that commit, else the newest made earlier on this branch for the
+// same change (see diffHash), else - for an axis with globs of its own - the newest whose scope the commits since have not touched.
+// -> { record, carriedFrom } or null
+function reviewAt(root, head, axis, base, specialistAxes = {}) {
+	const globs = axisScope(root, axis, specialistAxes);
 	const exact = reviewFile(root, head, axis);
 	if (fs.existsSync(exact)) return { record: readJson(exact), carriedFrom: null };
 	const dir = reviewDir(root);
@@ -1990,7 +2028,7 @@ function reviewAt(root, head, axis, base) {
 		.readdirSync(dir)
 		.filter((f) => f.endsWith(`-${axis}.json`))
 		.map((f) => readJson(path.join(dir, f)))
-		.filter((r) => r.head !== head && carried(root, r, head, base))
+		.filter((r) => r.head !== head && (carried(root, r, head, base) || carriedByScope(root, r, head, base, globs)))
 		.sort((x, y) => String(y.at).localeCompare(String(x.at)));
 	return older.length ? { record: older[0], carriedFrom: older[0].head } : null;
 }
@@ -2012,7 +2050,7 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 	const required = [...AXES, ...triggered, ...(peerOn ? [PEER_AXIS] : [])];
 	for (const axis of ALL_AXES) {
 		if (axis === PEER_AXIS && !peerOn) continue;
-		const found = reviewAt(root, full, axis, base);
+		const found = reviewAt(root, full, axis, base, specialistAxes);
 		if (!required.includes(axis) && !found) continue;
 		if (!found) {
 			out.axes[axis] = null;
@@ -2025,6 +2063,7 @@ export function reviewStatus({ root, head, specialistAxes = {}, peer = null, bas
 			by: r.by ?? null,
 			at: r.at,
 			...(found.carriedFrom ? { carriedFrom: found.carriedFrom } : {}),
+			...(r.closedBy ? { closedBy: r.closedBy } : {}),
 			...(r.skipped ? { skipped: true, reason: r.reason ?? null } : {}),
 			...(!found.carriedFrom && (r.findings ?? []).some((f) => f.repeatOf) ? { repeated: r.findings.filter((f) => f.repeatOf).length } : {}),
 		};
@@ -2084,7 +2123,40 @@ export function reviewStage({ root, stage, head, findings }) {
 	const file = peerStageFile(root, full, stage);
 	if (fs.existsSync(file)) throw new QaError(`the ${stage} stage is already recorded at this commit`);
 	writeRecord(root, file, { stage, head: full, findings: list, at: new Date().toISOString() });
-	return { stage, head: full, file: path.relative(root, file) };
+	// nothing claimed is nothing to verify and nothing to re-check: the axis is finished here, and the two reviewers those
+	// stages would have cost are not dispatched
+	const closed = stage === 'find' && !list.length ? Boolean(peerClose({ root, head: full })) : undefined;
+	return { stage, head: full, file: path.relative(root, file), ...(closed ? { closed } : {}) };
+}
+
+// The peer record of a commit whose find stage claimed nothing. It carries the same fields a recheck record would, so every
+// reader (reviewAt, reviewStatus, verify, the review ledger, the round count) treats it as the record it is; `closedBy` says no
+// reviewer made it, and `by` is null because none did.
+export function peerClose({ root, head, base = baseFor(root) }) {
+	const heads = new Set(
+		fs.existsSync(reviewDir(root))
+			? fs
+					.readdirSync(reviewDir(root))
+					.filter((f) => f.endsWith('-spec.json'))
+					.map((f) => f.split('-')[0])
+			: [],
+	);
+	heads.add(head);
+	const record = {
+		axis: PEER_AXIS,
+		head,
+		diffHash: diffHash(root, head, base),
+		round: heads.size,
+		by: null,
+		summary: 'The find stage claimed nothing at this commit, so there was nothing to verify or re-check.',
+		counts: countBy([]),
+		unconfirmed: countBy([]),
+		findings: [],
+		closedBy: 'find-empty',
+		at: new Date().toISOString(),
+	};
+	writeRecord(root, reviewFile(root, head, PEER_AXIS), record);
+	return record;
 }
 
 // A word as the reviewer's shell rules read it: plain, or in single quotes, where nothing is expanded.
@@ -2432,6 +2504,10 @@ export function verify({
 				else if (String(a.reason ?? '').trim().length < MIN_SKIP_REASON_CHARS)
 					problems.push(`review step ${axis} was skipped without a reason`);
 				else peerSkipped = a.reason;
+			} else if (a.closedBy === 'find-empty') {
+				// qa.mjs closed the peer axis itself because the find stage claimed nothing: there was nothing for the verify and
+				// recheck reviewers to do, so no reviewer wrote this record and none should have
+				if (axis !== PEER_AXIS) problems.push(`review step ${axis} cannot be closed by an empty find`);
 			} else if (a.by !== 'reviewer') problems.push(`review step ${axis} was not recorded by a reviewer agent`);
 			else if (a.blocking > 0) problems.push(`review step ${axis} has ${a.blocking} open Critical or High finding(s)`);
 			if (a) {

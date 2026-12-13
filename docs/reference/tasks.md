@@ -43,7 +43,7 @@ Run `dev-factory tasks init` once to create the labels. An open issue with the `
 }
 ```
 
-Share the database with an internal integration and put its secret in `~/.dev-factory/.env.local` as `NOTION_TOKEN` (the scheduler's cheap preflight uses it), then `dev-factory mcp enable notion` and log in once with `/mcp` (the session's reads and writes use the Notion MCP server).
+Share the database with an internal integration and put its secret in `~/.dev-factory/.env.local` as `NOTION_TOKEN`. That is all: every read and write goes over the Notion API from `scripts/sources/notion.mjs`, so no MCP server and no login are needed. The integration's capabilities are listed in [the Notion skill](../../skills/task-source/notion.md).
 
 **`jira`**: set your site, cloud id, project keys and the status names of your workflow.
 

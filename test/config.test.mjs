@@ -364,9 +364,9 @@ test('the keys the scheduler scripts read are required, and the stall window mus
 	assert.deepEqual(validate(bad), ['caps.stallMinutes must be a non-negative integer']);
 });
 
-test('the QA fix budget ships as five and must be a non-negative integer', () => {
+test('the QA fix budget ships as three and must be a non-negative integer', () => {
 	const c = structuredClone(load());
-	assert.equal(c.caps.maxQaFixAttempts, 5);
+	assert.equal(c.caps.maxQaFixAttempts, 3);
 	assert.deepEqual(validate(c), []);
 	c.caps.maxQaFixAttempts = 0;
 	assert.deepEqual(validate(c), [], 'zero is a budget: the first walk and no fix after it');
@@ -1865,4 +1865,18 @@ test('config.mjs firmware-projects and firmware-image --project resolve each pro
 	assert.equal(cli('firmware-image', '--project', 'firmware/screen-cyd').stdout.trim(), 'example/platformio:6.1.16');
 	assert.equal(cli('firmware-toolchain', '--project', 'firmware/main-dfr1154').stdout.trim(), 'idf');
 	assert.equal(cli('firmware-image', '--project', 'nope').status, 1);
+});
+
+test('scheduler.ticketsPerSession is a whole number from 1 to 10, and the message names the key', () => {
+	const c = structuredClone(load());
+	assert.equal(c.scheduler.ticketsPerSession, 1, 'one ticket a session by default: the context ends with the ticket');
+	assert.deepEqual(validate(c), []);
+	for (const good of [1, 3, 10]) {
+		c.scheduler.ticketsPerSession = good;
+		assert.deepEqual(validate(c), [], String(good));
+	}
+	for (const bad of [0, -1, 11, 2.5, '2', null]) {
+		c.scheduler.ticketsPerSession = bad;
+		assert.deepEqual(validate(c), ['scheduler.ticketsPerSession must be a whole number of tickets from 1 to 10'], String(bad));
+	}
 });

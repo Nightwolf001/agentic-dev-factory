@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
+import { NOT_MINE } from '../scripts/sources/notion.mjs';
+import { statusBody } from '../scripts/status-lib.mjs';
 import { run } from '../scripts/tasks.mjs';
 
 const SCRIPT = new URL('../scripts/tasks.mjs', import.meta.url).pathname;
@@ -145,7 +147,7 @@ test('github: link is one comment that points at the branch and the PR; nothing 
 	assert.equal(calls.length, 1);
 });
 
-test('link is a tracker write: refused to factory agents, and Jira or Notion send the caller to their MCP server', () => {
+test('link is a tracker write: refused to factory agents, and Jira sends the caller to its MCP server', () => {
 	const jira = repo({ tasks: { source: 'jira' }, sources: { jira: { site: 's', cloudId: 'c', projects: ['APP'] } } });
 	const r = jira.cli('link', 'APP-1', '--pr', 'https://x/pull/1');
 	assert.equal(r.status, 4);
@@ -292,8 +294,9 @@ test('comments reads the activity of a task through the CLI, and a source withou
 	cli('comment', 'TASK-1', '--file', file('c.txt', 'first'));
 	const c = JSON.parse(cli('comments', 'TASK-1').stdout);
 	assert.equal(c.at(-1).body, 'first');
-	const cfg = merge(load(), { tasks: { source: 'notion' } });
-	await assert.rejects(run(['comments', 'N-1'], { cfg, source: {} }), /through its MCP server/);
+	// jira is the one source left whose writes go through an MCP server, so it is the one that sends the caller there
+	const cfg = merge(load(), { tasks: { source: 'jira' } });
+	await assert.rejects(run(['comments', 'APP-1'], { cfg, source: {} }), /through its MCP server/);
 });
 
 test('an error carrying a system code such as ENOENT exits 1 instead of crashing the exit', () => {
@@ -387,22 +390,21 @@ test('tasks comments works for notion with a token and exits 21 without one', as
 				results: [{ id: 'c1', created_time: '2026-10-15T10:00:00Z', created_by: { id: 'u-a' }, rich_text: [{ plain_text: 'hi' }] }],
 				has_more: false,
 			});
+		if (u.pathname === '/v1/databases/db1') return respond({ properties: { Status: { type: 'status' } } });
+		if (u.pathname === '/v1/pages/p3') return respond(page);
 		throw new Error(url);
 	};
 	const env = { NOTION_TOKEN: 's' };
 	assert.deepEqual(await run(['comments', 'TASK-3'], { cfg, env, fetchImpl }), [
-		{ id: 'c1', author: 'u-a', created: '2026-10-15T10:00:00Z', body: 'hi' },
+		{ id: 'c1', editId: 'c1', author: 'u-a', created: '2026-10-15T10:00:00Z', body: 'hi' },
 	]);
 	assert.deepEqual(await run(['people', 'TASK-3'], { cfg, env, fetchImpl }), {
 		assignee: { id: 'u-a', name: 'Ann' },
 		reporter: { id: 'u-c', name: null },
 	});
 	await assert.rejects(run(['comments', 'TASK-3'], { cfg, env: {}, fetchImpl }), (e) => e.code === 21 && /no Notion token/.test(e.message));
-	await assert.rejects(
-		run(['set-state', 'TASK-3', 'done'], { cfg, env, fetchImpl }),
-		(e) => e.code === 4,
-		'a write still goes through the MCP server',
-	);
+	// a write is the adapter's own now: it patches the page instead of sending the caller to an MCP server
+	assert.deepEqual(await run(['set-state', 'TASK-3', 'done'], { cfg, env, fetchImpl }), { ok: true });
 	// and from the command line, without a token
 	const r = repo({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'd' } } });
 	const out = spawnSync('node', [SCRIPT, 'comments', 'TASK-3'], {
@@ -484,4 +486,90 @@ test('tasks.mjs never adds the secure-version approval label: label --add and cr
 	const r = cli('create', '--title', 'Bump', '--file', body, '--labels', 'dev-factory,secure-version-approved');
 	assert.equal(r.status, 3, r.stderr);
 	assert.match(r.stderr, /only a person adds it/);
+});
+
+// ---- notion writes are the adapter's, so a pass needs no Notion MCP server ----
+
+const notionWriteCfg = () => merge(load(), { tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1' } } });
+
+// The status comment of run 17 as the factory itself writes it, so the test exercises the real parse-and-merge path.
+const priorStatus = () => ({
+	id: 'c1',
+	editId: 'c1',
+	author: 'u-bot',
+	created: '2026-10-15T10:00:00Z',
+	body: statusBody({ key: 'TASK-1', runId: '17', phases: [{ text: 'claim started head=abc1234' }] }),
+});
+
+// A source that answers the few calls `status` makes, recording what it was asked to do.
+const statusSource = ({ comments = [], self = 'u-bot', editFails = null } = {}) => {
+	const did = [];
+	return {
+		did,
+		name: 'notion',
+		async self() {
+			return self;
+		},
+		async comments() {
+			return comments;
+		},
+		async comment(key, text) {
+			did.push({ what: 'comment', text });
+			return { id: 'made-1' };
+		},
+		async editComment(key, editId, text) {
+			did.push({ what: 'edit', editId, text });
+			if (editFails) throw Object.assign(new Error('not mine'), { code: editFails });
+		},
+	};
+};
+
+test('notion: a phase edits the run status comment the integration itself wrote', async () => {
+	const src = statusSource({ comments: [priorStatus()] });
+	const out = await run(['status', 'TASK-1', '--run', '17', '--phase', 'build done head=abc1234'], { cfg: notionWriteCfg(), source: src });
+	assert.equal(out.action, 'edit');
+	assert.deepEqual(
+		src.did.map((d) => d.what),
+		['edit'],
+		'one comment per run, not one per phase',
+	);
+	assert.match(src.did[0].text, /build done/);
+	assert.match(src.did[0].text, /claim started/, 'the phases already recorded stay');
+});
+
+test('notion: a status comment the integration cannot edit is replaced by a new one, so the phase is never lost', async () => {
+	const src = statusSource({ comments: [priorStatus()], editFails: NOT_MINE });
+	const out = await run(['status', 'TASK-1', '--run', '17', '--phase', 'build done head=abc1234'], { cfg: notionWriteCfg(), source: src });
+	assert.equal(out.action, 'create');
+	assert.deepEqual(
+		src.did.map((d) => d.what),
+		['edit', 'comment'],
+		'it tries the edit, then writes instead of failing the phase',
+	);
+	assert.match(src.did[1].text, /build done/);
+});
+
+test('notion: a write other than a comment is the adapter’s now, not the MCP server’s', () => {
+	const r = repo({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'd' } } });
+	const out = r.cli('link', 'TASK-1', '--pr', 'https://x/pull/1');
+	assert.notEqual(out.status, 4, out.stderr);
+	assert.doesNotMatch(out.stderr, /MCP server/);
+});
+
+test('link reports back what it could not write, so the run can say where those facts went instead', async () => {
+	const did = [];
+	const src = {
+		name: 'notion',
+		async link(key, fields) {
+			did.push(fields);
+			return { key, written: ['Branch'], skipped: ['Evidence', 'Pull request'] };
+		},
+	};
+	const out = await run(['link', 'TASK-1', '--branch', 'https://example.test/tree/x', '--evidence', 'a.png'], {
+		cfg: notionWriteCfg(),
+		source: src,
+	});
+	assert.deepEqual(out.skipped, ['Evidence', 'Pull request'], 'the caller is told, as skills/task-source/notion.md says it is');
+	assert.deepEqual(out.written, ['Branch']);
+	assert.deepEqual(did[0].evidence, ['a.png']);
 });

@@ -9,8 +9,8 @@ import { normaliseRef, parseBlockedBy, stateOf } from '../scripts/sources/common
 import { githubSource } from '../scripts/sources/github.mjs';
 import { jiraSource, jql, normalise as jiraNormalise } from '../scripts/sources/jira.mjs';
 import { localSource } from '../scripts/sources/local.mjs';
-import { notionSource } from '../scripts/sources/notion.mjs';
-import { makeSource, missingCredentials } from '../scripts/sources/index.mjs';
+import { NOT_MINE, notionSource } from '../scripts/sources/notion.mjs';
+import { SCRIPTED, makeSource, missingCredentials } from '../scripts/sources/index.mjs';
 
 const cfgFor = (over) => merge(load(), over);
 
@@ -318,15 +318,77 @@ test('notion: without a project the query has no Project clause, so a database w
 });
 
 // a fake Notion API for one database: the pages it holds, each page's comments in pages of `per`, and a status per path to fail
-function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {} } = {}) {
+const NOTION_SCHEMA = { Name: { type: 'title' }, Status: { type: 'status' }, Tags: { type: 'multi_select' }, ID: { type: 'unique_id' } };
+
+function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {}, schema = NOTION_SCHEMA, blocks = {} } = {}) {
 	const calls = [];
+	let made = 100;
+	let wrote = 0;
+	let uploaded = 0;
 	const fetchImpl = async (url, init = {}) => {
 		const u = new URL(url);
-		const body = init.body ? JSON.parse(init.body) : undefined;
-		calls.push({ method: init.method, path: u.pathname, search: u.search, body });
-		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j });
+		// a file upload sends FormData, not JSON
+		const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+		calls.push({ method: init.method, path: u.pathname, search: u.search, body, form: init.body instanceof FormData ? init.body : undefined });
+		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j, text: async () => JSON.stringify(j) });
+		if (init.method === 'POST' && u.pathname === '/v1/file_uploads') {
+			const id = `${'a'.repeat(31)}${++uploaded}`;
+			return respond({ id, upload_url: `https://api.notion.com/v1/file_uploads/${id}/send` });
+		}
+		if (/^\/v1\/file_uploads\/[^/]+\/send$/.test(u.pathname)) {
+			const id = u.pathname.split('/')[3];
+			return fail.send ? respond({ message: 'too big' }, fail.send) : respond({ id, status: 'uploaded' });
+		}
+		// a failure is keyed by the path, or by "METHOD path" when only one method of it must fail
+		if (fail[`${init.method} ${u.pathname}`]) return respond({}, fail[`${init.method} ${u.pathname}`]);
 		if (fail[u.pathname]) return respond({}, fail[u.pathname]);
-		if (u.pathname === '/v1/databases/db1') return respond({ properties: { Status: { type: 'status' } } });
+		if (u.pathname === '/v1/databases/db1') return respond({ properties: schema });
+		if (init.method === 'POST' && u.pathname === '/v1/comments') {
+			const made = {
+				id: `made-${++wrote}`,
+				created_time: '2026-10-15T13:00:00.000Z',
+				created_by: { id: 'u-bot' },
+				rich_text: body?.rich_text ?? [],
+			};
+			(comments[body?.parent?.page_id ?? body?.discussion_id] ??= []).push(made);
+			return respond(made);
+		}
+		if (init.method === 'PATCH' && /^\/v1\/comments\/[^/]+$/.test(u.pathname)) {
+			const id = u.pathname.split('/').pop();
+			for (const list of Object.values(comments)) {
+				const found = list.find((c) => c.id === id);
+				if (found) {
+					found.rich_text = body?.rich_text ?? [];
+					return respond(found);
+				}
+			}
+			return respond({}, 404);
+		}
+		if (init.method === 'POST' && u.pathname === '/v1/pages') {
+			const n = ++made;
+			const page = {
+				id: `new-p${n}`,
+				last_edited_time: '2026-10-15T10:00:00Z',
+				created_by: { object: 'user', id: 'u-bot' },
+				properties: { ...(body?.properties ?? {}), ID: { unique_id: { prefix: 'TASK', number: n } } },
+			};
+			pages.push(page);
+			return respond(page);
+		}
+		if (init.method === 'PATCH' && /^\/v1\/pages\/[^/]+$/.test(u.pathname)) {
+			const page = pages.find((p) => p.id === u.pathname.split('/').pop());
+			if (!page) return respond({}, 404);
+			Object.assign(page.properties, body?.properties ?? {});
+			return respond(page);
+		}
+		if (/^\/v1\/pages\/[^/]+$/.test(u.pathname)) {
+			const page = pages.find((p) => p.id === u.pathname.split('/').pop());
+			return page ? respond(page) : respond({}, 404);
+		}
+		if (/^\/v1\/blocks\/[^/]+\/children$/.test(u.pathname)) {
+			const id = u.pathname.split('/')[3];
+			return respond({ results: blocks[id] ?? [], has_more: false, next_cursor: null });
+		}
 		if (u.pathname === '/v1/databases/db1/query') {
 			const n = body?.filter?.unique_id?.equals;
 			return respond({ results: n === undefined ? pages : pages.filter((p) => p.properties.ID.unique_id.number === n) });
@@ -379,9 +441,9 @@ test('notion comments are read oldest first across pages', async () => {
 	const src = notionSource(notionCfg(), { env: { NOTION_TOKEN: 's' }, fetchImpl });
 	const got = await src.comments('TASK-7');
 	assert.deepEqual(got, [
-		{ id: 'c1', author: 'u-bot', created: '2026-10-15T10:00:00.000Z', body: '[dev-factory] phase: claim started' },
-		{ id: 'c2', author: 'u-person', created: '2026-10-15T11:00:00.000Z', body: 'Which format?' },
-		{ id: 'c3', author: 'u-person', created: '2026-10-15T12:00:00.000Z', body: 'Use CSV' },
+		{ id: 'c1', editId: 'c1', author: 'u-bot', created: '2026-10-15T10:00:00.000Z', body: '[dev-factory] phase: claim started' },
+		{ id: 'c2', editId: 'c2', author: 'u-person', created: '2026-10-15T11:00:00.000Z', body: 'Which format?' },
+		{ id: 'c3', editId: 'c3', author: 'u-person', created: '2026-10-15T12:00:00.000Z', body: 'Use CSV' },
 	]);
 	const query = calls.find((c) => c.path === '/v1/databases/db1/query');
 	assert.deepEqual(query.body.filter, { property: 'ID', unique_id: { equals: 7 } });
@@ -734,4 +796,296 @@ test('github self is the login gh is signed in as, read once', async () => {
 	assert.equal(await src.self(), 'factory-bot');
 	assert.equal(await src.self(), 'factory-bot');
 	assert.deepEqual(calls, [['api', 'user', '--jq', '.login']]);
+});
+
+// ---- notion writes (the adapter does them, so a pass needs no Notion MCP server) ----
+
+const notionSrc = (api, over = {}) =>
+	notionSource(cfgFor({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1', ...over } } }), {
+		env: { NOTION_TOKEN: 's' },
+		fetchImpl: api.fetchImpl,
+	});
+const patchOf = (api, id) => api.calls.find((c) => c.method === 'PATCH' && c.path === `/v1/pages/${id}`);
+
+test('notion: setState patches the status by the name the states map gives', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	assert.deepEqual(await notionSrc(api).setState('TASK-1', 'inProgress'), { key: 'TASK-1', state: 'inProgress' });
+	assert.deepEqual(patchOf(api, 'p1').body.properties, { Status: { status: { name: 'In progress' } } });
+});
+
+test('notion: setState on a select-typed status property sends select, not status', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Status: { type: 'select' } } });
+	await notionSrc(api).setState('TASK-1', 'inReview');
+	assert.deepEqual(patchOf(api, 'p1').body.properties, { Status: { select: { name: 'In review' } } });
+});
+
+test('notion: a status the database refuses leaves the page as it was and says which name it refused', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { '/v1/pages/p1': 400 } });
+	await assert.rejects(() => notionSrc(api).setState('TASK-1', 'reviewed'), /Reviewed/, 'the message names the status, not just a 400');
+	assert.equal(notionPage('p1', 1).properties.Status.status.name, 'Ready', 'nothing was moved');
+});
+
+test('notion: addLabel keeps the labels the page already has, removeLabel keeps the rest', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const src = notionSrc(api);
+	assert.deepEqual(await src.addLabel('TASK-1', 'factory-blocked'), { key: 'TASK-1', labels: ['dev-factory', 'factory-blocked'] });
+	assert.deepEqual(patchOf(api, 'p1').body.properties.Tags.multi_select, [{ name: 'dev-factory' }, { name: 'factory-blocked' }]);
+	assert.deepEqual(await src.removeLabel('TASK-1', 'factory-blocked'), { key: 'TASK-1', labels: ['dev-factory'] });
+	assert.deepEqual(
+		await src.addLabel('TASK-1', 'dev-factory'),
+		{ key: 'TASK-1', labels: ['dev-factory'] },
+		'a label it already has is not added twice',
+	);
+});
+
+test('notion: link writes only the properties the database actually has', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		schema: { ...NOTION_SCHEMA, Branch: { type: 'url' }, 'Pull request': { type: 'url' } },
+	});
+	await notionSrc(api).link('TASK-1', { branch: 'task/TASK-1-x', pr: 'https://example.test/pull/7', qaVerdict: 'pass', evidence: ['a.png'] });
+	const props = patchOf(api, 'p1').body.properties;
+	assert.deepEqual(Object.keys(props).sort(), ['Branch', 'Pull request'], 'a property the database lacks is left out, not guessed');
+	assert.equal(props['Pull request'].url, 'https://example.test/pull/7');
+});
+
+test('notion: link with nothing the database can hold makes no call at all', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	await notionSrc(api).link('TASK-1', { qaVerdict: 'pass' });
+	assert.equal(patchOf(api, 'p1'), undefined);
+});
+
+test('notion: create files the task in the database with the factory label and returns its key', async () => {
+	const api = notionApi({ pages: [], schema: { ...NOTION_SCHEMA, Type: { type: 'select' }, 'Blocked by': { type: 'relation' } } });
+	const made = await notionSrc(api).create({ title: 'Add the quote card', body: 'What to build\nand why', type: 'story' });
+	assert.equal(made.key, 'TASK-101');
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.deepEqual(post.body.parent, { database_id: 'db1' });
+	assert.deepEqual(post.body.properties.Name.title[0].text.content, 'Add the quote card');
+	assert.deepEqual(post.body.properties.Tags.multi_select, [{ name: 'dev-factory' }]);
+	assert.equal(post.body.properties.Type.select.name, 'story');
+	assert.equal(post.body.children.length, 2, 'the description goes in as blocks, one per line');
+});
+
+test('notion: create relates its blockers when the database has the relation, and names them in the body when it does not', async () => {
+	const withRel = notionApi({ pages: [notionPage('p9', 9)], schema: { ...NOTION_SCHEMA, 'Blocked by': { type: 'relation' } } });
+	await notionSrc(withRel).create({ title: 'B', body: 'x', blockedBy: ['TASK-9'] });
+	const post = withRel.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.deepEqual(post.body.properties['Blocked by'].relation, [{ id: 'p9' }]);
+
+	const without = notionApi({ pages: [notionPage('p9', 9)] });
+	await notionSrc(without).create({ title: 'B', body: 'x', blockedBy: ['TASK-9'] });
+	const plain = without.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.equal(plain.body.properties['Blocked by'], undefined);
+	assert.match(JSON.stringify(plain.body.children), /Blocked by: TASK-9/, 'a blocker is never silently dropped');
+});
+
+test('notion: get reads the page description, its labels and each blocker with whether it is done', async () => {
+	const api = notionApi({
+		pages: [notionPage('p2', 2, { 'Blocked by': { relation: [{ id: 'p9' }] } }), notionPage('p9', 9, { Status: { status: { name: 'Done' } } })],
+		blocks: {
+			p2: [
+				{ type: 'paragraph', paragraph: { rich_text: [{ plain_text: 'The couple accepts a quote.' }] } },
+				{ type: 'bulleted_list_item', bulleted_list_item: { rich_text: [{ plain_text: 'the card shows the total' }] } },
+				{ type: 'heading_2', heading_2: { rich_text: [{ plain_text: 'Acceptance criteria' }] } },
+			],
+		},
+		comments: { p2: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'Use the net total')] },
+	});
+	const got = await notionSrc(api).get('TASK-2');
+	assert.equal(got.key, 'TASK-2');
+	assert.equal(got.state, 'ready');
+	assert.deepEqual(got.labels, ['dev-factory']);
+	assert.deepEqual(got.blockedBy, [{ key: 'TASK-9', done: true }]);
+	assert.match(got.body, /The couple accepts a quote\./);
+	assert.match(got.body, /^- the card shows the total$/m, 'a list item is readable as a list item');
+	assert.match(got.body, /^## Acceptance criteria$/m, 'a heading keeps its level, so the criteria section is findable');
+	assert.deepEqual(got.comments, ['Use the net total']);
+});
+
+test('notion: init names the properties the database is missing and creates nothing', async () => {
+	const short = notionApi({ pages: [], schema: { Name: { type: 'title' }, ID: { type: 'unique_id' } } });
+	assert.deepEqual(await notionSrc(short).init(), { ok: false, missing: ['Status', 'Tags'] });
+	assert.equal(
+		short.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'),
+		false,
+		"a Notion database's schema is a person's to change",
+	);
+	const full = notionApi({ pages: [] });
+	assert.deepEqual(await notionSrc(full).init(), { ok: true, missing: [] });
+});
+
+// Attaching a screenshot needs Notion's file-upload flow, which the adapter does not do; the PR carries them. What it must not do
+// is drop them quietly, so the property it could not write is named back to the caller.
+test('notion: link names a files property it cannot write instead of dropping the evidence', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: ['/tmp/a.png', '/tmp/b.png'] });
+	assert.deepEqual(out.skipped, ['Evidence']);
+	assert.deepEqual(out.written, []);
+});
+
+// ---- notion comments (the last thing a pass needed the MCP server for) ----
+
+test('notion: self is the integration the factory writes as, so a person’s comment is never edited', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], users: { me: { id: 'u-bot', name: 'factory' } } });
+	assert.equal(await notionSrc(api).self(), 'u-bot');
+	const unreadable = notionApi({ pages: [notionPage('p1', 1)] });
+	assert.equal(await notionSrc(unreadable).self(), null, 'an integration that may not read users still works, it just never edits');
+});
+
+test('notion: comment posts to the page and returns the id of what it wrote', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const made = await notionSrc(api).comment('TASK-1', 'phase: build done');
+	assert.match(made.id, /^made-/);
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/comments');
+	assert.deepEqual(post.body.parent, { page_id: 'p1' });
+	assert.equal(post.body.rich_text.map((t) => t.text.content).join(''), 'phase: build done');
+});
+
+test('notion: a comment carries the id that rewrites it, and editComment rewrites that one', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		comments: { p1: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'phase: claim started', 'u-bot')] },
+		per: 10,
+	});
+	const src = notionSrc(api);
+	const [first] = await src.comments('TASK-1');
+	assert.equal(first.editId, 'c1', 'the status comment can be found again');
+	await src.editComment('TASK-1', 'c1', 'phase: build done');
+	const patch = api.calls.find((c) => c.method === 'PATCH' && c.path === '/v1/comments/c1');
+	assert.equal(patch.body.rich_text.map((t) => t.text.content).join(''), 'phase: build done');
+	assert.equal(patch.body.markdown, undefined, 'the endpoint takes rich_text or markdown, never both');
+});
+
+test('notion: a comment the integration did not write is not its to edit, and says so in the code the caller reads', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { 'PATCH /v1/comments/c1': 404 } });
+	await assert.rejects(
+		() => notionSrc(api).editComment('TASK-1', 'c1', 'x'),
+		// scripts/tasks.mjs status falls back to a new comment on this code alone: a message alone would lose the phase
+		(e) => e.code === NOT_MINE && /not mine to edit/i.test(e.message),
+	);
+});
+
+test('notion: a write refused for want of the insert-comment capability says which capability to grant', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { 'POST /v1/comments': 403 } });
+	await assert.rejects(() => notionSrc(api).comment('TASK-1', 'x'), /insert comment/i);
+	await assert.rejects(() => notionSrc(api).comment('TASK-1', 'x'), /integration/i, 'and where to grant it');
+});
+
+test('notion is a source the scripts drive: its writes need no MCP server', () => {
+	assert.ok(SCRIPTED.includes('notion'));
+	assert.ok(!SCRIPTED.includes('jira'), 'jira still writes through its own server');
+});
+
+// The QA screenshots go on the task's Evidence property, which is what the gallery view in a Notion database shows. The upload is
+// two calls plus a page update, and scripts/notion-upload-lib.mjs is the guard on which file and which URL may be touched.
+const evidenceFile = (key, run, name) => {
+	const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-ev-')), '.dev-factory', 'evidence', key, `run-${run}`);
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, name);
+	// the smallest real PNG, so the guard's own checks run on a true image
+	fs.writeFileSync(
+		file,
+		Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'),
+	);
+	return file;
+};
+
+test('notion: link uploads each screenshot and adds it to the Evidence files property', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: [evidenceFile('TASK-1', 3, 'quote.png'), evidenceFile('TASK-1', 3, 'card.png')] });
+	assert.deepEqual(out.skipped, [], 'nothing was dropped');
+	assert.deepEqual(out.written, ['Evidence']);
+	assert.equal(api.calls.filter((c) => c.method === 'POST' && c.path === '/v1/file_uploads').length, 2, 'one upload per screenshot');
+	assert.equal(api.calls.filter((c) => c.form).length, 2, 'and each file is actually sent');
+	const files = patchOf(api, 'p1').body.properties.Evidence.files;
+	assert.deepEqual(
+		files.map((f) => f.type),
+		['file_upload', 'file_upload'],
+	);
+	assert.match(files[0].file_upload.id, /^a+1$/);
+});
+
+test('notion: link keeps the evidence already on the page and reports a screenshot it could not send', async () => {
+	const page = notionPage('p1', 1, { Evidence: { files: [{ type: 'file_upload', file_upload: { id: 'old-1' } }] } });
+	const api = notionApi({ pages: [page], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } }, fail: { send: 400 } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: [evidenceFile('TASK-1', 3, 'quote.png')] });
+	assert.deepEqual(out.skipped, ['Evidence'], 'the caller is told, so the comment can say the PR carries them');
+	assert.equal(api.calls.filter((c) => c.form).length, 1, 'the send was attempted and refused, not skipped');
+	assert.equal(patchOf(api, 'p1'), undefined, 'and the files already there are left alone');
+});
+
+test('notion: link refuses a file outside the run’s evidence folder', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const stray = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-ev-')), 'secret.png');
+	fs.writeFileSync(stray, 'x');
+	const out = await notionSrc(api).link('TASK-1', { evidence: [stray] });
+	assert.deepEqual(out.skipped, ['Evidence']);
+	assert.equal(
+		api.calls.some((c) => c.form),
+		false,
+		'nothing was sent',
+	);
+	assert.equal(
+		api.calls.some((c) => c.path === '/v1/file_uploads'),
+		true,
+		'the upload was asked for; the guard stopped the file itself',
+	);
+});
+
+// A run's status comment carries every phase of the run, and its Summary, Coverage and Evidence sections: scripts/status-lib.mjs
+// keeps it within 30,000 characters. Notion's 2,000-character limit is per rich_text element, not per comment, so a long body is
+// sent as several elements. Cutting it instead would drop the `[dev-factory] phase:` marker off the end, and parseStatus reads
+// only the last line: the run would lose its phase history, and with it its resume position.
+test('notion: a comment longer than one rich_text element is sent whole, in several elements', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const body = `${'x'.repeat(9000)}\n[dev-factory] phase: ship done run=17 head=abc1234`;
+	await notionSrc(api).comment('TASK-1', body);
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/comments');
+	assert.equal(post.body.rich_text.map((t) => t.text.content).join(''), body, 'nothing is lost');
+	assert.ok(post.body.rich_text.length > 1, `one element holds 2000 characters; this needs several, got ${post.body.rich_text.length}`);
+	for (const t of post.body.rich_text) assert.ok(t.text.content.length <= 2000, 'no element is over the limit');
+	assert.match(
+		post.body.rich_text.at(-1).text.content,
+		/\[dev-factory\] phase: ship done run=17 head=abc1234$/,
+		'the marker is the last thing in it',
+	);
+});
+
+test('notion: editComment rewrites a long body whole as well', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		comments: { p1: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'phase: claim started', 'u-bot')] },
+	});
+	const body = `${'y'.repeat(5000)}\n[dev-factory] phase: build done run=17 head=abc1234`;
+	await notionSrc(api).editComment('TASK-1', 'c1', body);
+	const patch = api.calls.find((c) => c.method === 'PATCH' && c.path === '/v1/comments/c1');
+	assert.equal(patch.body.rich_text.map((t) => t.text.content).join(''), body);
+});
+
+// Notion takes at most 100 blocks in the request that creates a page, so a longer description needs the rest appended.
+test('notion: a description longer than one request is appended rather than cut', async () => {
+	const api = notionApi({ pages: [], schema: NOTION_SCHEMA });
+	const lines = Array.from({ length: 130 }, (_, i) => `line ${i + 1}`);
+	await notionSrc(api).create({ title: 'Long', body: lines.join('\n') });
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.equal(post.body.children.length, 100, 'the first request takes what it may');
+	const appended = api.calls.filter((c) => c.method === 'PATCH' && /\/v1\/blocks\/.*\/children$/.test(c.path));
+	assert.equal(appended.length, 1, 'and the rest follows');
+	const all = [...post.body.children, ...appended.flatMap((c) => c.body.children)];
+	assert.equal(all.length, 130);
+	assert.equal(
+		all
+			.at(-1)
+			.paragraph.rich_text.map((t) => t.text.content)
+			.join(''),
+		'line 130',
+	);
+});
+
+test('notion: link names a property the database does not have, instead of dropping the fact', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Branch: { type: 'url' } } });
+	const out = await notionSrc(api).link('TASK-1', { branch: 'https://example.test/tree/x', pr: 'https://example.test/pull/7' });
+	assert.deepEqual(out.written, ['Branch']);
+	assert.deepEqual(out.skipped, ['Pull request'], 'the database has no such property: the PR link has to go in the comment');
 });

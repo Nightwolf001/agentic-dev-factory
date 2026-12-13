@@ -1,8 +1,9 @@
 // One JSON line per ticket pass in ~/.dev-factory/runs/runs.jsonl, the input of /dev-factory:improve.
 //   run-record.mjs ticket --worktree W [--env E] [--cost USD] [--duration S] [--outcome O]
-//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O] [--in-flight N] [--stream F]
-//       (--stream: the pass's stream-json; the record then says which skills it loaded, which MCP servers it called and which
-//       expected skills a build ran without)
+//   run-record.mjs pass --result-file F --started ISO [--exit N] [--usage-start JSON] [--usage-end JSON] [--outcome O] [--in-flight N]
+//       [--stream F ...] [--cost-usd USD] [--turns N] [--sessions N]
+//       (--stream: a pass's stream-json, once per session it ran; the record then says which skills it loaded, which MCP servers it
+//       called and which expected skills a build ran without. --cost-usd, --turns and --sessions are the pass's totals over them)
 //       (session cost from the claude result JSON; the usage snapshots are what `usage.mjs read` prints, taken at the start and the end of the pass)
 //   run-record.mjs learnings --worktree W --key K       index the ticket's short learnings for later builds
 //   run-record.mjs preload --text-file F                the few learnings that match the paths a ticket mentions
@@ -233,7 +234,21 @@ export function skippedMethods(use) {
 // `inFlight` is how many tasks had an agent running when the pass ended (liveTaskCount), left out when that is not known.
 export function passRecord(
 	res,
-	{ started = null, exit = 0, now = new Date(), usageStart = null, usageEnd = null, outcome = null, inFlight = null, use = null } = {},
+	{
+		started = null,
+		exit = 0,
+		now = new Date(),
+		usageStart = null,
+		usageEnd = null,
+		outcome = null,
+		inFlight = null,
+		use = null,
+		// a pass runs one session or several (scripts/tick.sh): what it cost and how many turns it took are the totals over them,
+		// and `sessions` says how many there were. Without them the newest session's own result stands, as it did when there was one.
+		costUsd = null,
+		turns = null,
+		sessions = null,
+	} = {},
 ) {
 	const t0 = Date.parse(started ?? '');
 	return {
@@ -241,11 +256,12 @@ export function passRecord(
 		at: now.toISOString(),
 		startedAt: started,
 		exit: Number(exit ?? 0),
-		costUsd: res.total_cost_usd ?? null,
+		costUsd: Number.isFinite(Number(costUsd)) && costUsd !== null ? Number(costUsd) : res.total_cost_usd ?? null,
 		durationMs: res.duration_ms ?? null,
 		wallMs: Number.isFinite(t0) ? Math.max(0, now.getTime() - t0) : null,
 		subtype: res.subtype ?? null,
-		turns: res.num_turns ?? null,
+		turns: Number.isFinite(Number(turns)) && turns !== null ? Number(turns) : res.num_turns ?? null,
+		...(Number.isInteger(Number(sessions)) && Number(sessions) > 0 ? { sessions: Number(sessions) } : {}),
 		result:
 			String(res.result ?? '')
 				.split('\n')
@@ -361,18 +377,33 @@ export function clusters(records, min = 2) {
 }
 
 // What the pass's stream shows it used, or null when there is no stream to read (the record then leaves the fields out).
-function streamUse(file) {
-	if (!file) return null;
-	try {
-		return methodUse(fs.readFileSync(file, 'utf8').split('\n'));
-	} catch {
-		return null;
+// The method report over every stream of the pass: a pass is a sequence of sessions, each with its own.
+function streamUse(files) {
+	const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+	if (!list.length) return null;
+	const lines = [];
+	for (const f of list) {
+		try {
+			lines.push(...fs.readFileSync(f, 'utf8').split('\n'));
+		} catch {
+			// a stream that cannot be read leaves the others readable
+		}
 	}
+	return lines.length ? methodUse(lines) : null;
 }
 
 function parseArgs(argv) {
 	const out = { _: [] };
-	for (let i = 0; i < argv.length; i++) argv[i].startsWith('--') ? (out[argv[i].slice(2)] = argv[++i]) : out._.push(argv[i]);
+	for (let i = 0; i < argv.length; i++) {
+		if (!argv[i].startsWith('--')) {
+			out._.push(argv[i]);
+			continue;
+		}
+		const name = argv[i].slice(1 + 1);
+		const value = argv[++i];
+		// a flag given more than once keeps every value (--stream, one per session of a pass)
+		out[name] = name in out ? [].concat(out[name], value) : value;
+	}
 	return out;
 }
 
@@ -412,6 +443,9 @@ if (isMain(import.meta.url)) {
 						outcome: a.outcome,
 						inFlight: a['in-flight'] !== undefined ? Number(a['in-flight']) : liveTaskCount(),
 						use: streamUse(a.stream),
+						costUsd: a['cost-usd'] ?? null,
+						turns: a.turns ?? null,
+						sessions: a.sessions ?? null,
 					}),
 				),
 			),

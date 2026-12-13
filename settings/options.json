@@ -1297,6 +1297,13 @@
 			"scopeHint": "project",
 			"env": "DF_SCHEDULER_INTERVAL_MINUTES"
 		},
+		"scheduler.ticketsPerSession": {
+			"group": "Runtime",
+			"title": "Tickets one session claims",
+			"type": "number",
+			"scopeHint": "project",
+			"env": "DF_TICK_TICKETS"
+		},
 		"scheduler.wake": {
 			"group": "Runtime",
 			"title": "Wake the scheduled pass on GitHub events",

@@ -40,6 +40,7 @@ import { loadTrackerEnv } from './state-env.mjs';
 import { STATES } from './sources/common.mjs';
 import { SECTIONS, scrubSections, updateStatus } from './status-lib.mjs';
 import { SCRIPTED, makeSource, missingCredentials } from './sources/index.mjs';
+import { NOT_MINE } from './sources/notion.mjs';
 
 export const PHASE_PREFIX = '[dev-factory]';
 
@@ -169,8 +170,15 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			const self = typeof src.self === 'function' ? await src.self().catch(() => null) : null;
 			const next = updateStatus(await src.comments(key), { key, runId: a.run, phase: a.phase, sections, self });
 			if (next.action === 'edit' && typeof src.editComment === 'function') {
-				await src.editComment(key, next.id, next.body);
-				return { action: 'edit', id: next.id };
+				try {
+					await src.editComment(key, next.id, next.body);
+					return { action: 'edit', id: next.id };
+				} catch (e) {
+					// a comment the source may not rewrite (another author wrote it, or an older one the factory made through an
+					// MCP server) is no reason to lose the phase: the same body goes in as a new comment, which is what a source
+					// without editComment does anyway
+					if (e?.code !== NOT_MINE) throw e;
+				}
 			}
 			const made = await src.comment(key, next.body);
 			return { action: 'create', id: made?.id ?? null };
@@ -190,13 +198,15 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 							.filter(Boolean)
 					: [];
 			const branch = typeof a.branch === 'string' ? await branchUrl(a.branch, resolver) : undefined;
-			await src.link(a._[0], {
+			// the adapter says what it wrote and what it could not (a property the tracker lacks, a screenshot it refused): the caller
+			// needs both, or a fact the task was meant to carry goes missing without a word
+			const linked = await src.link(a._[0], {
 				branch,
 				pr: typeof a.pr === 'string' ? a.pr : undefined,
 				qaVerdict: typeof a['qa-verdict'] === 'string' ? a['qa-verdict'] : undefined,
 				evidence,
 			});
-			return { ok: true };
+			return { ok: true, ...(linked && typeof linked === 'object' ? linked : {}) };
 		}
 		case 'block': {
 			// a question waits for a person's answer (and carries the question label, so it is not counted as a failure and a reply

@@ -1731,7 +1731,7 @@ test('the CLI takes the fix budget from caps.maxQaFixAttempts', () => {
 			encoding: 'utf8',
 			env: { ...process.env, DF_STATE_DIR: `${root}-state` },
 		});
-	assert.equal(cli().status, 0, 'the default budget of five leaves room');
+	assert.equal(cli().status, 0, 'the shipped budget leaves room after one failed run');
 	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
 	fs.writeFileSync(path.join(root, '.devfactory/config.json'), JSON.stringify({ caps: { maxQaFixAttempts: 0 } }));
 	const refusedRun = cli();
@@ -1842,14 +1842,19 @@ test('a corrupt run file neither breaks start nor counts against the budget', ()
 
 test('a fix budget that is not a non-negative integer is not trusted: the shipped default is used and the person is told', async () => {
 	const { fixBudget } = await import('../bin/qa.mjs');
+	const SHIPPED_BUDGET = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8')).caps.maxQaFixAttempts;
 	for (const bad of [-1, 'five', 2.5, '3', undefined, null]) {
 		const notes = [];
 		assert.equal(
 			fixBudget(bad, (m) => notes.push(m)),
-			5,
+			SHIPPED_BUDGET,
 			String(bad),
 		);
-		assert.match(notes.join(''), /caps\.maxQaFixAttempts .* not a non-negative integer.*shipped default 5/, String(bad));
+		assert.match(
+			notes.join(''),
+			new RegExp(`caps\\.maxQaFixAttempts .* not a non-negative integer.*shipped default ${SHIPPED_BUDGET}`),
+			String(bad),
+		);
 	}
 	for (const good of [0, 3]) {
 		const notes = [];
@@ -1869,7 +1874,10 @@ test('a fix budget that is not a non-negative integer is not trusted: the shippe
 		env: { ...process.env, DF_STATE_DIR: `${root}-state` },
 	});
 	assert.equal(r.status, 0, r.stderr);
-	assert.match(r.stderr, /shipped default 5/);
+	assert.match(
+		r.stderr,
+		new RegExp(`shipped default ${JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8')).caps.maxQaFixAttempts}`),
+	);
 });
 
 test('the budget refusal tells the builder what to block with and the person how to grant more', () => {
@@ -2308,7 +2316,7 @@ test('a probe to a mapped name connects to the mapped address with the name as i
 });
 
 // ---- the peer step: stages and executed claims ----
-import { PEER_RUN_TIMEOUT_MS, reviewRun, reviewStage } from '../bin/qa.mjs';
+import { PEER_RUN_TIMEOUT_MS, carriedByScope, reviewRun, reviewStage } from '../bin/qa.mjs';
 
 const CLAIM = [{ severity: 'High', file: 'a.js', line: 1, note: 'the empty list is not handled; node --test a.test.mjs fails' }];
 function peerRepo(stage = 'find') {
@@ -3131,4 +3139,199 @@ test('a peer stage file or run log written past qa.mjs is not trusted by the rec
 	);
 	fs.writeFileSync(runs, JSON.stringify(log, null, 2) + '\n');
 	assert.equal(reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }).axis, 'peer');
+});
+
+// ---- an empty find closes the peer axis ----
+// The verify stage runs each claim's command and the recheck stage confirms them. With no claims there is nothing for either to
+// do, yet both were dispatched in every round, each a fresh reviewer at about 42k tokens of context before it reads a line.
+
+test('a find stage with no claims records the peer axis as clean and says it closed it', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	const r = reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	assert.equal(r.closed, true);
+	const st = reviewStatus({ root, peer: PEER_ON });
+	assert.equal(st.axes.peer.blocking, 0);
+	assert.equal(st.clean, true, 'the review is finished without a verify or a recheck dispatch');
+	const saved = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`), 'utf8'));
+	assert.deepEqual(saved.findings, []);
+	assert.equal(saved.closedBy, 'find-empty', 'the record says no reviewer made it');
+	assert.equal(saved.by, null);
+	const spec = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-spec.json`), 'utf8'));
+	assert.equal(saved.diffHash, spec.diffHash, 'it judges the same change as the other records of this commit');
+	assert.equal(saved.round, spec.round, 'and belongs to the same round');
+});
+
+test('a find stage with claims does not close the axis: verify and recheck still run', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) }).closed, undefined);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, false);
+});
+
+test('a peer axis closed by an empty find does not stand once the code changes', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	fs.writeFileSync(path.join(root, 'a.js'), 'export const a = 2;\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'a fix round');
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null, 'the next round finds nothing to carry');
+});
+
+test('verify accepts a peer axis closed by an empty find, so the ticket can ship', () => {
+	const root = peerRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	assert.equal(reviewStatus({ root, head: h, peer: PEER_ON }).clean, true);
+	// the gate the ship phase runs: a record no reviewer wrote is refused unless it says why none did
+	assert.equal(verify({ root, head: h, run, requireReview: true, peer: PEER_ON }).ok, true);
+});
+
+test('a peer record with no reviewer and no reason is still refused: only an empty find closes the axis itself', () => {
+	const root = peerRepo();
+	const run = passedRun(root);
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	// the same record without the mark qa.mjs puts on it: a hand-written one, or one from an agent with no `by`
+	const file = path.join(root, '.dev-factory', 'review', `${h}-peer.json`);
+	const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+	delete record.closedBy;
+	fs.writeFileSync(file, JSON.stringify(record));
+	refused(() => verify({ root, head: h, run, requireReview: true, peer: PEER_ON }), /not recorded by a reviewer agent/);
+});
+
+// ---- a clean specialist step is carried across a fix round ----
+// Every fix round re-ran spec, standards and each triggered axis from scratch. A specialist axis is scoped to its own globs, so
+// when a fix touches none of them its answer cannot have changed; spec and standards have no such scope and always run again.
+
+// commits `files` on top of the repo as a fix round would, and answers the new head
+const fixRound = (root, files) => {
+	for (const [f, text] of Object.entries(files)) {
+		fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+		fs.writeFileSync(path.join(root, f), text);
+	}
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'a fix round');
+	return head(root);
+};
+const statusOf = (root) => reviewStatus({ root, specialistAxes: AXES_CFG, base: 'origin-develop' });
+
+test('a clean specialist step is carried over a fix that touched nothing in its scope', () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	for (const axis of ['spec', 'standards', 'infra']) reviewRecord({ root, axis, head: first, summary: SUMMARY, findings: '[]' });
+	fixRound(root, { 'src/a.js': 'export const a = 2;\n' });
+	const st = statusOf(root);
+	assert.equal(st.axes.infra.blocking, 0);
+	assert.equal(st.axes.infra.carriedFrom, first, 'the reviewer of the round before answers for this commit too');
+	assert.equal(st.axes.spec, null, 'spec has no scope, so it runs again');
+	assert.equal(st.axes.standards, null, 'and so does standards');
+});
+
+test('a fix inside the axis globs makes its record stale, so the specialist runs again', () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	for (const axis of ['spec', 'standards', 'infra']) reviewRecord({ root, axis, head: first, summary: SUMMARY, findings: '[]' });
+	fixRound(root, { '.github/workflows/ci.yml': 'name: ci\non: [push]\n' });
+	assert.equal(statusOf(root).axes.infra, null, 'the change is in its scope: its answer may have changed');
+});
+
+test('a carried specialist record still blocks when what it found was blocking', () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	reviewRecord({ root, axis: 'spec', head: first, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: first, summary: SUMMARY, findings: '[]' });
+	reviewRecord({
+		root,
+		axis: 'infra',
+		head: first,
+		summary: SUMMARY,
+		findings: '[{"severity":"High","file":".github/workflows/ci.yml","line":1,"note":"a secret is printed in the workflow log"}]',
+	});
+	fixRound(root, { 'src/a.js': 'export const a = 2;\n' });
+	const st = statusOf(root);
+	assert.equal(st.axes.infra.blocking, 1, 'a finding is not settled by a fix somewhere else');
+	assert.equal(st.clean, false);
+});
+
+test('a record is carried by scope only when its commit is an ancestor and the axis has a scope at all', () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	const record = { head: first };
+	const next = fixRound(root, { 'src/a.js': 'export const a = 2;\n' });
+	assert.equal(carriedByScope(root, record, next, 'origin-develop', ['.github/workflows/**']), true);
+	// a commit this head does not descend from: there is no fix to compare, so nothing is carried
+	assert.equal(carriedByScope(root, { head: 'f'.repeat(40) }, next, 'origin-develop', ['.github/workflows/**']), false);
+	// an axis with no globs has no scope to reason about (spec, standards and peer come through here)
+	assert.equal(carriedByScope(root, record, next, 'origin-develop', []), false);
+	assert.equal(carriedByScope(root, record, next, 'origin-develop', null), false);
+	// and a record of this very commit is not a carry
+	assert.equal(carriedByScope(root, { head: next }, next, 'origin-develop', ['.github/workflows/**']), false);
+});
+
+// ---- the QA fix budget ----
+// Every attempt re-walks the cases in a context that already holds the work, so the budget is the one cap that bounds that cost.
+
+test('the shipped QA fix budget is three attempts', async () => {
+	const { fixBudget } = await import('../bin/qa.mjs');
+	const shipped = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8'));
+	assert.equal(shipped.caps.maxQaFixAttempts, 3);
+	// and the value fixBudget falls back to is the shipped one, never a number of its own
+	assert.equal(
+		fixBudget(undefined, () => {}),
+		shipped.caps.maxQaFixAttempts,
+	);
+});
+
+test('a ticket already past a lowered budget is refused by start with the spent-budget reason', () => {
+	const root = makeRepo();
+	// four failed runs recorded while the budget was five. The assertions differ in words, not only in digits: the repeat rule
+	// fingerprints an assertion with numbers and quoting taken out, so "screen 1" and "screen 2" are the same failure to it.
+	const ways = ['the quote total is wrong', 'the accept button does nothing', 'the banner never appears', 'the date reads as yesterday'];
+	for (const way of ways) failedRun(root, 'APP-1', 5, way);
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory/config.json'), JSON.stringify({ caps: { maxQaFixAttempts: 3 } }));
+	const r = spawnSync('node', [QA, 'start', '--worktree', root, '--key', 'APP-1', '--profile', 'web'], {
+		cwd: root,
+		encoding: 'utf8',
+		env: { ...process.env, DF_STATE_DIR: `${root}-state` },
+	});
+	assert.equal(r.status, 4, r.stderr);
+	assert.match(r.stderr, /QA fix budget spent/);
+	assert.match(r.stderr, /raising caps\.maxQaFixAttempts/, 'and how a person grants more');
+});
+
+test('a specialist step carried across a fix round still lets the peer step record: every reader uses the same scope', async () => {
+	const root = withDiff(['.github/workflows/ci.yml']);
+	const first = head(root);
+	const axes = { specialistAxes: AXES_CFG, base: 'origin-develop' };
+	for (const axis of ['spec', 'standards', 'infra'])
+		reviewRecord({ root, ...axes, axis, head: first, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	const next = fixRound(root, { 'src/a.js': 'export const a = 2;\n' });
+	for (const axis of ['spec', 'standards']) reviewRecord({ root, ...axes, axis, head: next, summary: SUMMARY, findings: '[]', by: 'reviewer' });
+	// reviewStatus carries the infra record, so the scheduler dispatches no infra reviewer for this commit
+	assert.equal(reviewStatus({ root, ...axes }).axes.infra.carriedFrom, first);
+	// the peer step must see the same thing, or the axis the scheduler asks it to record can never be recorded
+	peerStage(root, 'find');
+	reviewStage({ root, stage: 'find', head: next, findings: JSON.stringify(CLAIM) });
+	peerStage(root, 'verify');
+	await reviewRun({ root, head: next, argv: ['ls', 'no-such-file'] });
+	reviewStage({ root, stage: 'verify', head: next, findings: '[]' });
+	peerStage(root, 'recheck');
+	const r = reviewRecord({ root, ...axes, axis: 'peer', head: next, summary: PEER_SUMMARY, findings: '[]', by: 'reviewer', stage: 'recheck' });
+	assert.equal(r.axis, 'peer');
+	assert.equal(reviewStatus({ root, ...axes, peer: PEER_ON }).clean, true);
 });

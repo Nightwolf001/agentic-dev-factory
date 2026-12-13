@@ -117,6 +117,9 @@ export function build({
 	ls = layers({ from: root, env }),
 } = {}) {
 	const out = JSON.parse(JSON.stringify(base));
+	// Fast mode draws from credits even while the plan still has usage left, and an unattended pass must never spend them. The person's
+	// own ~/.claude/settings.json is still a layer under this file, so a key left out here is their answer: it is stated, not assumed.
+	out.fastMode = false;
 	// the person's other plugins stay off in the pass (the pass settings outrank theirs); what the base file sets is kept as it is
 	const keep = get('plugins.keepInPasses', { config: cfg }) ?? [];
 	for (const id of strayPlugins({ files: settingsFiles, keep: Array.isArray(keep) ? keep : [] }))

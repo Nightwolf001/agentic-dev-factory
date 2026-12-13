@@ -11,6 +11,7 @@
 //   dev-factory config get|validate|...    read the layered configuration; write-from-env fills .devfactory/ from DF_PROJECT_*
 //   dev-factory usage read|gate|report     the subscription usage the factory schedules by (refresh reads it from claude)
 //   dev-factory scheduler on|off|status    switch the scheduled passes of this repository on or off
+//   dev-factory status [--json]            the whole status report: usage, frontier, tasks in flight, PRs, environments, last pass
 //   dev-factory tick | improve             run one scheduled pass now
 //   dev-factory wake touch|filter          wake the scheduled pass early on an event (scheduler.wake)
 //   dev-factory cloud init [--github-actions]  set the repository up for Claude Code on the web or GitHub Actions
@@ -46,6 +47,7 @@ export const COMMANDS = {
 	tick: ['bash', 'scripts/tick.sh'],
 	improve: ['bash', 'scripts/improve.sh'],
 	scheduler: ['bash', 'scripts/scheduler.sh'],
+	status: ['node', 'scripts/status-report.mjs'],
 	usage: ['node', 'scripts/usage.mjs'],
 	cloud: ['node', 'scripts/cloud.mjs'],
 	target: ['node', 'scripts/factory-target.mjs'],

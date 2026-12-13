@@ -4,6 +4,10 @@
 import { createHash } from 'node:crypto';
 
 export const STATES = ['ready', 'inProgress', 'inReview', 'reviewed', 'done'];
+
+// Sources whose reads and writes the scripts both do themselves, without an MCP session. It lives here, beside the shapes every
+// adapter shares, so a caller can ask the question without loading the adapters (scripts/mcp-scope.mjs does).
+export const SCRIPTED = ['local', 'github', 'notion'];
 export const KEY_RE = /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/;
 
 export const asList = (v) => (Array.isArray(v) ? v : v == null ? [] : [v]);

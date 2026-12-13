@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
 import { build, claudeSettingsFiles, strayPlugins } from '../scripts/factory-settings.mjs';
-import { allowRules, catalog, connectReport, disable, enable, recommend, status } from '../scripts/mcp.mjs';
+import { allowRules, catalog, connectReport, disable, enable, recommend, status, trackerIds } from '../scripts/mcp.mjs';
 import { evaluateMcp } from '../scripts/mcp-guard-lib.mjs';
 import { writeStub } from './stub.mjs';
 
@@ -49,7 +49,8 @@ test('the tracker server follows the chosen task source, and nothing else is rec
 	const none = { env: {}, dir: fs.mkdtempSync(path.join(os.tmpdir(), 'df-rec-')) };
 	const rec = (source) => recommend(merge(load(), { tasks: { source } }), catalog(), none);
 	assert.ok(rec('jira').includes('atlassian') && !rec('jira').includes('notion'));
-	assert.ok(rec('notion').includes('notion') && !rec('notion').includes('atlassian'));
+	// notion is driven by scripts/sources/notion.mjs, so its server is no longer part of the setup a task source needs
+	assert.ok(!rec('notion').includes('notion') && !rec('notion').includes('atlassian'));
 	for (const s of ['local', 'github']) assert.ok(!rec(s).includes('atlassian') && !rec(s).includes('notion'), s);
 	assert.ok(!rec('local').includes('sentry'), 'telemetry is never recommended unasked');
 });
@@ -824,17 +825,17 @@ test('writePassConfig is not strict when a wanted server is available only from 
 	assert.equal(again.strict, true);
 });
 
-test('writePassConfig keeps the tracker server of tasks.source that Claude has outside the settings', () => {
+test('writePassConfig keeps the tracker server of tasks.source that Claude has outside the settings, and needs none for a scripted source', () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-pass-'));
 	const file = path.join(dir, 'mcp.json');
 	const want = [{ id: 'playwright', scope: 'user', required: true }];
 	const managed = noManaged();
 	managed.mcp.user = ['playwright'];
 	const pass = (source, listing) => writePassConfig({ want, cat: catalog(), env: {}, file, listing, managed, source });
+	// notion is driven by scripts/sources/notion.mjs, so a connected Notion server is no longer dragged into the pass: the pass
+	// stays strict and loads neither its tools nor a login prompt
+	assert.equal(pass('notion', 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected').strict, true);
 	// a claude.ai connector, or the person's own user-scope entry, that no layer names
-	const notion = pass('notion', 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected');
-	assert.equal(notion.strict, false);
-	assert.match(notion.reason, /^notion is available only from outside the generated file/);
 	const jira = pass('jira', 'atlassian: https://mcp.atlassian.com/v1/mcp (HTTP) - ✔ Connected');
 	assert.equal(jira.strict, false);
 	assert.match(jira.reason, /^atlassian is available only/);
@@ -844,7 +845,8 @@ test('writePassConfig keeps the tracker server of tasks.source that Claude has o
 	assert.equal(pass('github', 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected').strict, true);
 	assert.equal(pass('notion', '').strict, true);
 	assert.equal(pass(undefined, 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected').strict, true);
-	// one the factory added itself is written to the file, so the strict pass keeps it
+	// one the factory added itself is written to the file only when a layer wants it: a tracker server the source no longer needs
+	// is left out even when the factory added it
 	const ours = noManaged();
 	ours.mcp.user = ['playwright', 'notion'];
 	const out = writePassConfig({
@@ -857,7 +859,7 @@ test('writePassConfig keeps the tracker server of tasks.source that Claude has o
 		source: 'notion',
 	});
 	assert.equal(out.strict, true);
-	assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers).sort(), ['notion', 'playwright']);
+	assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers).sort(), ['playwright']);
 });
 
 test("writePassConfig writes the catalog entry in place of the person's own command servers, copying nothing of theirs, so the pass is strict", () => {
@@ -932,15 +934,10 @@ test('the doctor warns when tasks.source needs a tracker server that is neither 
 	const file = tmp();
 	const tracker = (source, listing = '', want = []) =>
 		doctorLines(file, listing, catalog(), { want, source }).filter((l) => /tracker/.test(l.text));
-	assert.deepEqual(
-		tracker('notion').map((l) => l.level),
-		['warn'],
-	);
-	assert.match(tracker('notion')[0].text, /tasks\.source is notion.*dev-factory mcp enable notion/);
 	assert.match(tracker('jira')[0].text, /atlassian or jira\): .*enable jira$/);
-	assert.deepEqual(tracker('notion', 'claude.ai Notion: https://mcp.notion.com/mcp - ✔ Connected'), []);
 	assert.deepEqual(tracker('jira', '', [{ id: 'jira', scope: 'user', required: false }]), []);
-	for (const s of ['local', 'github', undefined]) assert.deepEqual(tracker(s), [], String(s));
+	// jira is the only source left whose writes need a server; the others are driven from scripts/sources/
+	for (const s of ['local', 'github', 'notion', undefined]) assert.deepEqual(tracker(s), [], String(s));
 });
 
 test('the doctor fails on a server this repository requires: maestro once mobile.appDir is set', () => {
@@ -1618,4 +1615,10 @@ test('the generated pass config gives the Maestro server no QA account: a flow t
 	assert.deepEqual(doc.mcpServers.maestro.args, catalog().maestro.config.args);
 	const src = fs.readFileSync(path.resolve(import.meta.dirname, '../scripts/mcp.mjs'), 'utf8');
 	assert.doesNotMatch(src, /maestroVars/, 'write-config hands it no account variable');
+});
+
+test('a setup whose tasks.source is notion needs no tracker MCP server, and jira still does', () => {
+	assert.deepEqual(trackerIds('notion', catalog()), [], 'its reads and writes are both in scripts/sources/notion.mjs');
+	assert.deepEqual(trackerIds('jira', catalog()).sort(), ['atlassian', 'jira']);
+	for (const s of ['local', 'github', null, undefined]) assert.deepEqual(trackerIds(s, catalog()), [], String(s));
 });

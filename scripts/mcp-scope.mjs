@@ -12,6 +12,7 @@
 // Ownership: managed.json records the servers the factory added, per scope (and per repository for the local scope). Only
 // those are ever removed, and only while Claude still holds them as the factory wrote them (the record's hash). A server Claude has from elsewhere (a hand-made user entry, a claude.ai connector) is used as it is.
 import { execFileSync } from 'node:child_process';
+import { SCRIPTED } from './sources/common.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -452,8 +453,11 @@ export function applySync(plan, { repo, env = process.env, cat = catalog() } = {
 
 // ---- the scheduled pass ----
 
-// The catalog servers that serve a task source's tracker (the `tracker` field): none for local and github.
-export const trackerIds = (source, cat = catalog()) => (source ? Object.keys(cat).filter((id) => cat[id].tracker === source) : []);
+// The catalog servers a task source needs to be driven: the ones that serve its tracker (the `tracker` field). None for a source
+// whose reads and writes are both in scripts/sources/ (SCRIPTED), which is every one but jira: a pass that needs no server for its
+// tracker neither loads its tools nor waits on a login no one is there to give.
+export const trackerIds = (source, cat = catalog()) =>
+	source && !SCRIPTED.includes(source) ? Object.keys(cat).filter((id) => cat[id].tracker === source) : [];
 
 // Whether the catalog's entry for `id` can take the place of `found`, the listing entry of a server the person has from elsewhere,
 // in the generated pass config. Only an entry of the plain name (the person's own, at user or local scope) can be: a claude.ai

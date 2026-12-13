@@ -43,40 +43,41 @@ dev-factory config models                     # the model and effort of every op
 
 #### Variables that override a setting
 
-| Setting                     | Variable                        |
-| --------------------------- | ------------------------------- |
-| `caps.maxOpenPrs`           | `DF_MAX_OPEN_PRS`               |
-| `caps.maxStackedPrs`        | `DF_MAX_STACKED_PRS`            |
-| `caps.maxCiFixRounds`       | `DF_MAX_CI_FIX_ROUNDS`          |
-| `review.fixFailedChecks`    | `DF_FIX_FAILED_CHECKS`          |
-| `caps.maxConcurrent`        | `DF_MAX_CONCURRENT`             |
-| `caps.maxBudgetUsd`         | `DF_MAX_BUDGET_USD`             |
-| `caps.maxResumes`           | `DF_MAX_RESUMES`                |
-| `caps.frontierRepeatHours`  | `DF_FRONTIER_REPEAT_HOURS`      |
-| `tasks.source`              | `DF_TASK_SOURCE`                |
-| `tasks.label`               | `DF_TASK_LABEL`                 |
-| `sources.github.repo`       | `DF_GITHUB_REPO`                |
-| `sources.notion.databaseId` | `DF_NOTION_DATABASE_ID`         |
-| `sources.notion.project`    | `DF_NOTION_PROJECT`             |
-| `sources.jira.cloudId`      | `DF_JIRA_CLOUD_ID`              |
-| `sources.jira.projects`     | `DF_JIRA_PROJECTS`              |
-| `models.orchestrator`       | `DF_MODEL`                      |
-| `models.builder`            | `DF_BUILDER_MODEL`              |
-| `models.reviewer`           | `DF_REVIEWER_MODEL`             |
-| `models.debugger`           | `DF_DEBUGGER_MODEL`             |
-| `models.effort`             | `DF_EFFORT`                     |
-| `mobile.metroPort`          | `DF_METRO_PORT`                 |
-| `runtime.scheduler`         | `DF_SCHEDULER`                  |
-| `improvement.factoryRepo`   | `DF_FACTORY_REPO`               |
-| `blocked.agentDecides`      | `DF_AGENT_DECIDES`              |
-| `tasks.missingCriteria`     | `DF_MISSING_CRITERIA`           |
-| `tasks.stackOnAnyPr`        | `DF_STACK_ON_ANY_PR`            |
-| `caps.maxAssumed`           | `DF_MAX_ASSUMED`                |
-| `scheduler.intervalMinutes` | `DF_SCHEDULER_INTERVAL_MINUTES` |
-| `scheduler.wake`            | `DF_SCHEDULER_WAKE`             |
-| `usage.enabled`             | `DF_USAGE_ENABLED`              |
-| `usage.factoryShare`        | `DF_USAGE_SHARE`                |
-| `usage.mode`                | `DF_USAGE_MODE`                 |
+| Setting                       | Variable                        |
+| ----------------------------- | ------------------------------- |
+| `caps.maxOpenPrs`             | `DF_MAX_OPEN_PRS`               |
+| `caps.maxStackedPrs`          | `DF_MAX_STACKED_PRS`            |
+| `caps.maxCiFixRounds`         | `DF_MAX_CI_FIX_ROUNDS`          |
+| `review.fixFailedChecks`      | `DF_FIX_FAILED_CHECKS`          |
+| `caps.maxConcurrent`          | `DF_MAX_CONCURRENT`             |
+| `caps.maxBudgetUsd`           | `DF_MAX_BUDGET_USD`             |
+| `caps.maxResumes`             | `DF_MAX_RESUMES`                |
+| `caps.frontierRepeatHours`    | `DF_FRONTIER_REPEAT_HOURS`      |
+| `tasks.source`                | `DF_TASK_SOURCE`                |
+| `tasks.label`                 | `DF_TASK_LABEL`                 |
+| `sources.github.repo`         | `DF_GITHUB_REPO`                |
+| `sources.notion.databaseId`   | `DF_NOTION_DATABASE_ID`         |
+| `sources.notion.project`      | `DF_NOTION_PROJECT`             |
+| `sources.jira.cloudId`        | `DF_JIRA_CLOUD_ID`              |
+| `sources.jira.projects`       | `DF_JIRA_PROJECTS`              |
+| `models.orchestrator`         | `DF_MODEL`                      |
+| `models.builder`              | `DF_BUILDER_MODEL`              |
+| `models.reviewer`             | `DF_REVIEWER_MODEL`             |
+| `models.debugger`             | `DF_DEBUGGER_MODEL`             |
+| `models.effort`               | `DF_EFFORT`                     |
+| `mobile.metroPort`            | `DF_METRO_PORT`                 |
+| `runtime.scheduler`           | `DF_SCHEDULER`                  |
+| `improvement.factoryRepo`     | `DF_FACTORY_REPO`               |
+| `blocked.agentDecides`        | `DF_AGENT_DECIDES`              |
+| `tasks.missingCriteria`       | `DF_MISSING_CRITERIA`           |
+| `tasks.stackOnAnyPr`          | `DF_STACK_ON_ANY_PR`            |
+| `caps.maxAssumed`             | `DF_MAX_ASSUMED`                |
+| `scheduler.intervalMinutes`   | `DF_SCHEDULER_INTERVAL_MINUTES` |
+| `scheduler.ticketsPerSession` | `DF_TICK_TICKETS`               |
+| `scheduler.wake`              | `DF_SCHEDULER_WAKE`             |
+| `usage.enabled`               | `DF_USAGE_ENABLED`              |
+| `usage.factoryShare`          | `DF_USAGE_SHARE`                |
+| `usage.mode`                  | `DF_USAGE_MODE`                 |
 
 Secrets are read from `~/.dev-factory/.env.local` (the state folder) and from nowhere else. `dev-factory import-env` moves the values of an older setup into it: a dry run unless you pass `--apply`, it lists names and never prints a value, appends only names the state file does not have (mode 600), and never copies `DF_TAKEOVER`. A command you type by hand (`dev-factory tasks list`) fills only `JIRA_EMAIL`, `JIRA_API_TOKEN` and `NOTION_TOKEN` from that file, read as text and never executed. A `.env.local` inside the plugin's own directory is not read: a run working in a clone of the plugin can write one, and the scheduler would have loaded it. `dev-factory doctor` warns when it finds such a file; move its values to the state folder and delete it.
 
@@ -188,12 +189,13 @@ Every setting, with its default. `see config.json` means the default is a longer
 
 #### Scheduler
 
-| Key                         | Default | What it does                                                                                                                                                                                                                                                                                                                                                                                         |
-| --------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scheduler.intervalMinutes` | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used.                                                                      |
-| `scheduler.wake`            | `false` | `true`: GitHub events (a person's comment or review, a label, an edit, a failed check suite) wake the scheduled pass before its interval is up. A wake only runs the pass early: the lock, the preflight, the caps and the usage gate all still apply, and a comment the factory wrote (it carries a `[dev-factory]` marker line) wakes nothing. See [Event wake-ups](scheduling.md#event-wake-ups). |
-| `scheduler.wakeWorkflows`   | `[]`    | With `scheduler.wake`, the names of the repository's GitHub Actions CI workflows whose failed runs wake the GitHub Actions pass (`workflow_run`). Empty: an Actions failure is seen on the next interval. Never `dev-factory tick` itself. Run `cloud init --github-actions` again after changing it.                                                                                                |
-| `alerts.notify`             | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                                                                                              |
+| Key                           | Default | What it does                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scheduler.ticketsPerSession` | `1`     | New tasks one session of a pass may claim, from 1 to 10. A pass is a sequence of sessions: a session claims at most this many, finishes them, reports what it left on its result line and ends, so the next session starts at the same base context instead of carrying the last ticket's. Raise it only if the tickets of a project are small enough that sharing one context costs less than starting another. |
+| `scheduler.intervalMinutes`   | `5`     | Minutes between scheduled ticks, from 1 to 1440. It sets the launchd `StartInterval`, the GitHub Actions cron and the routine text. GitHub Actions runs a schedule at most every 5 minutes and a cron step must divide the hour (an interval in whole hours must divide the day), so `cloud init` rounds and says what it used.                                                                                  |
+| `scheduler.wake`              | `false` | `true`: GitHub events (a person's comment or review, a label, an edit, a failed check suite) wake the scheduled pass before its interval is up. A wake only runs the pass early: the lock, the preflight, the caps and the usage gate all still apply, and a comment the factory wrote (it carries a `[dev-factory]` marker line) wakes nothing. See [Event wake-ups](scheduling.md#event-wake-ups).             |
+| `scheduler.wakeWorkflows`     | `[]`    | With `scheduler.wake`, the names of the repository's GitHub Actions CI workflows whose failed runs wake the GitHub Actions pass (`workflow_run`). Empty: an Actions failure is seen on the next interval. Never `dev-factory tick` itself. Run `cloud init --github-actions` again after changing it.                                                                                                            |
+| `alerts.notify`               | `false` | `true` on a Mac: one notification per distinct reason when a scheduled pass cannot start (the doctor fails, the task source cannot be read). The last failure is also shown by `dev-factory doctor` and `dev-factory scheduler status`.                                                                                                                                                                          |
 
 #### Git
 
@@ -233,7 +235,7 @@ Every setting, with its default. `see config.json` means the default is a longer
 | `caps.stallMinutes`        | `90`    | An in-progress task quiet for this long with no driver is a stray and is resumed or blocked.                                                                                                                                                                                                                                                                                                                               |
 | `caps.maxFixRounds`        | `2`     | How many times Critical or High review findings go back to the builder.                                                                                                                                                                                                                                                                                                                                                    |
 | `caps.maxBugbotRounds`     | `3`     | How many fix rounds Bugbot findings get before the task is blocked for a person.                                                                                                                                                                                                                                                                                                                                           |
-| `caps.maxQaFixAttempts`    | `5`     | Failed-QA fix attempts per task and worktree; past it `qa.mjs start` refuses (raise it for more).                                                                                                                                                                                                                                                                                                                          |
+| `caps.maxQaFixAttempts`    | `3`     | Failed-QA fix attempts per task and worktree; past it `qa.mjs start` refuses (exit 4) and the builder blocks the task for a person, which is the point: every attempt walks the cases again in a context that already holds the work, so a fourth try on the same failure costs more than it finds. Raise it on a project whose tasks genuinely need more.                                                                 |
 | `caps.maxInfraErrors`      | `3`     | Hardware walks on a board of the bench that may end in `infra_error` (the bench failed before the firmware ran: no board, a busy port, esptool unable to connect) before the task is blocked for a person as a bench problem. These walks spend none of `caps.maxQaFixAttempts`; the count starts again when the scheduler takes the task up after a block.                                                                |
 | `caps.maxBudgetUsd`        | `40`    | Spend cap per task: a tick session gets this times `caps.maxConcurrent`, the improvement scan this alone (see [Usage-aware scheduling](#usage-aware-scheduling)). A runaway guard.                                                                                                                                                                                                                                         |
 | `caps.maxResumes`          | `2`     | Resumes of an orphaned task before it is blocked.                                                                                                                                                                                                                                                                                                                                                                          |
@@ -573,7 +575,7 @@ Each is also `dev-factory usage <command>`. Exit 2 means a usage mistake. A fact
 
 The session runs with `--output-format stream-json --verbose`, and its stream is kept as `<state>/passes/<start time>.jsonl` (the 20 newest; the improvement scan keeps its own 20 as `improve-<start time>.jsonl`). `usage-ledger.mjs watch` follows the stream while the session runs (`<state>/pass-spend.json` is removed first, so an earlier pass's spend is never read as this one's) and is stopped when the session ends; then the stream's last `result` line is written to `<state>/last-pass.json`, the same object `--output-format json` gave, and `usage-ledger.mjs ingest` writes the pass's `usage` records once. When the last rate limit the stream reports is `rejected` (a `rate_limit_event`, or a result or error carrying `rate_limit_info`), `tick.sh` records the throttle with `usage.mjs throttle`, so later passes are deferred until the reset; `allowed_warning` never sets it. The `pass` record carries the snapshot read before the session and again after it (`usage5hStart`, `usage5hEnd` and the weekly pair). `improve.sh` does the same with `usage.mjs gate --improve` and writes no `pass` record.
 
-**The budget.** `caps.maxBudgetUsd` is a budget per task: `tick.sh` starts the session with `--max-budget-usd` set to `caps.maxBudgetUsd` x `caps.maxConcurrent` (with the default $40, a repository at `maxConcurrent` 4 gets $160 a pass), and the watcher reports 75% of that figure in `pass-spend.json`. The improvement scan runs one slot, so it gets `caps.maxBudgetUsd` unscaled. The budget is a runaway guard, not the control: the usage gate is what schedules the work. At 75% of the pass budget no new task is claimed or resumed (the tick reads `reached75`); what is in flight finishes, and the session's own `--max-budget-usd` stays the hard stop above that.
+**The budget.** `caps.maxBudgetUsd` is a budget per task, and the figure it makes is the whole pass's: `caps.maxBudgetUsd` x `caps.maxConcurrent` (with the default $40, a repository at `maxConcurrent` 4 gets $160 a pass). A pass runs as a sequence of sessions, and each is started with `--max-budget-usd` set to what is left of that figure, so the sessions together cannot spend more than the pass's budget; a session is not started at all once less than a dollar is left, which is not enough to finish a ticket. The watcher judges 75% against the pass's budget and counts what the earlier sessions spent, so `pass-spend.json` and its `reached75` are the pass's throughout. The improvement scan runs one slot, so it gets `caps.maxBudgetUsd` unscaled. The budget is a runaway guard, not the control: the usage gate is what schedules the work. At 75% of the pass budget no new task is claimed or resumed (the tick reads `reached75`); what is in flight finishes, and the session's own `--max-budget-usd` stays the hard stop above that.
 
 **The gate.** The factory may reach `usage.factoryShare` of each limit; in `even` mode the weekly cap is that share times the part of the week gone since the reset, counted on the whole account's use, yours included. One task is estimated at `usage.taskEstimatePct` of the 5-hour window and `usage.taskEstimateWeekPct` of the week until at least 5 passes in the ledger say otherwise. Then it is the median percent per dollar of the last 20 passes (those whose start and end fall in one window: the window's reset time at both ends within 5 minutes of each other), times the median task cost, a task's cost being its `usage` records summed across every pass it ran in. A learned figure is never below a quarter of the starting estimate and never above three times it, nor above `usage.factoryShare`. `slots` is the smaller of what the remaining share holds, less the tasks running on the machine now, and `caps.maxConcurrent` less this repository's own. When the estimate is larger than what is left but every window is still below its cap, nothing runs anywhere on the machine and there is no throttle, the gate still allows one task (`usage: trickle (estimate exceeds headroom)`), so the ledger keeps learning and a figure that is too high cannot stop the factory for good; the improvement scan never trickles. A model-scoped weekly limit counts like the week only when its label or model names a model family the factory runs (opus, sonnet, haiku or fable, from `config.mjs models`, case-insensitively); any other is some other model's limit, is ignored by the gate and is listed in the report as `ignored`. A scoped row that cannot be read (no percent, no reset date) is skipped, not an error. When the usage is unknown or stale the gate allows one task on the whole machine, never more; a `rejected` throttle in the snapshot stops every start until its reset. With `--improve` (the improvement scan) it needs twice a task's headroom and gives one slot at most. Running tasks always finish: the gate decides only starts.
 

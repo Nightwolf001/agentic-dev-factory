@@ -11,7 +11,7 @@ import { jiraSource } from './jira.mjs';
 import { localSource } from './local.mjs';
 import { notionSource } from './notion.mjs';
 
-export { STATES, isBuildable, fingerprintOf } from './common.mjs';
+export { SCRIPTED, STATES, isBuildable, fingerprintOf } from './common.mjs';
 
 // Why the source cannot be read from a script right now, or null when it can.
 export function missingCredentials(cfg, env = process.env) {
@@ -37,6 +37,3 @@ export function makeSource(cfg, opts = {}) {
 			throw new Error('tasks.source must be local, github, notion or jira');
 	}
 }
-
-// Sources whose writes the scripts can do themselves, without an MCP session.
-export const SCRIPTED = ['local', 'github'];

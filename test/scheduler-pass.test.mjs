@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { RESULT, ROOT, passFixture, pluginWithoutDoctor } from './scheduler-fixtures.mjs';
+import { RESULT, ROOT, logOf, passFixture, pluginWithoutDoctor } from './scheduler-fixtures.mjs';
 
 test('a pass that ended with "tick: aborted" discards the frontier it was about to remember; a normal pass commits it', () => {
 	const aborted = passFixture({
@@ -305,4 +305,170 @@ test('a pass starts Claude with no QA account value in its environment, though t
 	const seen = fs.readFileSync(path.join(f.home, 'session-env'), 'utf8');
 	assert.doesNotMatch(seen, /fake-qa-user|fake-qa-pw-77|fake-remote-pw-88/);
 	assert.match(seen, /^OTHER_SETTING=kept$/m, 'the rest of the file still reaches the pass');
+});
+
+test('a pass whose session ran with fast mode on says so in the log', () => {
+	const on = passFixture({ ...RESULT, fast_mode_state: 'on' });
+	on.tick();
+	assert.match(logOf(on), /fast mode was on in session 1/, 'the person has to be able to see it drew from credits');
+
+	const off = passFixture({ ...RESULT, fast_mode_state: 'off' });
+	off.tick();
+	assert.doesNotMatch(logOf(off), /fast mode/, 'the usual case stays quiet');
+});
+
+// ---- a pass is a loop of sessions ----
+// One session per pass meant one context that grew across every ticket it handled: it started near 94k tokens and reached 230k to
+// 366k, and every turn re-read all of it. A pass is now a sequence of sessions, each starting at the same base.
+
+const streamsOf = (f) => fs.readdirSync(path.join(f.state, 'passes')).sort();
+const recordsOf = (f) => {
+	const file = path.join(f.env.DF_STATE_DIR ?? f.state, 'runs', 'runs.jsonl');
+	if (!fs.existsSync(file)) return [];
+	return fs
+		.readFileSync(file, 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((l) => JSON.parse(l));
+};
+
+test('a pass whose session reports no work left runs once and records what it always did', () => {
+	const f = passFixture({ ...RESULT, total_cost_usd: 1.5, num_turns: 12 });
+	const r = f.tick();
+	assert.equal(r.status, 0, `${r.stderr}${logOf(f)}`);
+	assert.equal(f.sessions(), 1);
+	assert.equal(streamsOf(f).length, 1, 'one session, one stream');
+	assert.equal(fs.existsSync(f.committed), true, 'and the frontier it looked at is remembered');
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes.length, 1, 'one pass record, whatever the number of sessions');
+	assert.equal(passes[0].costUsd, 1.5);
+	assert.equal(passes[0].turns, 12);
+});
+
+test('a session that says work is left starts another, each with its own stream, and the pass is still one record', () => {
+	const f = passFixture(
+		{
+			result: 'tick: claimed=1 resumed=0 shipped=1 blocked=0 merged=0 skipped=0 left=2',
+			is_error: false,
+			subtype: 'success',
+			total_cost_usd: 2,
+			num_turns: 10,
+		},
+		{
+			results: [
+				{
+					result: 'tick: claimed=1 resumed=0 shipped=1 blocked=0 merged=0 skipped=0 left=0',
+					is_error: false,
+					subtype: 'success',
+					total_cost_usd: 3,
+					num_turns: 20,
+				},
+			],
+		},
+	);
+	const r = f.tick();
+	assert.equal(r.status, 0, `${r.stderr}${logOf(f)}`);
+	assert.equal(f.sessions(), 2, logOf(f));
+	assert.deepEqual(streamsOf(f).length, 2, 'the second session does not overwrite the first session’s stream');
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes.length, 1);
+	assert.equal(passes[0].costUsd, 5, 'the pass cost what its sessions cost together');
+	assert.equal(passes[0].turns, 30);
+	assert.equal(fs.existsSync(f.committed), true);
+});
+
+test('a session that ends without a result line stops the loop and the next pass reads the same queue', () => {
+	const f = passFixture({ result: 'tick: claimed=0 left=3', is_error: false, subtype: 'success' }, { stream: '{"type":"system"}\n' });
+	f.tick();
+	assert.equal(f.sessions(), 1, 'no second session is paid for after a session that said nothing');
+	assert.equal(fs.existsSync(f.committed), false, 'and the frontier is discarded');
+	assert.match(logOf(f), /no result in the stream/);
+});
+
+test('a session that ended in an error or aborted stops the loop, however much work it says is left', () => {
+	for (const bad of [
+		{ result: 'tick: claimed=0 left=4', is_error: true, subtype: 'error_during_execution' },
+		{ result: 'could not reach the task source\ntick: aborted task source unreachable\nleft=4', is_error: false, subtype: 'success' },
+	]) {
+		const f = passFixture(bad);
+		f.tick();
+		assert.equal(f.sessions(), 1, JSON.stringify(bad));
+		assert.equal(fs.existsSync(f.committed), false, JSON.stringify(bad));
+	}
+});
+
+test('each session is given the budget the pass has left, and a spent budget ends it', () => {
+	const f = passFixture(
+		{ result: 'tick: claimed=1 left=2', is_error: false, subtype: 'success', total_cost_usd: 30 },
+		{
+			config: { caps: { maxBudgetUsd: 40, maxConcurrent: 1 } },
+			results: [{ result: 'tick: claimed=1 left=2', is_error: false, subtype: 'success', total_cost_usd: 9.5 }],
+		},
+	);
+	f.tick();
+	assert.equal(f.argOf(1, '--max-budget-usd'), '40', 'the first session may spend the whole pass budget');
+	assert.equal(f.argOf(2, '--max-budget-usd'), '10', 'the second gets what is left of it');
+	assert.equal(f.sessions(), 2, 'and a third is not started: under a dollar is not enough to finish a ticket');
+	assert.match(logOf(f), /budget/);
+});
+
+test('the usage gate is asked again between sessions, and a gate that defers ends the pass without a second session', () => {
+	const f = passFixture({ result: 'tick: claimed=1 left=2', is_error: false, subtype: 'success', total_cost_usd: 1 });
+	// the first session pushes the account past the factory's share, as a long build would. Dropping the snapshot makes the gate
+	// between the sessions read the account again instead of reusing one taken seconds earlier (usage.pollMinutes).
+	fs.writeFileSync(path.join(f.home, 'before-session-1'), 'echo 99 > "$HOME/usage-5h"\nrm -f "$DF_STATE_DIR/usage.json"\n');
+	f.tick();
+	assert.equal(f.sessions(), 1, logOf(f));
+	assert.match(logOf(f), /usage: deferred/, 'the pass says why it stopped');
+	assert.equal(fs.existsSync(f.committed), true, 'the session itself ended cleanly, so what it looked at is remembered');
+});
+
+test('a pass stops at its session ceiling rather than loop on a session that always says there is work', () => {
+	const f = passFixture({ result: 'tick: claimed=1 left=9', is_error: false, subtype: 'success', total_cost_usd: 0.01 });
+	f.tick();
+	assert.equal(f.sessions(), 10, logOf(f));
+	assert.match(logOf(f), /session ceiling/);
+});
+
+test('the pass tells each session how many new tasks it may claim', () => {
+	const f = passFixture(RESULT, { config: { scheduler: { ticketsPerSession: 3 } } });
+	f.tick();
+	assert.equal(fs.readFileSync(path.join(f.home, 'session-env'), 'utf8').match(/^DF_TICK_TICKETS=(.*)$/m)[1], '3');
+});
+
+test('a session is given one ticket by default, so its context ends with the ticket', () => {
+	const f = passFixture(RESULT);
+	f.tick();
+	assert.equal(fs.readFileSync(path.join(f.home, 'session-env'), 'utf8').match(/^DF_TICK_TICKETS=(.*)$/m)[1], '1');
+});
+
+test('a pass that starts no session records its own nothing, never the previous pass’s result', () => {
+	// the budget floor stops the loop before the first session: with no budget there is nothing a session could finish
+	const f = passFixture(RESULT, { config: { caps: { maxBudgetUsd: 0.5, maxConcurrent: 1 } } });
+	// a result file left by an earlier pass, as one always is
+	fs.mkdirSync(f.state, { recursive: true });
+	fs.writeFileSync(
+		path.join(f.state, 'last-pass.json'),
+		JSON.stringify({ type: 'result', result: 'tick: claimed=9', total_cost_usd: 99, num_turns: 999 }),
+	);
+	f.tick();
+	assert.equal(fs.existsSync(path.join(f.home, 'session-count')), false, 'no session was started');
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes.length, 1);
+	assert.notEqual(passes[0].costUsd, 99, 'a pass that spent nothing must not record what the last one spent');
+	assert.equal(passes[0].costUsd, null);
+	assert.equal(passes[0].turns, null);
+	assert.equal(passes[0].sessions, undefined, 'and it ran no session');
+});
+
+test('the session count is what ran, not what was tried', () => {
+	const f = passFixture(
+		{ result: 'tick: claimed=1 left=2', is_error: false, subtype: 'success', total_cost_usd: 39.6 },
+		{ config: { caps: { maxBudgetUsd: 40, maxConcurrent: 1 } } },
+	);
+	f.tick();
+	assert.equal(f.sessions(), 1);
+	const passes = recordsOf(f).filter((x) => x.type === 'pass');
+	assert.equal(passes[0].sessions, 1, 'the session the floor refused to start is not one of them');
+	assert.match(logOf(f), /sessions=1/);
 });

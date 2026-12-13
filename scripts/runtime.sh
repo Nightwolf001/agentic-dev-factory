@@ -25,7 +25,8 @@
 #                                 pass is deferred (DF_USAGE_REASON says why); with usage.enabled false, no probe and caps.maxConcurrent slots
 #   df_usage_read                 the snapshot as usage.mjs read prints it, or nothing
 #   df_usage_refresher LOG        refresh the snapshot every usage.pollMinutes in the background while the pass runs
-#   df_ledger_watch STREAM STATE BUDGET LOG   usage-ledger.mjs watch on the pass's stream, in the background; it ends by itself once this
+#   df_ledger_watch STREAM STATE BUDGET LOG [SPENT]   usage-ledger.mjs watch on one session's stream, in the background, with what
+#                                 the pass spent before it; it ends by itself once this
 #                                 shell (the pass, $$) is gone, so a pass killed outright leaves no watcher polling forever
 #   df_ledger_unwatch             stop the watcher (SIGTERM) and wait for it
 #   df_usage_stop                 for the EXIT trap: stop the refresher (and its sleep) and the watcher
@@ -33,6 +34,11 @@
 #   df_stream_result STREAM OUT   the last {"type":"result"} line of the stream into OUT as one JSON object; 1 when there is none
 #   df_stream_throttle STREAM LOG a stream whose last rate limit is `rejected` leaves the throttle in the snapshot (usage.mjs throttle)
 #   df_prune_passes DIR PREFIX    keep the 20 newest PREFIX*.jsonl streams in DIR
+#   df_session_left RESULT        the `left=<n>` a session's result line reports: startable tasks it did not take up; 0 when absent
+#   df_session_num FIELD RESULT   a number from a session's result object (total_cost_usd, num_turns); 0 when absent or not a number
+#   df_sum A B                    A + B, in decimal
+#   df_session_budget TOTAL SPENT what the next session of the pass may spend; nothing when less than a dollar is left,
+#                                 which is not enough to finish a ticket and would only pay for another base context
 # DIR is the plugin directory and must be set by the caller.
 df_runtime() {
   case "${DF_RUNTIME:-}" in local|cloud) echo "$DF_RUNTIME"; return ;; esac
@@ -211,10 +217,12 @@ df_usage_refresher() {
   echo "$(date -u +%FT%TZ) usage: refresher pid $DF_USAGE_REFRESHER (every ${secs}s)" >> "$log"
 }
 df_ledger_watch() {
-  local stream="$1" state="$2" budget="$3" log="$4"
+  # SPENT, the fifth argument, is what earlier sessions of this pass spent: the budget and its 75% cushion are the pass's, so a
+  # session that starts with most of it gone must not claim new work because its own stream is still cheap.
+  local stream="$1" state="$2" budget="$3" log="$4" spent="${5:-0}"
   # an earlier pass's spend must not be read as this one's before the watcher writes its first figure
   rm -f "$state/pass-spend.json"
-  node "$DIR/scripts/usage-ledger.mjs" watch --stream "$stream" --state "$state" --budget "$budget" --owner $$ >> "$log" 2>&1 &
+  node "$DIR/scripts/usage-ledger.mjs" watch --stream "$stream" --state "$state" --budget "$budget" --spent "$spent" --owner $$ >> "$log" 2>&1 &
   DF_LEDGER_WATCH=$!
   echo "$(date -u +%FT%TZ) ledger: watch pid $DF_LEDGER_WATCH (budget $budget, owner $$)" >> "$log"
 }
@@ -279,9 +287,56 @@ df_stream_throttle() {
   return 0
 }
 df_prune_passes() {
-  # PREFIX is a glob without spaces ([0-9] for the tick, improve- for the scan); names are timestamps, so ls is safe (no mapfile in 3.2)
+  # PREFIX is a glob without spaces ([0-9] for the tick, improve- for the scan). The unit kept is the pass, not the file: a pass
+  # runs one session or several and each has its own stream (<pass>.jsonl, <pass>-1.jsonl, ...), so counting files would cut the
+  # history the improvement scan reads to a couple of passes. The newest 20 passes are kept, with every session of each.
   local dir="$1" prefix="$2" f
   [ -d "$dir" ] || return 0
-  ( cd "$dir" && ls -t -- $prefix*.jsonl 2>/dev/null | tail -n +21 ) | while IFS= read -r f; do rm -f "$dir/$f"; done
+  ( cd "$dir" && ls -t -- $prefix*.jsonl 2>/dev/null ) | node -e '
+    const fs = require("fs");
+    const keep = new Set();
+    const lines = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+    for (const f of lines) {
+      const pass = f.replace(/(-\d+)?\.jsonl$/, "");
+      if (keep.size < 20) keep.add(pass);
+      if (!keep.has(pass)) process.stdout.write(`${f}\n`);
+    }
+  ' 2>/dev/null | while IFS= read -r f; do rm -f "$dir/$f"; done
   return 0
+}
+
+# The work a session left behind, from its own result line: the pass starts another session while this is above 0. A session that
+# does not report it (an older prompt, a crash) says 0, so the pass runs once, as it always did.
+df_session_left() {
+  node -e '
+    const fs = require("fs");
+    try {
+      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const m = /(?:^|[^A-Za-z-])left=(\d+)/.exec(String(p.result ?? ""));
+      process.stdout.write(m ? m[1] : "0");
+    } catch { process.stdout.write("0"); }
+  ' "$1" 2>/dev/null || printf '0'
+}
+df_session_num() {
+  node -e '
+    const fs = require("fs");
+    try {
+      const v = Number(JSON.parse(fs.readFileSync(process.argv[2], "utf8"))[process.argv[1]]);
+      process.stdout.write(Number.isFinite(v) ? String(v) : "0");
+    } catch { process.stdout.write("0"); }
+  ' "$1" "$2" 2>/dev/null || printf '0'
+}
+df_sum() {
+  # six places, as the usage ledger keeps them: a cost of 0.41049 must not become 0.41, and binary addition must not leave 0.30000000000000004
+  node -e 'process.stdout.write(String(Number(((Number(process.argv[1]) || 0) + (Number(process.argv[2]) || 0)).toFixed(6))))' "$1" "$2" 2>/dev/null ||
+    printf '%s' "$1"
+}
+# A dollar is the floor: a session that cannot outlast its own base context is not worth starting.
+DF_SESSION_FLOOR="${DF_SESSION_FLOOR:-1}"
+df_session_budget() {
+  node -e '
+    const left = Number(((Number(process.argv[1]) || 0) - (Number(process.argv[2]) || 0)).toFixed(2));
+    if (!(left >= Number(process.argv[3]))) process.exit(1);
+    process.stdout.write(String(Number(left)));
+  ' "$1" "$2" "$DF_SESSION_FLOOR" 2>/dev/null
 }
