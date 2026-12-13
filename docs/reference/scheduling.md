@@ -11,6 +11,8 @@ Only needed for scheduled passes. Everything else uses your normal login.
 3. **Unattended login**: in a normal terminal tab run `claude setup-token` and put the value in `~/.dev-factory/.env.local` as `CLAUDE_CODE_OAUTH_TOKEN`. The shell guard stops factory agents reading env files, and the file is read by `tick.sh` at run time.
 4. **Task source tokens**, only for `jira` (`JIRA_EMAIL`, `JIRA_API_TOKEN`) and `notion` (`NOTION_TOKEN`). They let the scheduler's preflight check for work without starting a paid session. `local` and `github` need none.
 
+The pass's prompt is `commands/tick.md`, which holds the loop every ticket goes through. A step that runs only under a condition - the blocked path, a Bugbot round, validating a merged bug, drafting missing criteria - lives in `references/tick/` and is read when the condition holds, because the prompt itself is re-sent on every one of the orchestrator's turns and a pass makes hundreds.
+
 A pass runs with **fast mode off**, whatever your own Claude settings say: fast mode draws from credits even while your plan still has usage left, and an unattended pass must not spend them. The settings the pass runs with state it (`scripts/factory-settings.mjs`); managed settings and `CLAUDE_CODE_*` overrides still outrank them, so when a session ran with it on anyway, the tick log says which state it had.
 
 Choose where the schedule runs with `runtime.scheduler` (default `auto`):

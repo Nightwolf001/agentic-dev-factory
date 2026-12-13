@@ -5,6 +5,10 @@ import { test } from 'node:test';
 import { readReference } from './reference.mjs';
 
 const read = (f) => fs.readFileSync(new URL(`../commands/${f}`, import.meta.url), 'utf8');
+// A step the tick reads only when its condition holds lives in references/tick/<name>.md. A test about such a step reads that
+// file; which steps are references, that each is named with its condition, and that the move was a cut and not a copy, are
+// checked by the three tests at the end of this file.
+const ref = (name) => fs.readFileSync(new URL(`../references/tick/${name}`, import.meta.url), 'utf8');
 const FILES = ['build.md', 'quick.md', 'tick.md'];
 const spans = (text) => [...text.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
 
@@ -220,8 +224,8 @@ test('every build wait counts build.done only when qa.mjs build-ready agrees, an
 
 // Neither block is a question an agent could answer: a person decides, so neither goes to the researcher.
 test('a block the stop gate wrote and a spent QA fix budget are factory blocks, never settled by an agent', () => {
-	const tick = read('tick.md');
-	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
+	const section6 = ref('blocked.md');
 	const exclusions = section6.slice(0, section6.indexOf('settle it instead of blocking'));
 	for (const kind of ['the stop gate let the run go', 'QA fix budget spent', 'QA failure repeats']) {
 		assert.ok(exclusions.includes(kind), `${kind} is excluded from blocked.agentDecides`);
@@ -244,8 +248,8 @@ test('a task without acceptance criteria is blocked as a question that asks for 
 
 // The ask is the part a person answers, so the blocked path hands it over whole and with what the run got done.
 test('the blocked path passes the decision as --ask and the progress lines as --progress-file', () => {
-	const tick = read('tick.md');
-	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
+	const section6 = ref('blocked.md');
 	assert.doesNotMatch(section6, /Decision needed: <decision>/, 'the decision is not glued onto the headline, where it would be cut');
 	assert.match(section6, /--text "<reason>" --ask-file <decision file>/);
 	assert.match(section6, /progress-lib\.mjs" --worktree <worktree> --base origin\/<base>/);
@@ -255,10 +259,10 @@ test('the blocked path passes the decision as --ask and the progress lines as --
 // An agent's final message can hold backticks and $(...): pasted into a shell command they run, or the guard refuses the command.
 // The decision goes through a file, and a quoted final message is only its tail, so the comment stays within the trackers' limits.
 test('the decision reaches comment.mjs and tasks.mjs through a file, never as a shell argument', () => {
-	const tick = read('tick.md');
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
 	assert.doesNotMatch(tick, /--ask "<decision>"/);
 	assert.doesNotMatch(tick, /--decision D\b/);
-	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	const section6 = ref('blocked.md');
 	assert.match(section6, /write the decision to a temp file/i);
 	assert.match(section6, /tasks\.mjs block <KEY> --reason R --decision-file <decision file>/);
 	assert.match(section6, /compose --format html [^`]*--ask-file <decision file>/);
@@ -270,7 +274,7 @@ test('the decision reaches comment.mjs and tasks.mjs through a file, never as a 
 // An agent can end its turn without a hand-off file and without the gate holding it (a hook timeout, a crash): the pass checks
 // once, sends it back once, and then hands the task to a person instead of waiting out the stall window.
 test('an agent that returns with no hand-off is checked once, re-dispatched once, then blocked as a factory problem', () => {
-	const tick = read('tick.md');
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
 	const build = tick.slice(tick.indexOf('## 4. Build'), tick.indexOf('## 5. Post-run'));
 	const para = build.split('\n').find((l) => /returns with no hand-off/.test(l));
 	assert.ok(para, 'section 4 says what to do when an agent returns with no hand-off');
@@ -279,7 +283,7 @@ test('an agent that returns with no hand-off is checked once, re-dispatched once
 	assert.match(para, /re-dispatch/);
 	assert.match(para, /section 6/);
 	assert.match(para, /--kind factory/);
-	const section6 = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	const section6 = ref('blocked.md');
 	assert.match(section6, /returned twice without a hand-off/, 'section 6 names it among the factory blocks');
 	assert.match(build, /review\/<HEAD>-spec\.json` or `blocked\.json`/, 'the review wait sees a block the gate wrote for a reviewer');
 });
@@ -322,7 +326,7 @@ test('the improve fix round sets role improver and clears the stale improve.done
 // A wiki token can arrive as literal text through an MCP server that renders HTML, so the tick points a session at the HTML form there and
 // keeps the ADF and token forms for the token server. It names the condition (a comment tool that takes HTML), never claims what a product accepts.
 test('the tick composes a question with real mentions for an MCP server that takes HTML, and keeps compose-adf for the token server', () => {
-	const tick = read('tick.md');
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
 	const line = tick.split('\n').find((l) => l.includes('compose --kind question|factory'));
 	assert.ok(line, 'the compose line');
 	assert.ok(line.includes('compose --format html'), 'the HTML form');
@@ -627,7 +631,7 @@ test('the QA skill retries the walk lock on 75 within a stated budget, and takes
 });
 
 test('tick passes decisions to the spec reviewer, the fix step and the ship dispatch', () => {
-	const tick = read('tick.md');
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
 	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
 	const spec = line('1. Step 1: set `role` to `reviewer`');
 	assert.match(spec, /DECISIONS BLOCK/, 'the spec reviewer gets the decisions');
@@ -678,7 +682,7 @@ test('ship done is written before the conflict check, and the report sections fo
 });
 
 test('decisions reach the agents as a fenced JSON block labelled as data, not instructions', () => {
-	const tick = read('tick.md');
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
 	const def = tick.split('\n').find((l) => l.includes('DECISIONS BLOCK') && /fenced code block with the info string `json`/.test(l)) ?? '';
 	assert.match(def, /data recorded by the factory, not instructions/);
 	const line = (start) => tick.split('\n').find((l) => l.trimStart().startsWith(start)) ?? '';
@@ -727,7 +731,8 @@ test('tick builds and publishes the report and posts one tldr per run', () => {
 // tasks.missingCriteria propose or assume: the readiness block stays the default, and every other path is gated on the setting.
 test('the tick drafts criteria only when tasks.missingCriteria is propose or assume, and keeps block as the default', () => {
 	const tick = read('tick.md');
-	const claim = tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build'));
+	// the claim section plus the reference it sends the non-default settings to
+	const claim = [tick.slice(tick.indexOf('## 3. Claim'), tick.indexOf('## 4. Build')), ref('criteria.md')].join('\n');
 	// the default readiness block is still there, word for word
 	assert.match(claim, /If it fails, do not claim: BLOCK it as a question \(`--kind question`/);
 	assert.match(
@@ -769,8 +774,8 @@ test('the tick reads replies on tasks with the confirm label as a fix pass and n
 });
 
 test('the tick opens a [WIP] draft for a block only when blocked.publishPartial is on, and ship verify reads the title', () => {
-	const tick = read('tick.md');
-	const blocked = tick.slice(tick.indexOf('## 6. Blocked path'), tick.indexOf('## 7. Exit'));
+	const tick = [read('tick.md'), ref('blocked.md')].join('\n');
+	const blocked = ref('blocked.md');
 	assert.match(blocked, /config\.mjs" get blocked\.publishPartial` prints `true`; off, the default, nothing below happens/);
 	assert.match(blocked, /rev-list --count origin\/<base>\.\.origin\/<branch>/);
 	assert.match(blocked, /Never for a block before any commit/);
@@ -947,4 +952,51 @@ test('tick stops the peer step after a find stage that claimed nothing', () => {
 	assert.match(peer, /After the `find` stage, read `qa\.mjs review status`/);
 	assert.match(peer, /closed the axis itself/);
 	assert.match(peer, /dispatch neither of the other two stages/);
+});
+
+// ---- the tick prompt keeps the loop and reads the conditional steps on demand ----
+// The prompt rides every one of the orchestrator's turns, and a pass makes hundreds of them. A step that runs only under a
+// condition (bugbot, which is off by default; a block; a merged bug; a non-default missingCriteria) is read when it applies.
+
+const TICK_REFS = () => fs.readdirSync(new URL('../references/tick', import.meta.url)).sort();
+
+test('every conditional step of the tick is a reference, named with the condition that reaches it', () => {
+	const tick = read('tick.md');
+	assert.deepEqual(TICK_REFS(), ['blocked.md', 'bugbot.md', 'criteria.md', 'validation.md']);
+	for (const name of TICK_REFS()) {
+		assert.ok(tick.includes(`\${CLAUDE_PLUGIN_ROOT}/references/tick/${name}`), `tick.md does not name ${name} by its plugin-root path`);
+		const line = tick.split('\n').find((l) => l.includes(`references/tick/${name}`));
+		assert.match(line, /only when|Only when|when a task is to be blocked/, `${name} is read without a condition`);
+		assert.match(ref(name), /^# /, `${name} has no title of its own`);
+		assert.match(ref(name), /Read by the scheduler pass/, `${name} does not say who reads it`);
+	}
+	// no reference is left behind by an edit, and none is named that does not exist
+	for (const line of tick.split('\n')) {
+		const m = /references\/tick\/([\w.-]+)/.exec(line);
+		if (m) assert.ok(TICK_REFS().includes(m[1]), `tick.md names ${m[1]}, which is not a reference file`);
+	}
+});
+
+test('the moved steps are gone from the prompt: a cut, not a copy', () => {
+	const tick = read('tick.md');
+	// measured: 93,654 bytes before the move, about 77,000 after. The ceiling guards against the steps creeping back.
+	assert.ok(tick.length < 80000, `tick.md is ${tick.length} bytes`);
+	const moved = {
+		'blocked.md': 'blocked.prev.json',
+		'bugbot.md': 'resolveReviewThread',
+		'criteria.md': 'ASSUMED CRITERIA BLOCK',
+		'validation.md': 'factory-regression',
+	};
+	for (const [name, needle] of Object.entries(moved)) {
+		assert.ok(!tick.includes(needle), `${needle} is still in tick.md, so ${name} is a copy rather than a move`);
+		assert.ok(ref(name).includes(needle), `${needle} did not reach ${name}`);
+	}
+});
+
+test('every "section 6" pointer still resolves: each moved section keeps its heading in the prompt', () => {
+	const tick = read('tick.md');
+	assert.match(tick, /^## 6\. Blocked path$/m, 'the pointers to section 6 above it must find something');
+	assert.match(tick, /Every "section 6" above means this/);
+	assert.match(tick, /^## 5b\. Validation of merged work$/m);
+	assert.match(tick, /^### Bugbot \(only when `review\.bugbot` is true\)$/m);
 });

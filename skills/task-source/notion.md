@@ -19,7 +19,7 @@ The task database is a Notion database with these properties (names are `sources
 | Project      | select (or text)         | the repository the task belongs to (`properties.project`, value `sources.notion.project`) |
 | Assignee     | person                   | who a question asks first, with the page's creator (`properties.assignee`)                |
 
-The last six are optional: a database without one still works, and `tasks.mjs link` reports the properties it could not write so the run's comment can carry those facts instead. `tasks.mjs init` lists the properties the database is missing; it creates none, because a Notion schema is a person's.
+The last six are optional: a database without one still works, and LINK (`tasks.mjs link`) reports the properties it could not write, so the run's comment can carry those facts instead. `tasks.mjs init` lists the properties the database is missing; it creates none, because a Notion schema is a person's.
 
 One database can serve several repositories. Set `sources.notion.project` (for example `acme/project-name`, the repository's `owner/name`) and the factory lists only pages whose Project is that value, and writes it on every page it creates. Leave `project` null and no Project clause is used.
 
