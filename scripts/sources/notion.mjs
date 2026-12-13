@@ -88,6 +88,80 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 		return { id: u.id, name };
 	};
 
+	// Whether the database has a property at all: one it lacks is left out of a write rather than guessed at, because Notion
+	// refuses a whole page update for one unknown property and the task would stop moving.
+	const has = async (name) => Boolean(name) && (await typeOf(name, null)) !== null;
+	const rich = (text) => [{ type: 'text', text: { content: String(text).slice(0, 2000) } }];
+	// A value in the shape the property's own type takes. null means this property cannot hold it, so the write leaves it out.
+	const valueFor = (type, value) => {
+		const list = asList(value).filter((v) => v != null && v !== '');
+		switch (type) {
+			case 'title':
+				return { title: rich(value) };
+			case 'rich_text':
+				return { rich_text: rich(asList(value).join(', ')) };
+			case 'url':
+				return { url: String(value) };
+			case 'select':
+				return { select: { name: String(value) } };
+			case 'status':
+				return { status: { name: String(value) } };
+			case 'multi_select':
+				return { multi_select: list.map((name) => ({ name: String(name) })) };
+			case 'checkbox':
+				return { checkbox: Boolean(value) };
+			case 'number':
+				return { number: Number(value) };
+			case 'relation':
+				return { relation: list.map((id) => ({ id: String(id) })) };
+			default:
+				return null;
+		}
+	};
+	const patch = (pageId, properties) => call('PATCH', `/pages/${pageId}`, { properties });
+	// The source's own name for a logical state; the first when the setting lists several.
+	const stateName = (state) => asList(states[state])[0];
+	const RELATION = 'Blocked by';
+
+	const blockText = (b) => {
+		const text = (b[b.type]?.rich_text ?? []).map((t) => t.plain_text ?? '').join('');
+		switch (b.type) {
+			case 'heading_1':
+				return `# ${text}`;
+			case 'heading_2':
+				return `## ${text}`;
+			case 'heading_3':
+				return `### ${text}`;
+			case 'bulleted_list_item':
+				return `- ${text}`;
+			case 'numbered_list_item':
+				return `1. ${text}`;
+			case 'to_do':
+				return `- [${b.to_do?.checked ? 'x' : ' '}] ${text}`;
+			case 'quote':
+				return `> ${text}`;
+			case 'code':
+				return `\`\`\`\n${text}\n\`\`\``;
+			default:
+				return text;
+		}
+	};
+	// The page's own description, as the text a builder reads. Only the top-level blocks: a task's criteria live there, and
+	// walking every nesting level would cost a request per block.
+	const bodyOf = async (pageId) => {
+		const out = [];
+		let cursor;
+		for (let pages = 0; pages < 10; pages++) {
+			const q = new URLSearchParams({ page_size: '100' });
+			if (cursor) q.set('start_cursor', cursor);
+			const res = await call('GET', `/blocks/${pageId}/children?${q}`);
+			out.push(...(res.results ?? []).map(blockText));
+			if (!res.has_more || !res.next_cursor) break;
+			cursor = res.next_cursor;
+		}
+		return out.join('\n').trim();
+	};
+
 	return {
 		name: 'notion',
 		// the page's comments, oldest first, as text: [{ id, author, created, body }]. Paged: a reply is the newest comment.
@@ -128,6 +202,97 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 			const res = await call('POST', `/databases/${db}/query`, { filter: { and: clauses }, page_size: 50 });
 			const tasks = await Promise.all((res.results ?? []).map(normalise));
 			return tasks.filter((t) => matches(t, filter));
+		},
+		// The task as a builder is given it: its properties, the page's description and its comments.
+		async get(key) {
+			const page = await pageFor(key);
+			const task = await normalise(page);
+			return { ...task, body: await bodyOf(page.id), comments: (await this.comments(key)).map((c) => c.body) };
+		},
+		// Moves the task. A workflow that refuses the status answers 400 for the whole update, so the page is left as it was and
+		// the error names the status: a pass can then comment and carry on instead of reporting a bare 400.
+		async setState(key, state) {
+			const page = await pageFor(key);
+			const name = stateName(state);
+			if (!name) throw new Error(`sources.notion.states has no name for ${state}`);
+			const value = valueFor(await typeOf(P.status, 'status'), name);
+			try {
+				await patch(page.id, { [P.status]: value });
+			} catch (e) {
+				throw new Error(`Notion refused the status ${name} for ${key} (${e.message})`);
+			}
+			return { key, state };
+		},
+		async addLabel(key, name) {
+			const page = await pageFor(key);
+			const labels = tags(page);
+			if (labels.includes(name)) return { key, labels };
+			const next = [...labels, name];
+			await patch(page.id, { [P.labels]: valueFor('multi_select', next) });
+			return { key, labels: next };
+		},
+		async removeLabel(key, name) {
+			const page = await pageFor(key);
+			const labels = tags(page);
+			if (!labels.includes(name)) return { key, labels };
+			const next = labels.filter((l) => l !== name);
+			await patch(page.id, { [P.labels]: valueFor('multi_select', next) });
+			return { key, labels: next };
+		},
+		// Where the work is, in the properties the database holds for it. A property the database lacks is left out; a files
+		// property is named in `skipped` instead, because attaching a screenshot needs Notion's file-upload flow and the PR
+		// already carries them.
+		async link(key, { branch, pr, qaVerdict, evidence } = {}) {
+			const wanted = [
+				[P.branch, branch],
+				[P.pullRequest, pr],
+				[P.qaVerdict, qaVerdict],
+				[P.evidence, asList(evidence).length ? asList(evidence).map((f) => String(f).split('/').pop()) : null],
+			];
+			const properties = {};
+			const skipped = [];
+			for (const [name, value] of wanted) {
+				if (value == null || value === '' || !(await has(name))) continue;
+				const v = valueFor(await typeOf(name, null), value);
+				if (v) properties[name] = v;
+				else skipped.push(name);
+			}
+			if (!Object.keys(properties).length) return { key, written: [], skipped };
+			const page = await pageFor(key);
+			await patch(page.id, properties);
+			return { key, written: Object.keys(properties), skipped };
+		},
+		// Files a task. Its blockers go into the relation property when the database has one, and into the description
+		// otherwise, where parseBlockedBy reads them: a blocker is never dropped.
+		async create({ title, body = '', type, labels = [label], blockedBy = [], parent }) {
+			const properties = { [P.title]: valueFor('title', title) };
+			if (await has(P.labels)) properties[P.labels] = valueFor('multi_select', [...new Set(labels)].filter(Boolean));
+			if (type && (await has(P.type))) properties[P.type] = valueFor(await typeOf(P.type, 'select'), type);
+			if (project && (await has(P.project))) properties[P.project] = valueFor(await typeOf(P.project, 'select'), project);
+			const ready = stateName('ready');
+			if (ready && (await has(P.status))) properties[P.status] = valueFor(await typeOf(P.status, 'status'), ready);
+			const related = await has(RELATION);
+			if (related && blockedBy.length) {
+				const ids = [];
+				for (const ref of blockedBy) ids.push((await pageFor(ref)).id);
+				properties[RELATION] = valueFor('relation', ids);
+			}
+			const text = [body, !related && blockedBy.length ? `\nBlocked by: ${blockedBy.join(', ')}` : '', parent ? `\nParent: ${parent}` : '']
+				.filter(Boolean)
+				.join('\n');
+			const children = text
+				.split('\n')
+				.filter((l) => l.trim())
+				.slice(0, 100)
+				.map((line) => ({ object: 'block', type: 'paragraph', paragraph: { rich_text: rich(line) } }));
+			const page = await call('POST', '/pages', { parent: { database_id: db }, properties, children });
+			return { key: keyOf(page) ?? page.id };
+		},
+		// What the database must have for the factory to work in it. Nothing is created: a Notion schema is a person's.
+		async init() {
+			const missing = [];
+			for (const name of [P.title, P.status, P.labels, P.id]) if (!(await has(name))) missing.push(name);
+			return { ok: !missing.length, missing };
 		},
 	};
 }

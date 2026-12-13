@@ -318,15 +318,43 @@ test('notion: without a project the query has no Project clause, so a database w
 });
 
 // a fake Notion API for one database: the pages it holds, each page's comments in pages of `per`, and a status per path to fail
-function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {} } = {}) {
+const NOTION_SCHEMA = { Name: { type: 'title' }, Status: { type: 'status' }, Tags: { type: 'multi_select' }, ID: { type: 'unique_id' } };
+
+function notionApi({ pages = [], comments = {}, per = 2, fail = {}, users = {}, schema = NOTION_SCHEMA, blocks = {} } = {}) {
 	const calls = [];
+	let made = 100;
 	const fetchImpl = async (url, init = {}) => {
 		const u = new URL(url);
 		const body = init.body ? JSON.parse(init.body) : undefined;
 		calls.push({ method: init.method, path: u.pathname, search: u.search, body });
 		const respond = (j, status = 200) => ({ ok: status < 400, status, json: async () => j });
 		if (fail[u.pathname]) return respond({}, fail[u.pathname]);
-		if (u.pathname === '/v1/databases/db1') return respond({ properties: { Status: { type: 'status' } } });
+		if (u.pathname === '/v1/databases/db1') return respond({ properties: schema });
+		if (init.method === 'POST' && u.pathname === '/v1/pages') {
+			const n = ++made;
+			const page = {
+				id: `new-p${n}`,
+				last_edited_time: '2026-10-15T10:00:00Z',
+				created_by: { object: 'user', id: 'u-bot' },
+				properties: { ...(body?.properties ?? {}), ID: { unique_id: { prefix: 'TASK', number: n } } },
+			};
+			pages.push(page);
+			return respond(page);
+		}
+		if (init.method === 'PATCH' && /^\/v1\/pages\/[^/]+$/.test(u.pathname)) {
+			const page = pages.find((p) => p.id === u.pathname.split('/').pop());
+			if (!page) return respond({}, 404);
+			Object.assign(page.properties, body?.properties ?? {});
+			return respond(page);
+		}
+		if (/^\/v1\/pages\/[^/]+$/.test(u.pathname)) {
+			const page = pages.find((p) => p.id === u.pathname.split('/').pop());
+			return page ? respond(page) : respond({}, 404);
+		}
+		if (/^\/v1\/blocks\/[^/]+\/children$/.test(u.pathname)) {
+			const id = u.pathname.split('/')[3];
+			return respond({ results: blocks[id] ?? [], has_more: false, next_cursor: null });
+		}
 		if (u.pathname === '/v1/databases/db1/query') {
 			const n = body?.filter?.unique_id?.equals;
 			return respond({ results: n === undefined ? pages : pages.filter((p) => p.properties.ID.unique_id.number === n) });
@@ -734,4 +762,130 @@ test('github self is the login gh is signed in as, read once', async () => {
 	assert.equal(await src.self(), 'factory-bot');
 	assert.equal(await src.self(), 'factory-bot');
 	assert.deepEqual(calls, [['api', 'user', '--jq', '.login']]);
+});
+
+// ---- notion writes (the adapter does them, so a pass needs no Notion MCP server) ----
+
+const notionSrc = (api, over = {}) =>
+	notionSource(cfgFor({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1', ...over } } }), {
+		env: { NOTION_TOKEN: 's' },
+		fetchImpl: api.fetchImpl,
+	});
+const patchOf = (api, id) => api.calls.find((c) => c.method === 'PATCH' && c.path === `/v1/pages/${id}`);
+
+test('notion: setState patches the status by the name the states map gives', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	assert.deepEqual(await notionSrc(api).setState('TASK-1', 'inProgress'), { key: 'TASK-1', state: 'inProgress' });
+	assert.deepEqual(patchOf(api, 'p1').body.properties, { Status: { status: { name: 'In progress' } } });
+});
+
+test('notion: setState on a select-typed status property sends select, not status', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Status: { type: 'select' } } });
+	await notionSrc(api).setState('TASK-1', 'inReview');
+	assert.deepEqual(patchOf(api, 'p1').body.properties, { Status: { select: { name: 'In review' } } });
+});
+
+test('notion: a status the database refuses leaves the page as it was and says which name it refused', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], fail: { '/v1/pages/p1': 400 } });
+	await assert.rejects(() => notionSrc(api).setState('TASK-1', 'reviewed'), /Reviewed/, 'the message names the status, not just a 400');
+	assert.equal(notionPage('p1', 1).properties.Status.status.name, 'Ready', 'nothing was moved');
+});
+
+test('notion: addLabel keeps the labels the page already has, removeLabel keeps the rest', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	const src = notionSrc(api);
+	assert.deepEqual(await src.addLabel('TASK-1', 'factory-blocked'), { key: 'TASK-1', labels: ['dev-factory', 'factory-blocked'] });
+	assert.deepEqual(patchOf(api, 'p1').body.properties.Tags.multi_select, [{ name: 'dev-factory' }, { name: 'factory-blocked' }]);
+	assert.deepEqual(await src.removeLabel('TASK-1', 'factory-blocked'), { key: 'TASK-1', labels: ['dev-factory'] });
+	assert.deepEqual(
+		await src.addLabel('TASK-1', 'dev-factory'),
+		{ key: 'TASK-1', labels: ['dev-factory'] },
+		'a label it already has is not added twice',
+	);
+});
+
+test('notion: link writes only the properties the database actually has', async () => {
+	const api = notionApi({
+		pages: [notionPage('p1', 1)],
+		schema: { ...NOTION_SCHEMA, Branch: { type: 'url' }, 'Pull request': { type: 'url' } },
+	});
+	await notionSrc(api).link('TASK-1', { branch: 'task/TASK-1-x', pr: 'https://example.test/pull/7', qaVerdict: 'pass', evidence: ['a.png'] });
+	const props = patchOf(api, 'p1').body.properties;
+	assert.deepEqual(Object.keys(props).sort(), ['Branch', 'Pull request'], 'a property the database lacks is left out, not guessed');
+	assert.equal(props['Pull request'].url, 'https://example.test/pull/7');
+});
+
+test('notion: link with nothing the database can hold makes no call at all', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)] });
+	await notionSrc(api).link('TASK-1', { qaVerdict: 'pass' });
+	assert.equal(patchOf(api, 'p1'), undefined);
+});
+
+test('notion: create files the task in the database with the factory label and returns its key', async () => {
+	const api = notionApi({ pages: [], schema: { ...NOTION_SCHEMA, Type: { type: 'select' }, 'Blocked by': { type: 'relation' } } });
+	const made = await notionSrc(api).create({ title: 'Add the quote card', body: 'What to build\nand why', type: 'story' });
+	assert.equal(made.key, 'TASK-101');
+	const post = api.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.deepEqual(post.body.parent, { database_id: 'db1' });
+	assert.deepEqual(post.body.properties.Name.title[0].text.content, 'Add the quote card');
+	assert.deepEqual(post.body.properties.Tags.multi_select, [{ name: 'dev-factory' }]);
+	assert.equal(post.body.properties.Type.select.name, 'story');
+	assert.equal(post.body.children.length, 2, 'the description goes in as blocks, one per line');
+});
+
+test('notion: create relates its blockers when the database has the relation, and names them in the body when it does not', async () => {
+	const withRel = notionApi({ pages: [notionPage('p9', 9)], schema: { ...NOTION_SCHEMA, 'Blocked by': { type: 'relation' } } });
+	await notionSrc(withRel).create({ title: 'B', body: 'x', blockedBy: ['TASK-9'] });
+	const post = withRel.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.deepEqual(post.body.properties['Blocked by'].relation, [{ id: 'p9' }]);
+
+	const without = notionApi({ pages: [notionPage('p9', 9)] });
+	await notionSrc(without).create({ title: 'B', body: 'x', blockedBy: ['TASK-9'] });
+	const plain = without.calls.find((c) => c.method === 'POST' && c.path === '/v1/pages');
+	assert.equal(plain.body.properties['Blocked by'], undefined);
+	assert.match(JSON.stringify(plain.body.children), /Blocked by: TASK-9/, 'a blocker is never silently dropped');
+});
+
+test('notion: get reads the page description, its labels and each blocker with whether it is done', async () => {
+	const api = notionApi({
+		pages: [notionPage('p2', 2, { 'Blocked by': { relation: [{ id: 'p9' }] } }), notionPage('p9', 9, { Status: { status: { name: 'Done' } } })],
+		blocks: {
+			p2: [
+				{ type: 'paragraph', paragraph: { rich_text: [{ plain_text: 'The couple accepts a quote.' }] } },
+				{ type: 'bulleted_list_item', bulleted_list_item: { rich_text: [{ plain_text: 'the card shows the total' }] } },
+				{ type: 'heading_2', heading_2: { rich_text: [{ plain_text: 'Acceptance criteria' }] } },
+			],
+		},
+		comments: { p2: [notionComment('c1', '2026-10-15T10:00:00.000Z', 'Use the net total')] },
+	});
+	const got = await notionSrc(api).get('TASK-2');
+	assert.equal(got.key, 'TASK-2');
+	assert.equal(got.state, 'ready');
+	assert.deepEqual(got.labels, ['dev-factory']);
+	assert.deepEqual(got.blockedBy, [{ key: 'TASK-9', done: true }]);
+	assert.match(got.body, /The couple accepts a quote\./);
+	assert.match(got.body, /^- the card shows the total$/m, 'a list item is readable as a list item');
+	assert.match(got.body, /^## Acceptance criteria$/m, 'a heading keeps its level, so the criteria section is findable');
+	assert.deepEqual(got.comments, ['Use the net total']);
+});
+
+test('notion: init names the properties the database is missing and creates nothing', async () => {
+	const short = notionApi({ pages: [], schema: { Name: { type: 'title' }, ID: { type: 'unique_id' } } });
+	assert.deepEqual(await notionSrc(short).init(), { ok: false, missing: ['Status', 'Tags'] });
+	assert.equal(
+		short.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'),
+		false,
+		"a Notion database's schema is a person's to change",
+	);
+	const full = notionApi({ pages: [] });
+	assert.deepEqual(await notionSrc(full).init(), { ok: true, missing: [] });
+});
+
+// Attaching a screenshot needs Notion's file-upload flow, which the adapter does not do; the PR carries them. What it must not do
+// is drop them quietly, so the property it could not write is named back to the caller.
+test('notion: link names a files property it cannot write instead of dropping the evidence', async () => {
+	const api = notionApi({ pages: [notionPage('p1', 1)], schema: { ...NOTION_SCHEMA, Evidence: { type: 'files' } } });
+	const out = await notionSrc(api).link('TASK-1', { evidence: ['/tmp/a.png', '/tmp/b.png'] });
+	assert.deepEqual(out.skipped, ['Evidence']);
+	assert.deepEqual(out.written, []);
 });
