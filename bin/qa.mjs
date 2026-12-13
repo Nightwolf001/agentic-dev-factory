@@ -2084,7 +2084,40 @@ export function reviewStage({ root, stage, head, findings }) {
 	const file = peerStageFile(root, full, stage);
 	if (fs.existsSync(file)) throw new QaError(`the ${stage} stage is already recorded at this commit`);
 	writeRecord(root, file, { stage, head: full, findings: list, at: new Date().toISOString() });
-	return { stage, head: full, file: path.relative(root, file) };
+	// nothing claimed is nothing to verify and nothing to re-check: the axis is finished here, and the two reviewers those
+	// stages would have cost are not dispatched
+	const closed = stage === 'find' && !list.length ? Boolean(peerClose({ root, head: full })) : undefined;
+	return { stage, head: full, file: path.relative(root, file), ...(closed ? { closed } : {}) };
+}
+
+// The peer record of a commit whose find stage claimed nothing. It carries the same fields a recheck record would, so every
+// reader (reviewAt, reviewStatus, verify, the review ledger, the round count) treats it as the record it is; `closedBy` says no
+// reviewer made it, and `by` is null because none did.
+export function peerClose({ root, head, base = baseFor(root) }) {
+	const heads = new Set(
+		fs.existsSync(reviewDir(root))
+			? fs
+					.readdirSync(reviewDir(root))
+					.filter((f) => f.endsWith('-spec.json'))
+					.map((f) => f.split('-')[0])
+			: [],
+	);
+	heads.add(head);
+	const record = {
+		axis: PEER_AXIS,
+		head,
+		diffHash: diffHash(root, head, base),
+		round: heads.size,
+		by: null,
+		summary: 'The find stage claimed nothing at this commit, so there was nothing to verify or re-check.',
+		counts: countBy([]),
+		unconfirmed: countBy([]),
+		findings: [],
+		closedBy: 'find-empty',
+		at: new Date().toISOString(),
+	};
+	writeRecord(root, reviewFile(root, head, PEER_AXIS), record);
+	return record;
 }
 
 // A word as the reviewer's shell rules read it: plain, or in single quotes, where nothing is expanded.

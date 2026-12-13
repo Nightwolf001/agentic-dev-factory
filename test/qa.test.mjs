@@ -3132,3 +3132,57 @@ test('a peer stage file or run log written past qa.mjs is not trusted by the rec
 	fs.writeFileSync(runs, JSON.stringify(log, null, 2) + '\n');
 	assert.equal(reviewRecord({ root, axis: 'peer', head: h, summary: SUMMARY, findings: '[]', stage: 'recheck', base: 'HEAD~1' }).axis, 'peer');
 });
+
+// ---- an empty find closes the peer axis ----
+// The verify stage runs each claim's command and the recheck stage confirms them. With no claims there is nothing for either to
+// do, yet both were dispatched in every round, each a fresh reviewer at about 42k tokens of context before it reads a line.
+
+test('a find stage with no claims records the peer axis as clean and says it closed it', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	const r = reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	assert.equal(r.closed, true);
+	const st = reviewStatus({ root, peer: PEER_ON });
+	assert.equal(st.axes.peer.blocking, 0);
+	assert.equal(st.clean, true, 'the review is finished without a verify or a recheck dispatch');
+	const saved = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-peer.json`), 'utf8'));
+	assert.deepEqual(saved.findings, []);
+	assert.equal(saved.closedBy, 'find-empty', 'the record says no reviewer made it');
+	assert.equal(saved.by, null);
+	const spec = JSON.parse(fs.readFileSync(path.join(root, '.dev-factory', 'review', `${h}-spec.json`), 'utf8'));
+	assert.equal(saved.diffHash, spec.diffHash, 'it judges the same change as the other records of this commit');
+	assert.equal(saved.round, spec.round, 'and belongs to the same round');
+});
+
+test('a find stage with claims does not close the axis: verify and recheck still run', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	assert.equal(reviewStage({ root, stage: 'find', head: h, findings: JSON.stringify(CLAIM) }).closed, undefined);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null);
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).clean, false);
+});
+
+test('a peer axis closed by an empty find does not stand once the code changes', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	fs.writeFileSync(path.join(root, 'a.js'), 'export const a = 2;\n');
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'a fix round');
+	assert.equal(reviewStatus({ root, peer: PEER_ON }).axes.peer, null, 'the next round finds nothing to carry');
+});
+
+test('verify accepts a peer axis closed by an empty find', () => {
+	const root = peerRepo();
+	const h = head(root);
+	reviewRecord({ root, axis: 'spec', head: h, summary: SUMMARY, findings: '[]' });
+	reviewRecord({ root, axis: 'standards', head: h, summary: SUMMARY, findings: '[]' });
+	reviewStage({ root, stage: 'find', head: h, findings: '[]' });
+	assert.equal(reviewStatus({ root, head: h, peer: PEER_ON }).clean, true);
+});

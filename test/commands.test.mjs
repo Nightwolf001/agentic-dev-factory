@@ -939,3 +939,12 @@ test('the firmware commands exist, say what they do and touch a board only throu
 	assert.match(read('size-report.md'), /bin\/qa\.mjs" size --file/);
 	assert.match(read('sim-verify.md'), /flasher\.mjs" judge --worktree <worktree>/);
 });
+
+// Each peer stage is a fresh reviewer with its own base context, so the two that have nothing to do are worth not starting.
+test('tick stops the peer step after a find stage that claimed nothing', () => {
+	const tick = read('tick.md');
+	const peer = tick.slice(tick.indexOf('2b. The peer step'), tick.indexOf('3. All required steps clean'));
+	assert.match(peer, /After the `find` stage, read `qa\.mjs review status`/);
+	assert.match(peer, /closed the axis itself/);
+	assert.match(peer, /dispatch neither of the other two stages/);
+});
