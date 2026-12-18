@@ -39,7 +39,7 @@ Off by default. With `autoMerge.enabled` on, the scheduled pass merges a finishe
 **The rule.** A PR is eligible when it is **small** or its task carries the **label**, whatever its size.
 
 -   Small: the real added plus deleted lines of the PR, as GitHub counts them, at or below `pr.sizeLabels[autoMerge.maxSize]` (100 with the defaults). The PR's size label is not read, because it is set once when the PR opens and a fix pass can change the diff. A small PR needs no label.
--   Labelled: the task carries `autoMerge.label` (default `auto-merge`, compared without regard to case). It is the engineer's authorisation for a task bigger than small; removing it later stops only a larger PR, never a small one.
+-   Labelled: the task carries `autoMerge.label` (default `auto-merge`, compared without regard to case). It is the engineer's authorisation for a task bigger than small; removing it later stops only a larger PR, never a small one. `/dev-factory:plan` asks for it: with auto-merge on it shows each slice's estimated changed lines and size, and the person picks which slices above `autoMerge.maxSize` may be merged anyway; those are created with `tasks.mjs create --auto-merge`. No slice gets the label without that answer.
 
 A PR that is neither is left for a person, silently.
 
