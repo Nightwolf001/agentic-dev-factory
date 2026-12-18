@@ -255,10 +255,12 @@ export function listCaseFiles(root, key) {
 	return caseFilesIn(path.join(root, casesDirFor(root, key), key)).map(({ slug, kind }) => ({ slug, kind }));
 }
 
-// sha256 of every case file of the key in one folder: { "<path relative to the root, with />": "<hex>" }
-export function caseDigests(root, key, casesDir = casesDirFor(root, key)) {
+// sha256 of every case file of the key in one folder: { "<path relative to the root, with />": "<hex>" }. With slugs, only the
+// files of those cases (a run's scope, see caseScope).
+export function caseDigests(root, key, casesDir = casesDirFor(root, key), slugs = null) {
 	const out = {};
-	for (const { file } of caseFilesIn(path.join(root, casesDir, key))) {
+	for (const { file, slug } of caseFilesIn(path.join(root, casesDir, key))) {
+		if (slugs && !slugs.includes(slug)) continue;
 		const rel = path.join(casesDir, key, file);
 		out[rel.split(path.sep).join('/')] = sha256(path.join(root, rel));
 	}
@@ -266,8 +268,8 @@ export function caseDigests(root, key, casesDir = casesDirFor(root, key)) {
 }
 
 // The paths whose content differs between the digests a run recorded and the folder now: changed, added or missing.
-function casesChanged(root, key, recorded, casesDir) {
-	const now = caseDigests(root, key, casesDir);
+function casesChanged(root, key, recorded, casesDir, slugs = null) {
+	const now = caseDigests(root, key, casesDir, slugs);
 	return [...new Set([...Object.keys(recorded), ...Object.keys(now)])].filter((p) => recorded[p] !== now[p]).sort();
 }
 
@@ -276,7 +278,9 @@ function casesChanged(root, key, recorded, casesDir) {
 // whatever folder holds cases now could switch it to another set.
 function checkCases(root, m) {
 	if (!m.caseDigests) return;
-	const changed = casesChanged(root, m.key, m.caseDigests, m.casesDir ?? LEGACY_CASES_DIR);
+	// a run with a scope (a hil task's walk split between the builder and the flasher) is judged on its own cases only, so taking a
+	// case out of the other walk does not make this one stale
+	const changed = casesChanged(root, m.key, m.caseDigests, m.casesDir ?? LEGACY_CASES_DIR, Array.isArray(m.scope) ? m.scope : null);
 	if (changed.length)
 		throw new QaError(
 			`cases_changed: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? `, and ${changed.length - 5} more` : ''} (the cases are not what this run walked; start a new run)`,
@@ -284,6 +288,71 @@ function checkCases(root, m) {
 }
 
 export const listCases = (root, key) => listCaseFiles(root, key).map((c) => c.slug);
+
+// ---- The scope of a run: which of a task's cases one walk covers ----
+// A task whose firmware runs on a board (environment.type hil, or the hil project of environment.firmware) is walked twice: the
+// flasher walks the board cases on the bench (start --lane hil) and the builder walks everything else in the container (host cases,
+// --target linux, and the cases of the other firmware projects, ui, api and worker cases). Each run holds and closes on its own
+// cases, and verify requires every case of the folder to have passed in one of the two runs at the head.
+//
+// caseScope({ root, key, lane = null, cfg, lanes }) -> string[] | null
+//   null: no split, the run covers every case of the folder (a repository with no hil project, or a builder run on a task whose
+//         lanes in run.json do not include hil), exactly as before.
+//   string[]: the slugs the run covers, sorted; may be empty. lane 'hil': the fw cases of the hil project whose target is not linux
+//         (a case names its project with `project: <folder>` front matter, else the one firmware project there is; its target with
+//         `--target <t>` or a `target: <t>` line; one that names none is a board case). lane null: every other case.
+//   cfg is the merged config (loaded from root when undefined; null means none); lanes is the task's lanes (read from
+//   .dev-factory/run.json when undefined; consulted for a builder run only).
+export const isLinuxTarget = (text) => /--target[ \t=]+[`'"]?linux\b/i.test(text) || /^\s*(?:[-*]\s+)?`?target`?\s*:\s*[`'"]?linux\b/im.test(text);
+
+function hilProjectOf(cfg) {
+	if (!cfg) return null;
+	if (cfg.environment?.type === 'hil') return { whole: true };
+	let projects = [];
+	try {
+		projects = firmwareProjects(cfg);
+	} catch {
+		return null;
+	}
+	const hil = projects.find((p) => p.type === 'hil');
+	return hil ? { dir: hil.dir, only: projects.length === 1 } : null;
+}
+
+export function caseScope({ root, key, lane = null, cfg, lanes } = {}) {
+	if (cfg === undefined)
+		try {
+			cfg = loadConfig(undefined, { from: root });
+		} catch {
+			cfg = null;
+		}
+	const hil = hilProjectOf(cfg);
+	if (!hil) return null;
+	if (lane !== 'hil') {
+		if (lanes === undefined) {
+			const r = runJson(root);
+			lanes = Array.isArray(r?.lanes) ? r.lanes : r?.lane ? [r.lane] : null;
+		}
+		if (Array.isArray(lanes) && !lanes.includes('hil')) return null;
+	}
+	const dir = path.join(root, casesDirFor(root, key), key);
+	const onBoard = ({ file, kind }) => {
+		if (kind !== 'fw') return false;
+		let text = '';
+		try {
+			text = fs.readFileSync(path.join(dir, file), 'utf8');
+		} catch {
+			/* unreadable: judged by its name alone */
+		}
+		if (!hil.whole) {
+			const project = fwCaseProject(text) ?? (hil.only ? hil.dir : null);
+			if (project !== hil.dir) return false;
+		}
+		return !isLinuxTarget(text);
+	};
+	return caseFilesIn(dir)
+		.filter((c) => onBoard(c) === (lane === 'hil'))
+		.map((c) => c.slug);
+}
 
 // { ui: { total, passed, failed }, api: ..., worker: ... } for the kinds that are present
 export function caseSummary(cases) {
@@ -436,8 +505,11 @@ export function start({ root, key, profile, maxFixAttempts = null, lane = null }
 	if (dirty.length) throw new QaError(`working tree is not clean (commit first): ${dirty.slice(0, 5).join(', ')}`);
 	ensureProjectDir(root); // the folder the cases are written in keeps itself out of git, whoever made it
 	const casesDir = casesDirFor(root, key);
-	const cases = listCaseFiles(root, key);
-	if (!cases.length) throw new QaError(`needs_own_case: no case authored under ${PROJECT_FILES.cases}/${key}/`, 2);
+	const all = listCaseFiles(root, key);
+	if (!all.length) throw new QaError(`needs_own_case: no case authored under ${PROJECT_FILES.cases}/${key}/`, 2);
+	// a hil task's walk is split between the builder and the flasher: this run holds only the cases it can walk (see caseScope)
+	const scope = caseScope({ root, key, lane });
+	const cases = scope ? all.filter((c) => scope.includes(c.slug)) : all;
 	const run = nextRun(root);
 	const envFile = path.join(root, '.dev-factory', 'env.json');
 	const manifest = {
@@ -450,10 +522,11 @@ export function start({ root, key, profile, maxFixAttempts = null, lane = null }
 		env: fs.existsSync(envFile) ? readJson(envFile) : null,
 		cases: cases.map(({ slug, kind }) => ({ slug, kind, status: null })),
 		casesDir: casesDir.split(path.sep).join('/'),
-		caseDigests: caseDigests(root, key, casesDir),
+		caseDigests: caseDigests(root, key, casesDir, scope),
 		evidence: [],
 		verdict: null,
 		...(lane ? { lane } : {}),
+		...(scope ? { scope } : {}),
 	};
 	writeJson(manifestPath(root, run), manifest);
 	return manifest;
@@ -2301,7 +2374,8 @@ function runBounded(words, { cwd, timeoutMs }) {
 
 // The newest finished run of this ticket made at the given head, so a caller never has to know the run number. With a base,
 // a run made earlier on the branch for the same change also counts (reported as carriedFrom).
-export function runForKey(root, key, head, base = null) {
+// lane 'hil' finds the flasher's walk on a board instead.
+export function runForKey(root, key, head, base = null, lane = null) {
 	const dir = stateDir(root);
 	if (!fs.existsSync(dir)) return null;
 	const runs = fs
@@ -2310,7 +2384,7 @@ export function runForKey(root, key, head, base = null) {
 		.filter(Boolean)
 		.map((m) => ({ n: Number(m[1]), m: readJson(path.join(dir, m[0])) }))
 		// a hil walk (the flasher's run on a board) proves the board, not the PR's QA: the builder's run is the one verified
-		.filter(({ m }) => m.key === key && m.verdict && m.lane !== 'hil')
+		.filter(({ m }) => m.key === key && m.verdict && (m.lane ?? null) === lane)
 		.sort((a, b) => b.n - a.n);
 	const exact = runs.find(({ m }) => m.head.startsWith(head) || head.startsWith(m.head));
 	if (exact) return exact.m;
@@ -2463,6 +2537,9 @@ export function verify({
 		if (!(e instanceof QaError)) throw e;
 		problems.push(e.message);
 	}
+	// a run with a scope walked part of a hil task's cases: every case of the folder must have passed in it or in the flasher's walk
+	// on a board at the same head, and that walk must still match its own cases
+	if (Array.isArray(manifest.scope) && manifest.key) problems.push(...splitWalkProblems({ root, manifest, base }));
 	// qa.firmware.sizeBudget set and the diff changing firmware: the run must hold a size check of this build within the budget, as
 	// growth past it is invisible to every other check (the firmware still boots, until the day a partition is full)
 	if (manifest.verdict !== 'not_applicable' && firmware.length) {
@@ -2527,6 +2604,31 @@ export function verify({
 		...(carriedFrom ? { carriedFrom, prHead: full } : {}),
 		...(peerSkipped ? { peerSkipped } : {}),
 	};
+}
+
+function splitWalkProblems({ root, manifest, base }) {
+	const out = [];
+	const passed = new Set((manifest.cases ?? []).filter((c) => c.status === 'pass').map((c) => c.slug));
+	let rest = listCases(root, manifest.key).filter((s) => !passed.has(s));
+	if (!rest.length) return out;
+	const hil = runForKey(root, manifest.key, manifest.head, base, 'hil');
+	if (!hil) return [`no hil walk at ${manifest.head.slice(0, 9)} for the cases this run did not cover: ${rest.join(', ')}`];
+	if (hil.verdict !== 'pass') out.push(`the hil walk (run ${hil.run}) verdict is ${hil.verdict}`);
+	try {
+		checkCases(root, hil);
+	} catch (e) {
+		if (!(e instanceof QaError)) throw e;
+		out.push(`hil walk: ${e.message}`);
+	}
+	for (const e of hil.evidence ?? []) {
+		const f = path.join(root, e.file);
+		if (!fs.existsSync(f)) out.push(`hil walk evidence missing: ${e.file}`);
+		else if (sha256(f) !== e.sha256) out.push(`hil walk evidence changed since recorded: ${e.file}`);
+	}
+	const hilPassed = new Set((hil.cases ?? []).filter((c) => c.status === 'pass').map((c) => c.slug));
+	rest = rest.filter((s) => !hilPassed.has(s));
+	if (rest.length) out.push(`cases not passed in either walk: ${rest.join(', ')}`);
+	return out;
 }
 
 export function learningsCheck({ root, key, bodyFile }) {

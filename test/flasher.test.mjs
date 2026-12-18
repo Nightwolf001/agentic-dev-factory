@@ -451,3 +451,64 @@ test('qa.mjs size judges a size report against qa.firmware.sizeBudget and reads 
 	assert.equal(out.deltas.flash, 1200);
 	assert.match(out.reasons.join(), /flash grew by 1200 bytes, over qa\.firmware\.sizeBudget\.flashBytes 1000/);
 });
+
+// A repository with a hil project and a PlatformIO screen project: the board walk covers only the hil project's board cases.
+function mixedTree() {
+	const root = fwTree('---\nproject: firmware/main\n---\n# The link comes up\n\nRun test/pytest_link.py.\n\n## Expect\n\n-   `app: ready`\n');
+	const dir = path.join(root, '.factory/qa/cases/FW-2');
+	fs.writeFileSync(
+		path.join(dir, 'host.fw.md'),
+		'---\nproject: firmware/main\n---\n# The parser on the host\n\nRun `pytest firmware/main/test_apps --target linux`.\n\n## Expect\n\n-   `parser: ok`\n',
+	);
+	fs.writeFileSync(
+		path.join(dir, 'screen.fw.md'),
+		'---\nproject: firmware/screen-cyd\n---\n# The screen draws\n\n## Expect\n\n-   `screen: ready`\n',
+	);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'mixed cases');
+	fs.mkdirSync(path.join(root, '.devfactory'), { recursive: true });
+	fs.writeFileSync(path.join(root, '.devfactory', '.gitignore'), '*\n');
+	fs.writeFileSync(
+		path.join(root, '.devfactory', 'config.json'),
+		JSON.stringify({
+			environment: {
+				type: 'none',
+				firmware: [
+					{ dir: 'firmware/main', type: 'hil', hil: { chip: 'esp32s3' } },
+					{ dir: 'firmware/screen-cyd', type: 'pio' },
+				],
+			},
+		}),
+	);
+	return root;
+}
+
+test('in a mixed repository the walk closes after the hil project board cases alone; host and other-project cases are never required', () => {
+	const root = mixedTree();
+	walkIn(root, { run: ran(GOOD).run });
+	const v = closeWalk(root, { key: 'FW-2' });
+	assert.equal(v.verdict, 'pass');
+	assert.deepEqual(Object.keys(readVerdicts(root).at(-1).cases), ['link.fw']);
+});
+
+test('flasher.mjs case refuses a case outside the hil scope and names the scope', () => {
+	const root = mixedTree();
+	const cli = (...a) => spawnSync(process.execPath, [new URL('../scripts/flasher.mjs', import.meta.url).pathname, ...a], { encoding: 'utf8' });
+	for (const slug of ['screen.fw', 'host.fw']) {
+		const r = cli('case', '--case', slug, '--test', 'test/pytest_link.py', '--worktree', root);
+		assert.equal(r.status, 1, slug);
+		assert.match(r.stderr, new RegExp(`${slug.replace('.', '\\.')} is not walked on the board: .*\\(link\\.fw\\)`), slug);
+	}
+});
+
+test('a repository with no hil split still needs every fw case walked, host target included', () => {
+	const root = fwTree();
+	fs.writeFileSync(
+		path.join(root, '.factory/qa/cases/FW-2/host.fw.md'),
+		'# Host\n\nRun `pytest x --target linux`.\n\n## Expect\n\n-   `app: ready`\n',
+	);
+	g(root, 'add', '-A');
+	g(root, 'commit', '-qm', 'host case');
+	walkIn(root, { run: ran(GOOD).run });
+	assert.throws(() => closeWalk(root, { key: 'FW-2' }), /walk every fw case of FW-2 first: host\.fw/);
+});

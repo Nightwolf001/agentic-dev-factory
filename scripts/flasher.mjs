@@ -41,7 +41,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fwCaseLines, listCaseFiles, casesDirFor, serialVerdict } from '../bin/qa.mjs';
+import { caseScope, fwCaseLines, listCaseFiles, casesDirFor, serialVerdict } from '../bin/qa.mjs';
 import { heldBoard, identifyBoard } from './boards.mjs';
 import { firmwareProject, get, load, projectConfig } from './config.mjs';
 import { SECURE_WHY, enablesSecurity } from './firmware-guard.mjs';
@@ -291,8 +291,21 @@ export function walk({
 	}
 }
 
-// The fw case of the run's task: its Expect and Fail lines.
-function caseLines(root, key, slug) {
+// The cases a walk on the board covers: in a repository with a hil project, only that project's fw cases with a board target (the
+// builder's container run covers host cases and the other firmware projects); with no split, every fw case of the task.
+function walkScope(root, key) {
+	const scope = caseScope({ root, key, lane: 'hil' });
+	return (
+		scope ??
+		listCaseFiles(root, key)
+			.filter((c) => c.kind === 'fw')
+			.map((c) => c.slug)
+	);
+}
+
+// The fw case of the run's task: its Expect and Fail lines. scoped: refuse a case outside the walk's scope (a capture walk and
+// judge name their cases themselves).
+function caseLines(root, key, slug, { scoped = false } = {}) {
 	if (!key) throw new FlasherError('the worktree has no run.json key: the task whose cases these are');
 	const kinds = listCaseFiles(root, key);
 	const c = kinds.find((x) => x.slug === slug);
@@ -305,13 +318,20 @@ function caseLines(root, key, slug) {
 					.join(', ') || 'none'
 			})`,
 		);
+	if (scoped) {
+		const scope = walkScope(root, key);
+		if (!scope.includes(slug))
+			throw new FlasherError(
+				`${slug} is not walked on the board: the walk covers the board cases of the hil project (${scope.join(', ') || 'none'}); the builder's run covers the rest`,
+			);
+	}
 	const text = fs.readFileSync(path.join(root, casesDirFor(root, key), key, `${slug}.md`), 'utf8');
 	const lines = fwCaseLines(text);
 	if (!lines.expect.length) throw new FlasherError(`case ${slug} names no line under "## Expect"`);
 	return lines;
 }
 
-// Closes the walk in progress. Every fw case of the task must have been walked, unless the bench failed (the rest would not run). A
+// Closes the walk in progress. Every fw case of the walk's scope (walkScope) must have been walked, unless the bench failed (the rest would not run). A
 // capture walk (capture: the request) needs only the cases the request names, and its verdict carries the request's id.
 export function closeWalk(root, { key = null, capture = null, at = new Date().toISOString() } = {}) {
 	const head = headOf(root);
@@ -326,11 +346,7 @@ export function closeWalk(root, { key = null, capture = null, at = new Date().to
 		if (extra.length) throw new FlasherError(`capture ${capture.id} asked only for ${capture.cases.join(', ')}, not ${extra.join(', ')}`);
 	}
 	if (verdict !== 'infra_error' && (key || capture)) {
-		const wanted = capture
-			? capture.cases
-			: listCaseFiles(root, key)
-					.filter((c) => c.kind === 'fw')
-					.map((c) => c.slug);
+		const wanted = capture ? capture.cases : walkScope(root, key);
 		const missing = wanted.filter((slug) => !cur.cases[slug]);
 		if (missing.length)
 			throw new FlasherError(`walk every ${capture ? `case of capture ${capture.id}` : `fw case of ${key}`} first: ${missing.join(', ')}`);
@@ -421,7 +437,7 @@ function main(argv) {
 		if (!o.case || !SLUG.test(o.case)) throw new FlasherError('case needs --case SLUG (a .fw.md case of the task)');
 		if (capture && !capture.cases.includes(o.case))
 			throw new FlasherError(`capture ${capture.id} asked for ${capture.cases.join(', ')}, not ${o.case}`);
-		const lines = caseLines(root, run.key, o.case);
+		const lines = caseLines(root, run.key, o.case, { scoped: !capture });
 		const test = inside(root, o.test, '--test');
 		if (!fs.existsSync(test)) throw new FlasherError(`no test at ${o.test}`);
 		return walk({

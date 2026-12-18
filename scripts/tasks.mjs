@@ -6,6 +6,8 @@
 //                    [--label NAME] [--updated-within-minutes N]                           narrow it further
 //                    [--not-label NAME] [--not-state STATE]                                exclude tasks with a label or in a state
 //                    [--only-label NAME]                                                   that label instead of tasks.label (local, github)
+//   tasks.mjs list   --unlabelled                                                          the ready tasks of this repository (Notion: its
+//                    Project) without tasks.label, which no pass picks up; /dev-factory:status names them
 //   tasks.mjs get    KEY                                                                    JSON task with body and comments
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
 //   tasks.mjs people KEY                                                                    {assignee, reporter}: who a question asks
@@ -26,6 +28,7 @@
 //                    KEY (a task claimed again is not counted against itself), against caps.maxAssumed with N tasks already assumed
 //                    or proposed in this pass: {count, keys, pass, cap, atCap}
 //   tasks.mjs create --title T --file BODY [--type TYPE] [--blocked-by K,K] [--parent KEY]  prints {"key"}
+//                    [--auto-merge]   add autoMerge.label too: only when the person said yes while planning
 //                    [--labels L,L]   replace the default tasks.label; --labels '' files a task no pass picks up
 //   tasks.mjs init                                                                          create the labels or the folder
 //
@@ -105,10 +108,14 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
 			if (typeof a['only-label'] === 'string' && !['local', 'github'].includes(name))
 				throw Object.assign(new Error(`--only-label works for the local and github sources; search ${name} by title instead`), { code: 3 });
+			if (a.unlabelled && typeof a['only-label'] === 'string')
+				throw Object.assign(new Error('--unlabelled and --only-label cannot be combined'), { code: 3 });
 			const stale = a['stale-minutes'] !== undefined ? Number(a['stale-minutes']) : undefined;
 			const within = a['updated-within-minutes'] !== undefined ? Number(a['updated-within-minutes']) : undefined;
 			const tasks = await src.list({
-				states: a.state ? [needState(a.state)] : undefined,
+				// --unlabelled lists the ready tasks without tasks.label unless --state names another state
+				states: a.state ? [needState(a.state)] : a.unlabelled ? ['ready'] : undefined,
+				...(a.unlabelled ? { unlabelled: true } : {}),
 				staleMinutes: stale,
 				label: typeof a.label === 'string' ? a.label : undefined,
 				// --only-label lists the tasks carrying that label instead of tasks.label (local and github): the adopt task has no tasks.label
@@ -271,6 +278,20 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 							.filter(Boolean)
 					: [];
 			if (typeof a.labels === 'string') refuseApprovalLabel(cfg, a.labels.split(','));
+			// --auto-merge: the person said yes, while planning, to letting the scheduler merge this task's PR whatever its size. It adds
+			// autoMerge.label to the task's labels (tasks.label, or those --labels names); never added without being asked for
+			let labels =
+				a.labels !== undefined
+					? String(a.labels === true ? '' : a.labels)
+							.split(',')
+							.map((s) => s.trim())
+							.filter(Boolean)
+					: undefined;
+			if (a['auto-merge'] !== undefined) {
+				const am = String(get('autoMerge.label', { config: cfg }) ?? '').trim();
+				if (!am) throw Object.assign(new Error('--auto-merge needs autoMerge.label: it is blank'), { code: 3 });
+				labels = [...new Set([...(labels ?? [String(get('tasks.label', { config: cfg }) ?? '').trim()].filter(Boolean)), am])];
+			}
 			return src.create({
 				title: a.title,
 				body: fs.readFileSync(a.file, 'utf8'),
@@ -278,14 +299,7 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 				blockedBy,
 				parent: typeof a.parent === 'string' ? a.parent : undefined,
 				// --labels replaces the default tasks.label: an empty value files a task no pass picks up until a person labels it
-				...(a.labels !== undefined
-					? {
-							labels: String(a.labels === true ? '' : a.labels)
-								.split(',')
-								.map((s) => s.trim())
-								.filter(Boolean),
-						}
-					: {}),
+				...(labels !== undefined ? { labels } : {}),
 			});
 		}
 		case 'init':

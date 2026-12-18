@@ -18,6 +18,7 @@ const base = (over = {}) => ({
 		isDraft: false,
 		headRefOid: 'abc123',
 		headRefName: 'task/APP-1-x',
+		baseRefName: 'main',
 		mergeStateStatus: 'CLEAN',
 		reviewDecision: '',
 		additions: 30,
@@ -28,6 +29,7 @@ const base = (over = {}) => ({
 	review: { clean: true, triggered: [] },
 	bugbot: { unresolved: 0, pending: false },
 	readiedHead: null,
+	behindBase: false,
 	...over,
 });
 const withPr = (pr, over = {}) => base({ pr: { ...base().pr, ...pr }, ...over });
@@ -275,7 +277,11 @@ test('a retargeted stacked PR (base equals where the blocker merged) merges, and
 		'merge',
 		'no base fact: as before',
 	);
-	assert.equal(decide(withPr({ body }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } })).action, 'merge', 'no PR base fact: as before');
+	assert.equal(
+		decide(withPr({ body, baseRefName: undefined }, { blocker: { pr: 5, state: 'MERGED', base: 'develop' } })).action,
+		'merge',
+		'no PR base fact: as before',
+	);
 });
 
 test('a PR with neither has no notes', () => {
@@ -536,4 +542,54 @@ test('auto-merge refuses a release PR whose release check has not passed at the 
 	assert.equal(decide(base({ cfg: releaseCfg(), labels: ['release'], release: { passed: true, reasons: [] } })).action, 'merge');
 	// a PR that is no release needs no release check
 	assert.equal(decide(base({ cfg: releaseCfg() })).action, 'merge');
+});
+
+const clean = { counts: { critical: 0, high: 0, medium: 0, low: 0 }, blocking: 0 };
+const coreClean = { spec: clean, standards: clean };
+
+test('a triggered specialist step recorded clean at the head (or carried to it) merges', () => {
+	for (const axis of ['security', 'data', 'infra', 'firmware']) {
+		for (const st of [clean, { ...clean, carriedFrom: 'old1111' }]) {
+			const r = decide(base({ review: { clean: true, triggered: [axis], axes: { ...coreClean, [axis]: st } } }));
+			assert.equal(r.action, 'merge', `${axis} ${JSON.stringify(st)}`);
+		}
+	}
+	// blocking findings on the axis still refuse
+	const bad = decide(base({ review: { clean: false, triggered: ['security'], axes: { ...coreClean, security: { blocking: 1 } } } }));
+	assert.equal(bad.action, 'refused');
+	assert.match(bad.reasons.join('|'), /review not clean/);
+});
+
+test('a specialist review recorded only for an older commit waits, naming the commit it covers', () => {
+	const review = { clean: false, triggered: ['security'], axes: { ...coreClean, security: null } };
+	const r = decide(base({ review, staleReviews: { security: 'def5678aaaa' } }));
+	assert.equal(r.action, 'wait');
+	assert.deepEqual(r.reasons, ['the security review covers def5678, not abc123: review again']);
+	// no record at all is refused, as before
+	const none = decide(base({ review }));
+	assert.equal(none.action, 'refused');
+	assert.deepEqual(none.reasons, ['review not clean', 'a specialist review step is required (security)']);
+	// a core axis missing as well is still refused
+	const core = decide(
+		base({ review: { ...review, axes: { spec: null, standards: clean, security: null } }, staleReviews: { security: 'def5678' } }),
+	);
+	assert.equal(core.action, 'refused');
+});
+
+test('a triggered hardware step is refused even when recorded clean', () => {
+	const r = decide(base({ review: { clean: true, triggered: ['hardware'], axes: { ...coreClean, hardware: clean } } }));
+	assert.equal(r.action, 'refused');
+	assert.match(r.reasons.join('|'), /hardware review is required, which only a person gives/);
+});
+
+test('a head that lacks the tip of its base waits, and an unknown answer waits too', () => {
+	const behind = decide(base({ behindBase: true }));
+	assert.equal(behind.action, 'wait');
+	assert.deepEqual(behind.reasons, ['the branch is behind main: merge main and test again']);
+	for (const unknown of [null, undefined]) {
+		const r = decide(base({ behindBase: unknown }));
+		assert.equal(r.action, 'wait');
+		assert.deepEqual(r.reasons, ['whether the branch holds the tip of main is unknown']);
+	}
+	assert.equal(decide(base({ behindBase: false })).action, 'merge');
 });

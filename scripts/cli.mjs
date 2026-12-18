@@ -9,9 +9,9 @@
 //   dev-factory migrate [--apply]          move this repository's old settings and QA files into .devfactory/
 //   dev-factory tasks list|create|init...  tasks in the configured task source
 //   dev-factory config get|validate|...    read the layered configuration; write-from-env fills .devfactory/ from DF_PROJECT_*
-//   dev-factory usage read|gate|report     the subscription usage the factory schedules by (refresh reads it from claude)
+//   dev-factory usage [report|read|gate]   the usage tables (bare = report); read and gate are what the factory schedules by
 //   dev-factory scheduler on|off|status    switch the scheduled passes of this repository on or off
-//   dev-factory status [--json]            the whole status report: usage, frontier, tasks in flight, PRs, environments, last pass
+//   dev-factory status [--json]            what the factory is doing now: tasks, last pass, PRs, a usage line, environments
 //   dev-factory tick | improve             run one scheduled pass now
 //   dev-factory wake touch|filter          wake the scheduled pass early on an event (scheduler.wake)
 //   dev-factory cloud init [--github-actions]  set the repository up for Claude Code on the web or GitHub Actions

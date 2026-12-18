@@ -573,3 +573,37 @@ test('link reports back what it could not write, so the run can say where those 
 	assert.deepEqual(out.written, ['Branch']);
 	assert.deepEqual(did[0].evidence, ['a.png']);
 });
+
+test('list --unlabelled asks the source for the ready tasks without tasks.label, and refuses --only-label beside it', async () => {
+	const cfg = merge(load(), { tasks: { source: 'jira' } });
+	const calls = [];
+	const source = { list: async (f) => (calls.push(f), [{ key: 'APP-9', labels: [], state: 'ready', updated: new Date().toISOString() }]) };
+	assert.deepEqual(
+		(await run(['list', '--unlabelled'], { cfg, source })).map((t) => t.key),
+		['APP-9'],
+	);
+	assert.deepEqual(calls[0].states, ['ready']);
+	assert.equal(calls[0].unlabelled, true);
+	await assert.rejects(run(['list', '--unlabelled', '--only-label', 'x'], { cfg, source }), (e) => e.code === 3);
+});
+
+test('create --auto-merge adds autoMerge.label beside tasks.label, a plain create never does, and a blank label is refused', () => {
+	const { cli, file } = repo();
+	cli('init');
+	const body = file('b.md', '## Acceptance criteria\n- works\n');
+	assert.equal(cli('create', '--title', 'Large slice', '--file', body, '--auto-merge').status, 0);
+	assert.equal(cli('create', '--title', 'Other slice', '--file', body).status, 0);
+	assert.deepEqual(
+		JSON.parse(cli('list', '--state', 'ready').stdout).map((t) => t.key),
+		['TASK-1', 'TASK-2'],
+	);
+	assert.deepEqual(
+		JSON.parse(cli('list', '--label', 'auto-merge').stdout).map((t) => t.key),
+		['TASK-1'],
+	);
+	const blank = repo({ autoMerge: { label: '' } });
+	blank.cli('init');
+	const r = blank.cli('create', '--title', 'X', '--file', blank.file('b.md', '## Acceptance criteria\n- works\n'), '--auto-merge');
+	assert.equal(r.status, 3);
+	assert.match(r.stderr, /autoMerge\.label/);
+});

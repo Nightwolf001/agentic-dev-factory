@@ -768,7 +768,7 @@ test('usage.mjs report prints JSON, and an unknown subcommand is a usage error w
 	assert.equal(out.caps.cap5h, 85);
 	assert.equal(out.settings.mode, 'standard');
 	assert.equal(out.gate.state, 'fresh');
-	for (const args of [[], ['frobnicate'], ['gate', '--bogus']]) {
+	for (const args of [['frobnicate'], ['gate', '--bogus']]) {
 		const bad = cli(dir, args);
 		assert.equal(bad.status, 2, args.join(' '));
 		assert.match(bad.stderr, /usage:/);
@@ -1128,4 +1128,15 @@ test('phaseLabel names a record by its role and stage', () => {
 	assert.equal(usage.phaseLabel({ role: 'reviewer' }), 'reviewer');
 	assert.equal(usage.phaseLabel({ role: 'debugger', debugBefore: 1 }), 'debugger');
 	assert.equal(usage.phaseLabel({}), 'unknown');
+});
+
+test('a bare usage.mjs, or one that starts with a flag, runs report', () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-usage-bare-'));
+	const bare = cli(dir, []);
+	assert.equal(bare.status, 0, bare.stderr);
+	assert.equal(bare.stdout, cli(dir, ['report']).stdout);
+	const json = cli(dir, ['--json']);
+	assert.equal(json.status, 0, json.stderr);
+	assert.ok(JSON.parse(json.stdout).settings, 'the report object');
+	assert.equal(cli(dir, ['nonsense']).status, 2, 'an unknown subcommand is still a usage mistake');
 });
