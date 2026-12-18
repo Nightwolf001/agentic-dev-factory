@@ -1,5 +1,5 @@
-// The factory's status for this repository, from scripts only: the usage snapshot and what it paid for, fast mode, the frontier,
-// the tasks in flight, the open factory PRs, the environments and the last pass's log. Nothing here needs a model, so
+// The factory's status for this repository on one screen, from scripts only: the tasks in progress, the ones waiting for a person,
+// the ready ones, the last pass, the open factory PRs, one usage line (the tables are /dev-factory:usage) and the environments. Nothing here needs a model, so
 // /dev-factory:status is one command and its output, not a dozen turns of a session reading script output back to the person.
 //
 //   status-report.mjs [--json]      the report as text, or as the object statusReport() builds
@@ -17,7 +17,8 @@ import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { machineDir } from './state-env.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { makeSource, missingCredentials } from './sources/index.mjs';
-import { formatReport, report } from './usage.mjs';
+import { report, unknownReason } from './usage.mjs';
+import { effectivePct } from './usage-lib.mjs';
 import { minutesSince } from './sources/common.mjs';
 
 // The environment kinds that run something a person may want to see the state of.
@@ -75,7 +76,7 @@ export async function statusReport({ now = new Date(), env = process.env, config
 	};
 
 	const out = {
-		usage: await section(() => ({ text: formatReport(report({ now, env, config: cfg }), now) })),
+		usage: await section(() => usageSummary(report({ now, env, config: cfg }), now)),
 		fastMode: fastModeOn(env) ? { user: true } : { user: false },
 		frontier: await section(async () => (await list(['ready'])).map((t) => ({ key: t.key, title: t.title ?? '', blockers: t.blockedBy ?? [] }))),
 		// the ready tasks of this repository without tasks.label: no pass picks them up, so they would otherwise sit unseen
@@ -85,13 +86,18 @@ export async function statusReport({ now = new Date(), env = process.env, config
 			for (const state of ['inProgress', 'inReview', 'reviewed'])
 				for (const t of await list([state])) {
 					const blocked = (t.labels ?? []).includes(blockedLabel);
+					const idle = state === 'inProgress' ? minutesSince(t.updated, now.getTime()) : null;
+					const stray = state === 'inProgress' && stallMinutes != null && Number.isFinite(idle) && idle >= stallMinutes;
 					rows.push({
 						key: t.key,
 						title: t.title ?? '',
 						state,
-						stray: state === 'inProgress' && stallMinutes != null && minutesSince(t.updated, now.getTime()) >= stallMinutes,
+						stray,
+						stalledMinutes: stray ? Math.round(idle) : null,
 						blocked,
 						lastComment: blocked ? await lastComment(src, t.key) : null,
+						// one line on what the task is doing now; filled in by a later change, printed under its row when present
+						tldr: null,
 					});
 				}
 			return rows;
@@ -111,6 +117,7 @@ export async function statusReport({ now = new Date(), env = process.env, config
 		}),
 		environments: WITH_ENVIRONMENT.includes(type) ? await section(() => environments(type, run, env)) : null,
 		lastTick: await section(() => tail(tickLogFile(env), 8)),
+		lastPass: await section(() => lastPass(env)),
 		note: 'Scheduled passes only; interactive builds are not counted.',
 	};
 	return out;
@@ -160,70 +167,192 @@ const tail = (file, n) => {
 	return lines.slice(-n);
 };
 
+// The usage figures the report keeps: one line, the full tables are /dev-factory:usage.
+function usageSummary(rep, now) {
+	const why = unknownReason(rep, now);
+	if (why) return { fiveHourPct: null, weekPct: null, unknown: why };
+	const round = (n) => Number(Number(n).toFixed(1));
+	return { fiveHourPct: round(effectivePct(rep.snapshot.fiveHour, now)), weekPct: round(effectivePct(rep.snapshot.week, now)), unknown: null };
+}
+
+const runsFileOf = (env) => path.join(env.DF_STATE_DIR || path.join(env.HOME || os.homedir(), '.dev-factory'), 'runs', 'runs.jsonl');
+
+// The tick log lines that say why a pass did not finish well, newest last.
+const FAILURE_LINE = /\b(pass end: .+|refused to start.*|preflight failed.*)$/;
+
+// The newest pass record of runs.jsonl, summarised: when, how long, whether it ended well and what it did. A failed pass carries the
+// reason from the tick log's newest failure line, and the log's path. null when no pass has been recorded.
+export function lastPass(env = process.env) {
+	let lines;
+	try {
+		lines = fs.readFileSync(runsFileOf(env), 'utf8').split('\n').filter(Boolean);
+	} catch (e) {
+		if (e.code === 'ENOENT') return null;
+		throw e;
+	}
+	let rec = null;
+	for (let i = lines.length - 1; i >= 0 && !rec; i--) {
+		try {
+			const r = JSON.parse(lines[i]);
+			if (r?.type === 'pass') rec = r;
+		} catch {
+			// a torn line is skipped
+		}
+	}
+	if (!rec) return null;
+	const counts = {};
+	for (const [, k, v] of String(rec.result ?? '').matchAll(/(\w+)=(\d+)/g)) counts[k] = Number(v);
+	const ok = rec.exit === 0 || rec.exit == null ? rec.outcome !== 'failed' : false;
+	const ms = rec.durationMs ?? rec.wallMs ?? null;
+	const out = {
+		at: rec.at ?? null,
+		durationMinutes: ms == null ? null : Math.round(ms / 60000),
+		ok,
+		outcome: rec.outcome ?? null,
+		counts,
+		reason: null,
+		log: null,
+	};
+	if (!ok) {
+		const log = tickLogFile(env);
+		out.log = log;
+		try {
+			const failures = fs
+				.readFileSync(log, 'utf8')
+				.split('\n')
+				.map((l) => l.match(FAILURE_LINE)?.[1])
+				.filter(Boolean);
+			out.reason = failures.length ? failures[failures.length - 1].replace(/^pass end: /, '') : null;
+		} catch {
+			out.reason = null;
+		}
+	}
+	return out;
+}
+
 const unavailable = (name, s) => `${name}: unavailable (${s.error})`;
 
-// The report as text, one compact block per section.
+const TITLE_MAX = 60;
+const LINE_MAX = 110;
+
+// Shortens text to at most `max` characters, at a word boundary, with an ellipsis; one line, never JSON-looking noise.
+export function clip(text, max = TITLE_MAX) {
+	const one = String(text ?? '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	if (one.length <= max) return one;
+	const cut = one.slice(0, max);
+	const space = cut.lastIndexOf(' ');
+	return `${(space > max / 3 ? cut.slice(0, space) : cut).replace(/[\s,.;:-]+$/, '')}…`;
+}
+
+const two = (n) => String(n).padStart(2, '0');
+const hhmm = (iso) => {
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime()) ? '?' : `${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+
+const blockerKey = (b) => (typeof b === 'string' ? b : b?.key);
+
+// The PR of a task: the factory PR whose title or branch carries the task's key.
+const prOf = (prs, key) => {
+	if (!Array.isArray(prs?.list)) return null;
+	const re = new RegExp(`(^|[^A-Za-z0-9])${key.replace(/[^A-Za-z0-9]/g, '\\$&')}($|[^A-Za-z0-9])`);
+	return prs.list.find((p) => re.test(p.title ?? '') || re.test(p.headRefName ?? '')) ?? null;
+};
+
+const usageText = (u) => {
+	if (u.error) return `usage: unavailable (${u.error}) · details in /dev-factory:usage`;
+	if (u.unknown) return `usage: unknown (${u.unknown}) · details in /dev-factory:usage`;
+	return `usage: 5h ${u.fiveHourPct}% · 7d ${u.weekPct}% · details in /dev-factory:usage`;
+};
+
+const COUNT_ORDER = ['claimed', 'resumed', 'shipped', 'blocked', 'merged'];
+
+// The report as text: what the factory is doing now, what waits for the person, what comes next, the last pass, then the PRs,
+// the usage line and the environments. A task in flight is listed once, under Now or Waiting for you.
 export function statusText(rep) {
 	const lines = [];
-	lines.push(rep.usage.error ? unavailable('Usage', rep.usage) : rep.usage.text);
 	if (rep.fastMode.user)
 		lines.push(
+			'Fast mode: on in your Claude settings. It draws from credits even while your plan still has usage left, so an interactive',
+			'session can spend them; scheduled passes turn it off themselves.',
 			'',
-			'Fast mode: on in your Claude settings. It draws from credits even while your plan still has usage left, so an interactive session can spend them; scheduled passes turn it off themselves.',
 		);
 
-	lines.push('', 'Frontier (ready)');
-	if (rep.frontier.error) lines[lines.length - 1] = unavailable('Frontier', rep.frontier);
-	else if (!rep.frontier.length) lines.push('none');
-	else
-		for (const t of rep.frontier) {
-			const open = t.blockers.filter((b) => !b.done).map((b) => b.key);
-			const done = t.blockers.filter((b) => b.done).map((b) => b.key);
-			const note = t.blockers.length
-				? `  blocked by ${open.length ? `${open.join(', ')} (open)` : ''}${open.length && done.length ? ', ' : ''}${done.length ? `${done.join(', ')} (done)` : ''}`
-				: '';
-			lines.push(`${t.key}  ${t.title}${note}${t.blockers.length && !open.length ? '  startable' : ''}`);
+	const flight = rep.inFlight.error ? [] : rep.inFlight;
+	lines.push('Now');
+	if (rep.inFlight.error) lines[lines.length - 1] = unavailable('Now', rep.inFlight);
+	else {
+		const now = flight.filter((t) => t.state === 'inProgress');
+		if (!now.length) lines.push('nothing in progress');
+		for (const t of now) {
+			const head = `${t.key}  ${clip(t.title)}`;
+			// the reason gets what is left of the line, and never less than 50 characters
+			const reason = t.lastComment ? `: ${clip(t.lastComment, Math.max(50, LINE_MAX - head.length - 11))}` : '';
+			const note = t.blocked ? `  blocked${reason}` : t.stray ? `  looks stalled for ${t.stalledMinutes ?? '?'} min` : '';
+			lines.push(`${head}${note}`);
+			if (t.tldr) lines.push(`    ${clip(t.tldr, LINE_MAX - 4)}`);
 		}
+	}
+
+	if (!rep.inFlight.error) {
+		const waiting = flight.filter((t) => t.state === 'inReview' || t.state === 'reviewed');
+		if (waiting.length) {
+			lines.push('', 'Waiting for you');
+			for (const t of waiting) {
+				const pr = prOf(rep.prs, t.key);
+				const what = t.state === 'reviewed' ? 'reviewed' : 'in review';
+				const prText = pr ? `  #${pr.number}${pr.isDraft ? ' (draft)' : ''}` : '';
+				lines.push(`${t.key}  ${what}${prText}  ${clip(t.title)}${t.blocked ? '  blocked' : ''}`);
+			}
+		}
+	}
+
+	lines.push('', 'Up next');
+	if (rep.frontier.error) lines[lines.length - 1] = unavailable('Up next', rep.frontier);
+	else if (!rep.frontier.length) lines.push('nothing ready');
+	else {
+		// a blocker still open is one the source still lists as not done; a key it no longer lists has been closed
+		const open = new Set([...rep.frontier.map((t) => t.key), ...flight.map((t) => t.key)]);
+		for (const t of rep.frontier) {
+			const waitingOn = (t.blockers ?? []).filter((b) => !(typeof b === 'object' && b?.done) && open.has(blockerKey(b))).map(blockerKey);
+			lines.push(`${t.key}  ${clip(t.title)}${waitingOn.length ? `  waits for ${waitingOn.join(', ')}` : ''}`);
+		}
+	}
 	const untagged = 'Ready, not tagged (no pass picks these up)';
 	if (rep.untagged?.error) lines.push(unavailable(untagged, rep.untagged));
 	else if (rep.untagged?.length) lines.push(`${untagged}: ${rep.untagged.join(', ')}`);
 
-	lines.push('', 'Tasks in flight');
-	if (rep.inFlight.error) lines[lines.length - 1] = unavailable('Tasks in flight', rep.inFlight);
-	else if (!rep.inFlight.length) lines.push('none');
-	else
-		for (const t of rep.inFlight) {
-			const flags = [t.stray ? 'stray' : null, t.blocked ? 'blocked' : null].filter(Boolean);
-			lines.push(`${t.key}  ${t.state}${flags.length ? `  ${flags.join(', ')}` : ''}  ${t.title}`);
-			if (t.lastComment) lines.push(`    last comment: ${t.lastComment}`);
-		}
-
-	lines.push('', 'Open PRs');
-	if (rep.prs.error) lines[lines.length - 1] = unavailable('Open PRs', rep.prs);
+	lines.push('');
+	const lp = rep.lastPass;
+	if (!lp || lp.error) lines.push(lp?.error ? unavailable('Last pass', lp) : 'Last pass  none recorded');
 	else {
-		lines.push(`${rep.prs.open} of ${rep.prs.cap} (stacked ${rep.prs.stacked}, tasks in flight ${rep.prs.inFlight})`);
-		if (!rep.prs.list.length) lines.push('none');
-		for (const pr of rep.prs.list) lines.push(`#${pr.number}  ${pr.isDraft ? 'draft  ' : ''}${pr.headRefName}  ${pr.title}`);
-		if (rep.prs.others) lines.push(`${rep.prs.others} other open PR${rep.prs.others === 1 ? '' : 's'}, not the factory's`);
+		const counts = COUNT_ORDER.map((k) => `${lp.counts[k] ?? 0} ${k}`).join(', ');
+		const head = `Last pass  ${hhmm(lp.at)}, ${lp.durationMinutes ?? '?'} min, ${lp.ok ? 'ok' : 'failed'}`;
+		const deferred = lp.outcome === 'deferred' ? ' (deferred)' : '';
+		lines.push(`${head}${deferred}: ${counts}`);
+		if (!lp.ok) lines.push(`  ${lp.reason ? clip(lp.reason, LINE_MAX - 2) : 'no reason in the log'}  (log: ${lp.log})`);
 	}
+
+	if (rep.prs.error) lines.push(unavailable('PRs', rep.prs));
+	else
+		lines.push(
+			`PRs  ${rep.prs.open} of ${rep.prs.cap}${rep.prs.others ? `  (${rep.prs.others} other open PR${rep.prs.others === 1 ? '' : 's'}, not the factory's)` : ''}`,
+		);
+	lines.push(usageText(rep.usage));
 
 	if (rep.environments) {
-		lines.push('', 'Environments');
-		if (rep.environments.error) lines[lines.length - 1] = unavailable('Environments', rep.environments);
+		if (rep.environments.error) lines.push(unavailable('Environments', rep.environments));
 		else {
 			const e = rep.environments;
-			lines.push(e.stacks.length ? e.stacks.join('\n') : 'no factory stack running');
-			lines.push(`live: ${e.live.length ? e.live.join(', ') : 'none'}  ports lock: ${e.portsLock ? 'held' : 'free'}`);
-			for (const l of e.wokwi ?? []) lines.push(l);
-			for (const l of e.boards ?? []) lines.push(l);
+			const stacks = e.stacks.map((l) => l.split(/\s+/)[0]);
+			lines.push(
+				`Environments  ${stacks.length ? stacks.join(', ') : 'no factory stack running'} · live: ${e.live.length ? e.live.join(', ') : 'none'} · ports lock ${e.portsLock ? 'held' : 'free'}`,
+			);
+			for (const l of [...(e.wokwi ?? []), ...(e.boards ?? [])]) lines.push(`  ${clip(l, LINE_MAX - 2)}`);
 		}
 	}
-
-	lines.push('', 'Last tick');
-	if (rep.lastTick.error) lines[lines.length - 1] = unavailable('Last tick', rep.lastTick);
-	else for (const l of rep.lastTick) lines.push(l);
-
-	lines.push('', rep.note);
 	return lines.join('\n');
 }
 

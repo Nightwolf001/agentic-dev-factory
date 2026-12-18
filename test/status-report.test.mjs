@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
 import { statusReport, statusText } from '../scripts/status-report.mjs';
+import { snapshotPath } from '../scripts/usage.mjs';
 
 // The report a person reads. It is all script output, so none of it needs a model; what a section cannot read it says so about,
 // and the rest of the report still prints.
@@ -54,8 +55,7 @@ test('every section prints, each with its own numbers', async () => {
 			source: source({ ready: [task('APP-1')], inProgress: [task('APP-2', { state: 'inProgress' })] }),
 		}),
 	);
-	for (const heading of [/^Usage:/m, /^Frontier/m, /^Tasks in flight/m, /^Open PRs/m, /^Environments/m, /^Last tick/m])
-		assert.match(text, heading, text);
+	for (const heading of [/^Now$/m, /^Up next$/m, /^Last pass /m, /^PRs /m, /^usage: /m, /^Environments /m]) assert.match(text, heading, text);
 	assert.match(text, /APP-1/, 'the ready task is named');
 	assert.match(text, /APP-2/, 'the task in flight is named');
 	assert.match(text, /df-app-APP-1/, 'only the factory stacks are listed');
@@ -64,16 +64,16 @@ test('every section prints, each with its own numbers', async () => {
 
 test('a section whose command fails prints as unavailable with its reason, and the others still print', async () => {
 	const text = statusText(await statusReport({ config: compose, run: failingRun, source: source({ ready: [task('APP-1')] }) }));
-	assert.match(text, /^Open PRs: unavailable \(.*not logged in.*\)/m, text);
+	assert.match(text, /^PRs: unavailable \(.*not logged in.*\)/m, text);
 	assert.match(text, /^Environments: unavailable \(.*daemon.*\)/m, text);
-	assert.match(text, /^Frontier/m, 'a failure in one section does not stop the report');
+	assert.match(text, /^Up next/m, 'a failure in one section does not stop the report');
 	assert.match(text, /APP-1/);
 });
 
 test('a tracker the machine has no token for is unavailable, never an empty queue', async () => {
 	const text = statusText(await statusReport({ config: cfg({ tasks: { source: 'notion' } }), run: stubRun, env: {} }));
-	assert.match(text, /^Frontier: unavailable \(no Notion token/m, text);
-	assert.match(text, /^Tasks in flight: unavailable \(no Notion token/m, 'an empty list would be a wrong answer, not an empty queue');
+	assert.match(text, /^Up next: unavailable \(no Notion token/m, text);
+	assert.match(text, /^Now: unavailable \(no Notion token/m, 'an empty list would be a wrong answer, not an empty queue');
 });
 
 test('fast mode on in the user settings is reported with what it means', async () => {
@@ -105,7 +105,7 @@ test('a stray task older than the stall cap is flagged, and a blocked one carrie
 			),
 		}),
 	);
-	assert.match(text, /APP-3.*stray/, text);
+	assert.match(text, /^APP-3 .*looks stalled for 2\d\d min$/m, text);
 	assert.match(text, /APP-4.*blocked/, text);
 	assert.match(text, /needs a decision on the quote flow/, 'the newest comment of a blocked task is what a person needs');
 });
@@ -119,22 +119,35 @@ test('the open-PR list is the factory’s own PRs; another person’s open PR is
 		await statusReport({
 			config: compose,
 			run: (cmd, args) => (cmd === 'gh' ? JSON.stringify(prs) : stubRun(cmd, args)),
-			source: source({ inProgress: [task('APP-2', { state: 'inProgress' })] }),
+			source: source({ inReview: [task('APP-2', { state: 'inReview' })] }),
 		}),
 	);
-	assert.match(text, /^1 of 3 /m, text);
-	assert.match(text, /#7 .*APP-2/, 'the factory PR is listed');
+	assert.match(text, /^PRs {2}1 of 3/m, text);
+	assert.match(text, /^APP-2 {2}in review {2}#7 \(draft\)/m, 'the factory PR is named on its task');
 	assert.doesNotMatch(text, /#9/, "a PR that carries no in-flight key is not the factory's");
 	assert.match(text, /1 other open PR/, 'but the person is told it is there');
 });
 
-// The usage fields the old command spelled out by hand come from usage.mjs's own renderer, so the report and `dev-factory usage
-// report` can never describe the same snapshot differently.
-test('the usage section is the usage report itself, headroom and snapshot age included', async () => {
+// The usage tables are /dev-factory:usage; the status keeps one line of them and says where the rest is.
+test('the usage is one line that names /dev-factory:usage, with the two windows when the snapshot is fresh', async () => {
 	const rep = await statusReport({ config: compose, run: stubRun, source: source() });
-	assert.equal(statusText(rep).startsWith(rep.usage.text), true, 'it is included whole, not reformatted');
-	assert.match(rep.usage.text, /^Usage: snapshot /m);
-	assert.match(statusText(rep), /Scheduled passes only/, 'and the note about what is not counted stays');
+	const text = statusText(rep);
+	assert.match(text, /^usage: unknown \(.+\) · details in \/dev-factory:usage$/m, text);
+	assert.doesNotMatch(text, /^Usage: snapshot /m, 'the tables are not printed here');
+
+	const now = new Date();
+	const inHours = (h) => new Date(now.getTime() + h * 3600000).toISOString();
+	fs.mkdirSync(path.dirname(snapshotPath()), { recursive: true });
+	fs.writeFileSync(
+		snapshotPath(),
+		JSON.stringify({ fetchedAt: now.toISOString(), fiveHour: { pct: 42, resetsAt: inHours(2) }, week: { pct: 18, resetsAt: inHours(48) } }),
+	);
+	try {
+		const fresh = statusText(await statusReport({ now, config: compose, run: stubRun, source: source() }));
+		assert.match(fresh, /^usage: 5h 42% · 7d 18% · details in \/dev-factory:usage$/m, fresh);
+	} finally {
+		fs.rmSync(snapshotPath(), { force: true });
+	}
 });
 
 test('ready tasks without the factory label get a line of their own with their keys, and no line when there are none', async () => {
@@ -151,4 +164,102 @@ test('the untagged line says so when the source cannot answer', async () => {
 	assert.match(text, /^Ready, not tagged \(no pass picks these up\): unavailable \(.*tracker down.*\)$/m, text);
 	const off = statusText(await statusReport({ config: cfg({ tasks: { source: 'notion' } }), run: stubRun, env: {} }));
 	assert.match(off, /^Ready, not tagged \(no pass picks these up\): unavailable \(no Notion token/m, off);
+});
+
+// The last pass: the newest pass record of runs.jsonl as one line; the tick log only supplies the reason a pass failed.
+const runsDir = () => path.join(process.env.DF_STATE_DIR, 'runs');
+const writePasses = (...recs) => {
+	fs.mkdirSync(runsDir(), { recursive: true });
+	fs.writeFileSync(path.join(runsDir(), 'runs.jsonl'), recs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+};
+const tickLog = (lines) => {
+	const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'df-ticklog-')), 'tick.log');
+	fs.writeFileSync(file, lines.join('\n') + '\n');
+	return file;
+};
+const pass = (over = {}) => ({
+	type: 'pass',
+	at: '2026-12-18T09:05:00.000Z',
+	startedAt: '2026-12-18T08:53:00.000Z',
+	exit: 0,
+	durationMs: 12 * 60000,
+	wallMs: 12 * 60000,
+	sessions: 2,
+	result: 'tick: claimed=1 resumed=0 shipped=1 blocked=0 merged=0 skipped=0 left=0',
+	...over,
+});
+const withLog = (file) => ({ ...process.env, DF_LOG: file });
+
+test('a last pass whose log holds a large JSON result prints one summary line and no raw JSON or log line', async () => {
+	writePasses(pass());
+	const big = JSON.stringify({ type: 'result', subtype: 'success', result: 'x'.repeat(4000), usage: { input_tokens: 1 } });
+	const log = tickLog(['2026-12-18T08:53:00Z pass start', big, '2026-12-18T09:05:00Z pass end rc=0 sessions=2']);
+	const text = statusText(await statusReport({ config: compose, run: stubRun, source: source(), env: withLog(log) }));
+	const passLines = text.split('\n').filter((l) => /^Last pass /.test(l));
+	assert.equal(passLines.length, 1, text);
+	assert.match(passLines[0], /^Last pass {2}\d\d:\d\d, 12 min, ok: 1 claimed, 0 resumed, 1 shipped, 0 blocked, 0 merged$/, text);
+	assert.doesNotMatch(text, /\{/, 'no raw JSON');
+	assert.doesNotMatch(text, /pass end rc=/, 'no raw log line');
+});
+
+test('a failed pass says why from the tick log, and only then names the log', async () => {
+	writePasses(pass({ exit: 1, result: 'tick: claimed=0 resumed=0 shipped=0 blocked=0 merged=0' }));
+	const log = tickLog(['2026-12-18T08:00:00Z pass end: an older reason', '{"type":"result"}', '2026-12-18T09:05:00Z pass end: session timed out']);
+	const rep = await statusReport({ config: compose, run: stubRun, source: source(), env: withLog(log) });
+	const text = statusText(rep);
+	assert.match(text, /^Last pass .*, failed: 0 claimed/m, text);
+	assert.match(text, new RegExp(`session timed out {2}\\(log: ${log.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\)`), text);
+	assert.doesNotMatch(text, /older reason/);
+	assert.equal(rep.lastPass.ok, false);
+	assert.deepEqual(rep.lastPass.counts.claimed, 0);
+});
+
+test('with five ready tasks, two in review and one in progress the report is at most 40 lines and no title is cut mid-word', async () => {
+	writePasses(pass());
+	const long = 'a very long title that keeps on going well past what fits on one line of the status report screen';
+	const ready = [1, 2, 3, 4, 5].map((n) => task(`APP-1${n}`, { title: `${long} ${n}` }));
+	const text = statusText(
+		await statusReport({
+			config: compose,
+			run: stubRun,
+			source: source({
+				ready,
+				inProgress: [task('APP-1', { state: 'inProgress', title: long })],
+				inReview: [task('APP-2', { state: 'inReview' }), task('APP-3', { state: 'inReview' })],
+			}),
+			env: withLog(tickLog(['x pass end rc=0 sessions=1'])),
+		}),
+	);
+	const lines = text.split('\n');
+	assert.ok(lines.length <= 40, `${lines.length} lines:\n${text}`);
+	assert.equal(lines.filter((l) => /^APP-1 /.test(l)).length, 1, 'a task in flight is listed once');
+	for (const l of lines.filter((x) => x.includes('…')))
+		assert.match(l, /(going|well|past|what|fits|on|one|line|of|the|status|report|keeps|title|long|very)…/, l);
+	assert.match(text, /^APP-2 {2}in review/m);
+	assert.match(text, /^APP-11 /m);
+});
+
+test('nothing in progress is one line', async () => {
+	const text = statusText(await statusReport({ config: compose, run: stubRun, source: source({ ready: [task('APP-1')] }) }));
+	assert.match(text, /^Now\nnothing in progress$/m, text);
+});
+
+test('a ready task names only the blockers still open; a closed or unlisted blocker is left out', async () => {
+	const ready = [
+		task('APP-20', { blockedBy: [{ key: 'APP-21', done: false }, { key: 'APP-22', done: true }, { key: 'APP-99', done: false }, 'APP-30'] }),
+		task('APP-21'),
+	];
+	const text = statusText(
+		await statusReport({ config: compose, run: stubRun, source: source({ ready, inProgress: [task('APP-30', { state: 'inProgress' })] }) }),
+	);
+	assert.match(text, /^APP-20 .*waits for APP-21, APP-30$/m, text);
+	assert.doesNotMatch(text, /APP-22|APP-99/, 'a done blocker and one the source no longer lists are closed');
+	assert.doesNotMatch(text, /^APP-21 .*waits/m);
+});
+
+test('an in-progress row carries a tldr field, printed under its row when set', async () => {
+	const rep = await statusReport({ config: compose, run: stubRun, source: source({ inProgress: [task('APP-5', { state: 'inProgress' })] }) });
+	assert.equal(rep.inFlight[0].tldr, null);
+	rep.inFlight[0].tldr = 'writing the quote form tests';
+	assert.match(statusText(rep), /^APP-5 .*\n {4}writing the quote form tests$/m);
 });

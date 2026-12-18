@@ -850,12 +850,13 @@ export function formatReport(rep, now = new Date()) {
 }
 
 const USAGE =
-	'usage: usage.mjs refresh [--force] | read | gate [--improve] [--repo <state dir>] | report [--json | --doctor] | throttle --status rejected --resets-at <ISO or epoch s>';
+	'usage: usage.mjs [report] [--json | --doctor] | refresh [--force] | read | gate [--improve] [--repo <state dir>] | throttle --status rejected --resets-at <ISO or epoch s>';
 const VALUED = ['--repo', '--status', '--resets-at'];
 
 // -> { cmd, flags } or null when the command line is not one of the forms above
+// A bare command line, or one that starts with a flag, is `report`: what a person typing `dev-factory usage` wants to see.
 function parseArgs(argv) {
-	const [cmd, ...rest] = argv;
+	const [cmd, ...rest] = !argv.length || argv[0].startsWith('--') ? ['report', ...argv] : argv;
 	const allowed = {
 		refresh: ['--force'],
 		read: [],
