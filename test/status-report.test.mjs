@@ -23,9 +23,9 @@ const task = (key, over = {}) => ({
 	...over,
 });
 
-// A source as frontier.mjs injects one: list() answers by the first state of the filter.
+// A source as frontier.mjs injects one: list() answers by the first state of the filter, and an unlabelled list from `untagged`.
 const source = (byState = {}, extra = {}) => ({
-	list: async ({ states } = {}) => byState[states?.[0]] ?? [],
+	list: async ({ states, unlabelled } = {}) => (unlabelled ? byState.untagged ?? [] : byState[states?.[0]] ?? []),
 	...extra,
 });
 
@@ -135,4 +135,20 @@ test('the usage section is the usage report itself, headroom and snapshot age in
 	assert.equal(statusText(rep).startsWith(rep.usage.text), true, 'it is included whole, not reformatted');
 	assert.match(rep.usage.text, /^Usage: snapshot /m);
 	assert.match(statusText(rep), /Scheduled passes only/, 'and the note about what is not counted stays');
+});
+
+test('ready tasks without the factory label get a line of their own with their keys, and no line when there are none', async () => {
+	const untagged = [task('TASK-592', { labels: [] }), task('TASK-600', { labels: ['other'] })];
+	const text = statusText(await statusReport({ config: compose, run: stubRun, source: source({ ready: [task('APP-1')], untagged }) }));
+	assert.match(text, /^Ready, not tagged \(no pass picks these up\): TASK-592, TASK-600$/m, text);
+	const none = statusText(await statusReport({ config: compose, run: stubRun, source: source({ ready: [task('APP-1')] }) }));
+	assert.doesNotMatch(none, /not tagged/);
+});
+
+test('the untagged line says so when the source cannot answer', async () => {
+	const src = source({}, { list: async ({ unlabelled } = {}) => (unlabelled ? Promise.reject(new Error('tracker down')) : []) });
+	const text = statusText(await statusReport({ config: compose, run: stubRun, source: src }));
+	assert.match(text, /^Ready, not tagged \(no pass picks these up\): unavailable \(.*tracker down.*\)$/m, text);
+	const off = statusText(await statusReport({ config: cfg({ tasks: { source: 'notion' } }), run: stubRun, env: {} }));
+	assert.match(off, /^Ready, not tagged \(no pass picks these up\): unavailable \(no Notion token/m, off);
 });

@@ -6,6 +6,8 @@ Part of the [dev-factory reference](../reference.md).
 
 `tasks.source` in the config chooses one. Every one maps onto the same five states (`ready`, `inProgress`, `inReview`, `reviewed`, `done`), so commands, agents and the scheduler behave the same.
 
+A pass picks up only tasks that carry `tasks.label` (default `dev-factory`). `tasks.mjs create` applies it unless `--labels` replaces it. A ready task without it is never built, so `tasks.mjs list --unlabelled` lists this repository's ready tasks that lack it (in Notion, those of `sources.notion.project`), and `/dev-factory:status` names them on a line of their own: `Ready, not tagged (no pass picks these up): TASK-592, TASK-600`.
+
 | Source   | You need                                       | MCP server  | Good for                                                              |
 | -------- | ---------------------------------------------- | ----------- | --------------------------------------------------------------------- |
 | `local`  | nothing                                        | none        | Solo work, trying the factory, a plan that lives in the repository    |

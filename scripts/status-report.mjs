@@ -69,15 +69,17 @@ export async function statusReport({ now = new Date(), env = process.env, config
 	const stallMinutes = g('caps.stallMinutes');
 	const missing = missingCredentials(cfg, env);
 	const src = source ?? (missing ? null : makeSource(cfg, { env }));
-	const list = async (states) => {
+	const list = async (states, extra = {}) => {
 		if (missing) throw new Error(missing);
-		return src.list({ states });
+		return src.list({ states, ...extra });
 	};
 
 	const out = {
 		usage: await section(() => ({ text: formatReport(report({ now, env, config: cfg }), now) })),
 		fastMode: fastModeOn(env) ? { user: true } : { user: false },
 		frontier: await section(async () => (await list(['ready'])).map((t) => ({ key: t.key, title: t.title ?? '', blockers: t.blockedBy ?? [] }))),
+		// the ready tasks of this repository without tasks.label: no pass picks them up, so they would otherwise sit unseen
+		untagged: await section(async () => (await list(['ready'], { unlabelled: true })).map((t) => t.key)),
 		inFlight: await section(async () => {
 			const rows = [];
 			for (const state of ['inProgress', 'inReview', 'reviewed'])
@@ -182,6 +184,9 @@ export function statusText(rep) {
 				: '';
 			lines.push(`${t.key}  ${t.title}${note}${t.blockers.length && !open.length ? '  startable' : ''}`);
 		}
+	const untagged = 'Ready, not tagged (no pass picks these up)';
+	if (rep.untagged?.error) lines.push(unavailable(untagged, rep.untagged));
+	else if (rep.untagged?.length) lines.push(`${untagged}: ${rep.untagged.join(', ')}`);
 
 	lines.push('', 'Tasks in flight');
 	if (rep.inFlight.error) lines[lines.length - 1] = unavailable('Tasks in flight', rep.inFlight);

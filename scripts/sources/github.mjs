@@ -68,8 +68,8 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 			const args = [
 				'issue',
 				'list',
-				'--label',
-				filter.onlyLabel ?? label,
+				// unlabelled: every open issue, less those with tasks.label below
+				...(filter.unlabelled ? [] : ['--label', filter.onlyLabel ?? label]),
 				'--state',
 				wantDone ? 'all' : 'open',
 				'--limit',
@@ -81,6 +81,7 @@ export function githubSource(cfg, { env = process.env, gh = defaultGh } = {}) {
 			if (assignee) args.push('--assignee', assignee);
 			return json(args)
 				.map(normalise)
+				.filter((t) => !filter.unlabelled || !t.labels.includes(label))
 				.filter((t) => !(filter.states?.includes('ready') && t.labels.includes(blocked)))
 				.filter((t) => matches(t, filter));
 		},

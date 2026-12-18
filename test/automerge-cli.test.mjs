@@ -24,6 +24,7 @@ const view = (over = {}) => ({
 	isDraft: false,
 	headRefOid: 'abc123',
 	headRefName: 'task/APP-1-x',
+	baseRefName: 'main',
 	mergeStateStatus: 'CLEAN',
 	reviewDecision: '',
 	additions: 30,
@@ -47,9 +48,32 @@ function harness({
 	bases = {},
 	diff = '',
 	releaseStatus = null,
+	behind = false,
+	records = [],
 } = {}) {
 	const ghCalls = [];
 	const wt = fs.mkdtempSync(path.join(root, 'wt-'));
+	// review records in the worktree, as qa writes them: { head, axis, at }
+	for (const r of records) {
+		fs.mkdirSync(path.join(wt, '.dev-factory', 'review'), { recursive: true });
+		fs.writeFileSync(path.join(wt, '.dev-factory', 'review', `${r.head}-${r.axis}.json`), JSON.stringify(r));
+	}
+	// a fake git: fetch succeeds; merge-base --is-ancestor answers from `behind` (a boolean, an Error, or (base, head) => boolean)
+	const gitCalls = [];
+	const git = (argv, cwd) => {
+		gitCalls.push({ argv, cwd });
+		if (argv[0] === 'fetch') {
+			if (behind instanceof Error) throw behind;
+			return '';
+		}
+		if (argv[0] === 'merge-base' && argv[1] === '--is-ancestor') {
+			const base = argv[2].replace('refs/remotes/origin/', '');
+			const lacks = typeof behind === 'function' ? behind(base, argv[3]) : behind;
+			if (lacks) throw Object.assign(new Error('not an ancestor'), { status: 1 });
+			return '';
+		}
+		throw new Error(`unexpected git call: ${argv.join(' ')}`);
+	};
 	const qaCalls = [];
 	const gh = (argv) => {
 		ghCalls.push(argv);
@@ -116,7 +140,7 @@ function harness({
 		return ['run', '--pr', '7', '--key', 'APP-1', '--labels-file', file, '--worktree', wt, ...extra];
 	};
 	const record = path.join(wt, '.dev-factory', 'automerge.json');
-	return { deps: { gh, qa, cfg: config }, ghCalls, qaCalls, writes, wt, args, record };
+	return { deps: { gh, qa, git, cfg: config }, ghCalls, qaCalls, gitCalls, writes, wt, args, record };
 }
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'df-automerge-'));
@@ -488,7 +512,8 @@ test('a base listed in pr.sharedBranches is never called dead, even when its tip
 test('a PR on a trunk or configured shared branch makes no base-branch call', async () => {
 	for (const baseRefName of ['main', 'develop', 'staging', undefined]) {
 		const h = harness({ pr: view({ baseRefName }), config: withCfg({ git: { baseBranch: 'staging' } }) });
-		assert.equal((await run(h.args(), h.deps)).result.action, 'merged', String(baseRefName));
+		// with no base name, whether the head holds its tip is unknown, which waits
+		assert.equal((await run(h.args(), h.deps)).result.action, baseRefName ? 'merged' : 'wait', String(baseRefName));
 		assert.ok(!h.ghCalls.some((a) => a[0] === 'api' || (a[0] === 'pr' && a[1] === 'list')), String(baseRefName));
 	}
 });
@@ -509,6 +534,91 @@ test('verified is qa verify at the viewed head, and review is the JSON of qa rev
 	assert.equal((await run(dirty.args(), dirty.deps)).result.reasons[0], 'review not clean');
 	const triggered = harness({ review: { clean: true, triggered: ['security'] } });
 	assert.match((await run(triggered.args(), triggered.deps)).result.reasons[0], /specialist review step is required \(security\)/);
+});
+
+const cleanAxis = { counts: { critical: 0, high: 0, medium: 0, low: 0 }, blocking: 0 };
+const core = { spec: cleanAxis, standards: cleanAxis };
+
+test('a PR whose security review is recorded clean at its head merges', async () => {
+	const h = harness({ review: { clean: true, triggered: ['security'], axes: { ...core, security: cleanAxis } } });
+	const r = await run(h.args(), h.deps);
+	assert.equal(r.result.action, 'merged', r.result.reasons.join('|'));
+	assert.equal(h.writes().length, 1);
+});
+
+test('a PR whose security review is for an older commit waits, naming that commit', async () => {
+	const h = harness({
+		review: { clean: false, triggered: ['security'], axes: { ...core, security: null } },
+		records: [
+			{ head: 'aaa1111', axis: 'security', at: '2026-12-01T00:00:00Z' },
+			{ head: 'def5678', axis: 'security', at: '2026-12-02T00:00:00Z' },
+			{ head: 'abc123', axis: 'spec', at: '2026-12-03T00:00:00Z' },
+		],
+	});
+	const r = await run(h.args(), h.deps);
+	assert.equal(r.code, EXIT.WAIT);
+	assert.deepEqual(r.result.reasons, ['the security review covers def5678, not abc123: review again']);
+	assert.deepEqual(h.writes(), []);
+});
+
+test('a PR that triggered the hardware step is refused, even recorded clean', async () => {
+	const h = harness({ review: { clean: true, triggered: ['hardware'], axes: { ...core, hardware: cleanAxis } } });
+	const r = await run(h.args(), h.deps);
+	assert.equal(r.code, EXIT.REFUSED);
+	assert.match(r.result.reasons.join('|'), /hardware review is required/);
+	assert.deepEqual(h.writes(), []);
+});
+
+test('the base is fetched and the head asked whether it holds its tip; behind or unknown waits', async () => {
+	const ok = harness();
+	await run(ok.args(), ok.deps);
+	assert.deepEqual(
+		ok.gitCalls.map((c) => c.argv),
+		[
+			['fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+			['merge-base', '--is-ancestor', 'refs/remotes/origin/main', 'abc123'],
+		],
+	);
+	assert.ok(ok.gitCalls.every((c) => c.cwd === ok.wt));
+
+	const behind = harness({ behind: true });
+	const r = await run(behind.args(), behind.deps);
+	assert.equal(r.code, EXIT.WAIT);
+	assert.deepEqual(r.result.reasons, ['the branch is behind main: merge main and test again']);
+	assert.deepEqual(behind.writes(), []);
+
+	const offline = harness({ behind: new Error('could not read from remote') });
+	const u = await run(offline.args(), offline.deps);
+	assert.equal(u.code, EXIT.WAIT);
+	assert.deepEqual(u.result.reasons, ['whether the branch holds the tip of main is unknown']);
+});
+
+test('a stack of three: main moves after the middle PR was tested, so it waits until its head holds main and passed QA there', async () => {
+	// #5 merged into main, #6 (the middle) was retargeted onto main and tested at abc123; then main gained m2 (say #4 landed)
+	const body = 'This PR is stacked on PR #5 (branch `task/APP-0-y`): review only the commits after it.';
+	const mainTip = 'm2';
+	const holds = { abc123: ['m1'], fff999: ['m1', 'm2'] };
+	const behind = (base, head) => !(holds[head] ?? []).includes(mainTip);
+	const stale = harness({ pr: view({ body }), blocker: { 5: 'MERGED' }, behind });
+	const r = await run(stale.args(), stale.deps);
+	assert.equal(r.result.action, 'wait');
+	assert.deepEqual(r.result.reasons, ['the branch is behind main: merge main and test again']);
+	assert.deepEqual(stale.writes(), []);
+
+	// main merged in at fff999 and QA passed at that head: it merges, pinned to it
+	const fresh = harness({ pr: view({ body, headRefOid: 'fff999' }), blocker: { 5: 'MERGED' }, behind });
+	const m = await run(fresh.args(), fresh.deps);
+	assert.equal(m.result.action, 'merged', m.result.reasons.join('|'));
+	assert.deepEqual(fresh.qaCalls[0].slice(0, 3), ['verify', '--head', 'fff999']);
+	assert.deepEqual(fresh.writes(), [mergeArgs({ pr: 7, head: 'fff999', method: 'squash' })]);
+
+	// the third PR, still on the middle one's branch, waits for its blocker as before
+	const third = harness({
+		pr: view({ body: 'This PR is stacked on PR #6', baseRefName: 'task/APP-1-x' }),
+		blocker: { 6: 'OPEN' },
+		bases: { 'task/APP-1-x': { sha: 'fff999', merged: [] } },
+	});
+	assert.match((await run(third.args(), third.deps)).result.reasons.join('|'), /its blocker PR #6 is not merged yet/);
 });
 
 test('the review is read at the PR head: no records for that head is refused, and a reply about another commit is failed/21', async () => {

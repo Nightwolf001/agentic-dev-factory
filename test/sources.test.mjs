@@ -1089,3 +1089,73 @@ test('notion: link names a property the database does not have, instead of dropp
 	assert.deepEqual(out.written, ['Branch']);
 	assert.deepEqual(out.skipped, ['Pull request'], 'the database has no such property: the PR link has to go in the comment');
 });
+
+// ---- ready tasks without the factory label (unlabelled), which no pass picks up ----
+
+test('local: unlabelled lists the ready tasks without tasks.label, and an ordinary list leaves them out', async () => {
+	const { src } = localFixture();
+	await src.create({ title: 'Tagged', body: 'x' });
+	await src.create({ title: 'Untagged', body: 'x', labels: [] });
+	await src.create({ title: 'Other label', body: 'x', labels: ['needs-research'] });
+	await src.create({ title: 'Untagged, started', body: 'x', labels: [] });
+	await src.setState('TASK-4', 'inProgress');
+	assert.deepEqual(
+		(await src.list({ states: ['ready'], unlabelled: true })).map((t) => t.key),
+		['TASK-2', 'TASK-3'],
+	);
+	assert.deepEqual(
+		(await src.list({ states: ['ready'] })).map((t) => t.key),
+		['TASK-1'],
+	);
+});
+
+test('github: unlabelled lists open issues without the label filter and keeps those without tasks.label', async () => {
+	const { gh, calls } = fakeGh([
+		issue(1),
+		issue(2, { labels: [] }),
+		issue(3, { labels: [{ name: 'bug' }] }),
+		issue(4, { labels: [], state: 'CLOSED' }),
+	]);
+	const src = githubSource(cfgFor({ tasks: { source: 'github' } }), { env: {}, gh });
+	assert.deepEqual(
+		(await src.list({ states: ['ready'], unlabelled: true })).map((t) => t.key),
+		['GH-2', 'GH-3'],
+	);
+	assert.equal(calls[0].args.includes('--label'), false, 'the query is not narrowed to the label it looks for the absence of');
+});
+
+test("notion: unlabelled asks for this repository's ready pages that do not contain the tag", async () => {
+	const cfg = cfgFor({ tasks: { source: 'notion' }, sources: { notion: { databaseId: 'db1', project: 'acme/cube' } } });
+	let filter;
+	const page = {
+		id: 'p5',
+		last_edited_time: '2026-10-15T10:00:00Z',
+		properties: {
+			Name: { title: [{ plain_text: 'Untagged' }] },
+			Status: { status: { name: 'Ready' } },
+			Tags: { multi_select: [] },
+			ID: { unique_id: { prefix: 'TASK', number: 592 } },
+		},
+	};
+	const fetchImpl = async (url, init) => ({
+		ok: true,
+		json: async () =>
+			url.endsWith('/databases/db1')
+				? { properties: { Status: { type: 'status' }, Project: { type: 'select' } } }
+				: ((filter = JSON.parse(init.body).filter), { results: [page] }),
+	});
+	const tasks = await notionSource(cfg, { env: { NOTION_TOKEN: 's' }, fetchImpl }).list({ states: ['ready'], unlabelled: true });
+	assert.deepEqual(
+		tasks.map((t) => t.key),
+		['TASK-592'],
+	);
+	assert.deepEqual(filter.and[0], { property: 'Tags', multi_select: { does_not_contain: 'dev-factory' } });
+	assert.deepEqual(filter.and[2], { property: 'Project', select: { equals: 'acme/cube' } });
+});
+
+test('jira: unlabelled matches issues with no labels or without tasks.label', () => {
+	const cfg = cfgFor({ tasks: { source: 'jira' }, sources: { jira: { site: 'x.atlassian.net', projects: ['APP'] } } });
+	const q = jql(cfg, { states: ['ready'], unlabelled: true }, {});
+	assert.match(q, /\(labels is EMPTY OR labels != "dev-factory"\)/);
+	assert.doesNotMatch(q, /labels = "dev-factory"/);
+});

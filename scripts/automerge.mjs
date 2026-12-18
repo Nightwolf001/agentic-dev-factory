@@ -6,7 +6,9 @@
 //   automerge.mjs run --pr N --key KEY --worktree DIR --labels-file FILE [--dry-run]
 //
 // It also reads the PR's diff (`gh pr diff`), for a change to the app's secure version, and for a release PR (release.label on the
-// task or the PR) the release check qa.mjs recorded at the head (`qa.mjs release status`).
+// task or the PR) the release check qa.mjs recorded at the head (`qa.mjs release status`). It fetches the PR's base from origin and
+// asks git, in the worktree, whether the head holds the base's tip, and reads the worktree's review records for the commit an
+// out-of-date specialist review covers.
 //
 // FILE holds the task's labels, one per line (an empty file is no labels). It is a file, not an argument, because the command runs
 // outside the sandbox and a label is text anyone with access to the tracker can write. The head the script marked ready is its own
@@ -151,6 +153,52 @@ function baseFacts(gh, name, cfg) {
 	}
 }
 
+// The commit the newest review record of each named axis covers, read from <worktree>/.dev-factory/review/<head>-<axis>.json: only
+// asked for a triggered specialist axis the review status at the head has no record for, so `decide` can say which commit to review
+// again. An axis with no record, or a folder that cannot be read, is left out: that axis is refused as before.
+function staleReviewFacts(worktree, head, axes) {
+	const out = {};
+	if (axes.length === 0) return out;
+	const dir = path.join(worktree, '.dev-factory', 'review');
+	let files;
+	try {
+		files = fs.readdirSync(dir);
+	} catch {
+		return out;
+	}
+	for (const axis of axes) {
+		let newest = null;
+		for (const f of files.filter((n) => n.endsWith(`-${axis}.json`))) {
+			try {
+				const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+				if (typeof r?.head !== 'string' || r.head === '' || r.head.toLowerCase() === String(head).toLowerCase()) continue;
+				if (!newest || String(r.at ?? '') > String(newest.at ?? '')) newest = r;
+			} catch {
+				// an unreadable record says nothing
+			}
+		}
+		if (newest) out[axis] = newest.head;
+	}
+	return out;
+}
+
+// Whether the PR's head lacks the current tip of its base: fetch the base from origin, then ask git whether that tip is an ancestor
+// of the head. true (behind), false (holds it) or null when any step fails, which `decide` waits on.
+function behindBaseFact(git, worktree, base, head) {
+	if (typeof base !== 'string' || base === '' || !validName(base) || typeof head !== 'string' || !/^[0-9a-f]{4,64}$/i.test(head)) return null;
+	try {
+		git(['fetch', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], worktree);
+	} catch {
+		return null;
+	}
+	try {
+		git(['merge-base', '--is-ancestor', `refs/remotes/origin/${base}`, head], worktree);
+		return false;
+	} catch (e) {
+		return e?.status === 1 ? true : null;
+	}
+}
+
 export async function run(argv, deps = {}) {
 	let number = null;
 	try {
@@ -167,6 +215,7 @@ export async function run(argv, deps = {}) {
 		if (!a['labels-file']) return failed('--labels-file is required', { pr: number });
 		const labels = readLabels(a['labels-file']); // a missing or unreadable file throws: a failed line
 		const { gh, qa } = deps;
+		const git = deps.git ?? defaultGit;
 		const cfg = typeof deps.cfg === 'function' ? deps.cfg() : deps.cfg; // a loader runs here, inside the try: a broken config is a failed line
 
 		const pr = JSON.parse(gh(['pr', 'view', String(number), '--json', VIEW_FIELDS]));
@@ -195,6 +244,11 @@ export async function run(argv, deps = {}) {
 			if (status.status !== 0) throw new Error(`qa review status exited ${status.status}`);
 			const review = JSON.parse(status.stdout);
 			if (String(review?.head ?? '').toLowerCase() !== String(head).toLowerCase()) throw new Error('qa review status describes another commit');
+			const staleReviews = staleReviewFacts(
+				a.worktree,
+				head,
+				(Array.isArray(review?.triggered) ? review.triggered : []).filter((x) => x !== 'hardware' && review?.axes?.[x] == null),
+			);
 			let bugbot;
 			if (cfg.review?.bugbot !== true) bugbot = { unresolved: 0, pending: false };
 			else {
@@ -258,6 +312,8 @@ export async function run(argv, deps = {}) {
 				pr,
 				verified,
 				review,
+				staleReviews,
+				behindBase: behindBaseFact(git, a.worktree, pr.baseRefName, head),
 				bugbot,
 				blocker,
 				secureVersion,
@@ -303,6 +359,7 @@ export async function run(argv, deps = {}) {
 }
 
 const defaultGh = (argv) => execFileSync('gh', argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const defaultGit = (argv, cwd) => execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const defaultQa = (argv) => {
 	const r = spawnSync(process.execPath, [path.join(PLUGIN_ROOT, 'bin', 'qa.mjs'), ...argv], { encoding: 'utf8' });
 	return { status: r.status ?? 1, stdout: r.stdout ?? '' };

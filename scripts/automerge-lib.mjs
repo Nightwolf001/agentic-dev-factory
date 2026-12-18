@@ -78,9 +78,29 @@ export function decide(input = {}) {
 	if (pr.state !== 'OPEN') refused.push('the PR is not open');
 	if (String(pr.headRefName ?? '').startsWith('ai-tooling/')) refused.push("the branch is for the factory's own changes");
 	if (!verified) refused.push('QA has not passed at this commit');
-	if (!review.clean) refused.push('review not clean');
+	// A triggered specialist step (security, data, infra, firmware) passes when the review status at this head shows that axis clean,
+	// recorded here or carried to it. One recorded only for an older commit waits for a review again (input.staleReviews names the
+	// commit the newest record covers, by axis). Hardware never passes: schematic and layout review stay a person's.
 	const triggered = review.triggered ?? [];
-	if (triggered.length > 0) refused.push(`a specialist review step is required (${triggered.join(', ')})`);
+	const axes = review.axes ?? {};
+	const staleReviews = input.staleReviews ?? {};
+	const headSha = String(pr.headRefOid ?? '');
+	const short = (sha) => String(sha).slice(0, 7);
+	const needed = [];
+	const stale = [];
+	for (const axis of triggered) {
+		if (axis === 'hardware') continue;
+		const st = axes[axis];
+		if (st && st.blocking === 0) continue;
+		if (st == null && typeof staleReviews[axis] === 'string' && staleReviews[axis] !== '' && staleReviews[axis] !== headSha) stale.push(axis);
+		else needed.push(axis);
+	}
+	// not clean only because of specialist records made for an older commit: that waits, it is not refused
+	const failing = Object.entries(axes).filter(([, st]) => st == null || !(st.blocking === 0));
+	const onlyStale = failing.length > 0 && failing.every(([axis]) => stale.includes(axis));
+	if (!review.clean && !onlyStale) refused.push('review not clean');
+	if (triggered.includes('hardware')) refused.push('a hardware review is required, which only a person gives (schematic and layout)');
+	if (needed.length > 0) refused.push(`a specialist review step is required (${needed.join(', ')})`);
 	if (pr.reviewDecision === 'CHANGES_REQUESTED') refused.push('changes were requested');
 	if (have.has(norm(cfg.tasks?.blockedLabel)) || have.has(norm(cfg.tasks?.questionLabel))) refused.push('the task is parked');
 	if (pr.mergeStateStatus === 'DIRTY') refused.push('the branch has conflicts');
@@ -147,6 +167,11 @@ export function decide(input = {}) {
 	}
 	if (baseFact?.unknown) waiting.push(`base branch ${baseFact.name} state unknown`);
 	if (sv?.unknown && !approved) waiting.push(`whether it changes the secure version is unknown (${sv.unknown})`);
+	for (const axis of stale) waiting.push(`the ${axis} review covers ${short(staleReviews[axis])}, not ${short(headSha)}: review again`);
+	// The head must hold the tip of its base: one merged before its latest base merge was tested is never merged. Unknown waits too.
+	const baseName = pr.baseRefName || 'the base';
+	if (input.behindBase === true) waiting.push(`the branch is behind ${baseName}: merge ${baseName} and test again`);
+	else if (input.behindBase !== false) waiting.push(`whether the branch holds the tip of ${baseName} is unknown`);
 	if (!pr.isDraft && pr.mergeStateStatus !== 'CLEAN') waiting.push(`the merge state is ${pr.mergeStateStatus || 'unknown'}, not CLEAN`);
 	if (waiting.length > 0) return result('wait', via, waiting);
 

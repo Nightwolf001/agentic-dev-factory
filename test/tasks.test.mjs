@@ -573,3 +573,16 @@ test('link reports back what it could not write, so the run can say where those 
 	assert.deepEqual(out.written, ['Branch']);
 	assert.deepEqual(did[0].evidence, ['a.png']);
 });
+
+test('list --unlabelled asks the source for the ready tasks without tasks.label, and refuses --only-label beside it', async () => {
+	const cfg = merge(load(), { tasks: { source: 'jira' } });
+	const calls = [];
+	const source = { list: async (f) => (calls.push(f), [{ key: 'APP-9', labels: [], state: 'ready', updated: new Date().toISOString() }]) };
+	assert.deepEqual(
+		(await run(['list', '--unlabelled'], { cfg, source })).map((t) => t.key),
+		['APP-9'],
+	);
+	assert.deepEqual(calls[0].states, ['ready']);
+	assert.equal(calls[0].unlabelled, true);
+	await assert.rejects(run(['list', '--unlabelled', '--only-label', 'x'], { cfg, source }), (e) => e.code === 3);
+});

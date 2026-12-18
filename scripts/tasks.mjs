@@ -6,6 +6,8 @@
 //                    [--label NAME] [--updated-within-minutes N]                           narrow it further
 //                    [--not-label NAME] [--not-state STATE]                                exclude tasks with a label or in a state
 //                    [--only-label NAME]                                                   that label instead of tasks.label (local, github)
+//   tasks.mjs list   --unlabelled                                                          the ready tasks of this repository (Notion: its
+//                    Project) without tasks.label, which no pass picks up; /dev-factory:status names them
 //   tasks.mjs get    KEY                                                                    JSON task with body and comments
 //   tasks.mjs comments KEY                                                                  [{id, author, created, body}] oldest first
 //   tasks.mjs people KEY                                                                    {assignee, reporter}: who a question asks
@@ -105,10 +107,14 @@ export async function run(argv, { cfg = load(), source, resolveRepoUrl: resolver
 			if (missing) throw Object.assign(new Error(`cannot list ${name} tasks: ${missing}`), { code: 21 });
 			if (typeof a['only-label'] === 'string' && !['local', 'github'].includes(name))
 				throw Object.assign(new Error(`--only-label works for the local and github sources; search ${name} by title instead`), { code: 3 });
+			if (a.unlabelled && typeof a['only-label'] === 'string')
+				throw Object.assign(new Error('--unlabelled and --only-label cannot be combined'), { code: 3 });
 			const stale = a['stale-minutes'] !== undefined ? Number(a['stale-minutes']) : undefined;
 			const within = a['updated-within-minutes'] !== undefined ? Number(a['updated-within-minutes']) : undefined;
 			const tasks = await src.list({
-				states: a.state ? [needState(a.state)] : undefined,
+				// --unlabelled lists the ready tasks without tasks.label unless --state names another state
+				states: a.state ? [needState(a.state)] : a.unlabelled ? ['ready'] : undefined,
+				...(a.unlabelled ? { unlabelled: true } : {}),
 				staleMinutes: stale,
 				label: typeof a.label === 'string' ? a.label : undefined,
 				// --only-label lists the tasks carrying that label instead of tasks.label (local and github): the adopt task has no tasks.label

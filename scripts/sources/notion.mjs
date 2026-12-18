@@ -278,7 +278,8 @@ export function notionSource(cfg, { env = process.env, fetchImpl = fetch } = {})
 		async list(filter = {}) {
 			const kind = await typeOf(P.status, 'status');
 			const wanted = (filter.states ?? []).flatMap((s) => asList(states[s]));
-			const clauses = [{ property: P.labels, multi_select: { contains: label } }];
+			// unlabelled: this repository's tasks without tasks.label, which no pass picks up
+			const clauses = [{ property: P.labels, multi_select: { [filter.unlabelled ? 'does_not_contain' : 'contains']: label } }];
 			if (wanted.length) clauses.push({ or: wanted.map((n) => ({ property: P.status, [kind]: { equals: n } })) });
 			// one database can serve several repositories: with a project set, only that repository's tasks are the factory's
 			if (project && P.project) clauses.push({ property: P.project, [await typeOf(P.project, 'select')]: { equals: project } });

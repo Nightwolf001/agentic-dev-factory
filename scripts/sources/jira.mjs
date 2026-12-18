@@ -28,7 +28,13 @@ export function jql(cfg, filter = {}, env = process.env) {
 		.map((p) => quote(checked(p, PROJECT, 'a project key')))
 		.join(', ');
 	const blockedLabel = checked(g('tasks.blockedLabel'), LABEL, 'tasks.blockedLabel');
-	const parts = [`project in (${projects})`, 'assignee = currentUser()', `labels = "${checked(g('tasks.label'), LABEL, 'tasks.label')}"`];
+	const tag = checked(g('tasks.label'), LABEL, 'tasks.label');
+	// unlabelled: the issues without tasks.label (a bare != would also drop the issues with no labels at all)
+	const parts = [
+		`project in (${projects})`,
+		'assignee = currentUser()',
+		filter.unlabelled ? `(labels is EMPTY OR labels != "${tag}")` : `labels = "${tag}"`,
+	];
 	if (filter.label) parts.push(`labels = "${checked(filter.label, LABEL, 'a label')}"`);
 	if (filter.notStates?.length) parts.push(`status not in (${names(filter.notStates.flatMap((s) => asList(states[s])))})`);
 	if (filter.states?.length) {

@@ -103,11 +103,14 @@ export function localSource(cfg, { root = process.cwd(), env = process.env, now 
 		async list(filter = {}) {
 			const everything = all();
 			const index = new Map(everything.map((d) => [d.meta.key, stateName(d)]));
-			return everything
-				.map((d) => normalise(d, index))
-				.filter((t) => t.labels.includes(filter.onlyLabel ?? label))
-				.filter((t) => !(filter.states?.includes('ready') && t.labels.includes(blocked)))
-				.filter((t) => matches(t, filter, now().getTime()));
+			return (
+				everything
+					.map((d) => normalise(d, index))
+					// unlabelled: the tasks without tasks.label, which no pass picks up (status shows them so they are not left unseen)
+					.filter((t) => (filter.unlabelled ? !t.labels.includes(label) : t.labels.includes(filter.onlyLabel ?? label)))
+					.filter((t) => !(filter.states?.includes('ready') && t.labels.includes(blocked)))
+					.filter((t) => matches(t, filter, now().getTime()))
+			);
 		},
 		async get(key) {
 			const d = read(key);
