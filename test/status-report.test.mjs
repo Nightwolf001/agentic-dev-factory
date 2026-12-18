@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { load, merge } from '../scripts/config.mjs';
-import { statusReport, statusText } from '../scripts/status-report.mjs';
+import { statusReport, statusText, tldrFor } from '../scripts/status-report.mjs';
 import { snapshotPath } from '../scripts/usage.mjs';
 
 // The report a person reads. It is all script output, so none of it needs a model; what a section cannot read it says so about,
@@ -259,7 +259,101 @@ test('a ready task names only the blockers still open; a closed or unlisted bloc
 
 test('an in-progress row carries a tldr field, printed under its row when set', async () => {
 	const rep = await statusReport({ config: compose, run: stubRun, source: source({ inProgress: [task('APP-5', { state: 'inProgress' })] }) });
-	assert.equal(rep.inFlight[0].tldr, null);
+	assert.equal(rep.inFlight[0].tldr, 'claimed, no phase recorded yet', 'no worktree here and no comments to read');
 	rep.inFlight[0].tldr = 'writing the quote form tests';
 	assert.match(statusText(rep), /^APP-5 .*\n {4}writing the quote form tests$/m);
+});
+
+// The TL;DR under each task in progress: built from what the factory records, no model call.
+const NOW = new Date('2026-12-18T12:00:00Z');
+const ago = (min) => new Date(NOW.getTime() - min * 60000).toISOString();
+const mtime = (min) => NOW.getTime() - min * 60000;
+const phaseLines = [];
+const tl = (input) => {
+	const line = tldrFor({ now: NOW, ...input });
+	phaseLines.push(line);
+	return line;
+};
+
+test('the TL;DR names each phase in plain words, with what is known about it and how long it has been in it', () => {
+	assert.equal(tl({ run: { role: 'builder', until: 'ship', dispatch: 'build' }, runMtime: mtime(30) }), 'shipping · 30 min');
+	assert.equal(tl({ run: { role: 'builder', until: 'build', dispatch: 'build' }, runMtime: mtime(8) }), 'building · 8 min');
+	assert.equal(
+		tl({
+			run: { role: 'builder', until: 'build', dispatch: 'build' },
+			runMtime: mtime(40),
+			qa: { run: 2, startedAt: ago(12), cases: [{ status: 'pass' }, { status: 'pass' }, { status: 'pass' }, { status: 'pending' }] },
+		}),
+		'QA · run 2, 3 of 4 cases passed · 12 min',
+	);
+	assert.equal(
+		tl({ run: { role: 'builder', until: 'build' }, runMtime: mtime(8), qa: { run: 1, verdict: 'pass', cases: [] } }),
+		'building · 8 min',
+		'a finished QA run is not the phase',
+	);
+	assert.equal(tl({ run: { role: 'flasher', hilMode: 'walk' }, runMtime: mtime(3) }), 'board test · walk on the bench · 3 min');
+	assert.equal(
+		tl({ run: { role: 'reviewer', axis: 'security' }, runMtime: mtime(30), review: { round: 2, at: ago(4) }, maxRound: 2 }),
+		'review · security axis, round 2 · 4 min',
+	);
+	assert.equal(
+		tl({ run: { role: 'builder', until: 'build', dispatch: 'fix' }, runMtime: mtime(20), maxRound: 1 }),
+		'fixing · fix round 1 after review · 20 min',
+	);
+	assert.equal(tl({ run: { role: 'researcher' }, runMtime: mtime(5) }), 'research · 5 min');
+	assert.equal(tl({ run: { role: 'debugger' }, runMtime: mtime(5) }), 'triage · 5 min');
+});
+
+test('no phase on record says so; a task with no worktree here reads the newest phase comment', () => {
+	assert.equal(tl({}), 'claimed, no phase recorded yet');
+	assert.equal(tl({ history: [] }), 'claimed, no phase recorded yet');
+	assert.equal(tl({ history: [{ text: 'claim started run=3' }, { text: 'fix started reason=conflict run=3' }] }), 'fixing · conflict');
+});
+
+test('every TL;DR line is at most 120 characters', () => {
+	const long = 'x'.repeat(300);
+	tl({ run: { role: 'reviewer', axis: long, stage: long }, runMtime: mtime(1) });
+	tl({ history: [{ text: `${long} started reason=${long}` }] });
+	for (const line of phaseLines) assert.ok(line.length <= 120, line);
+});
+
+const worktreeWith = (files) => {
+	const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'df-tldr-'));
+	for (const [rel, body] of Object.entries(files)) {
+		fs.mkdirSync(path.dirname(path.join(wt, rel)), { recursive: true });
+		fs.writeFileSync(path.join(wt, rel), typeof body === 'string' ? body : JSON.stringify(body));
+	}
+	return wt;
+};
+
+test('the report reads a real worktree, falls back to comments for a cloud run, and a broken run.json breaks only its row', async () => {
+	const wts = {
+		'APP-40': worktreeWith({
+			'.dev-factory/run.json': { role: 'builder', until: 'build', dispatch: 'build' },
+			'.dev-factory/qa/run-1.json': { run: 1, verdict: 'fail', cases: [{ status: 'fail' }] },
+			'.dev-factory/qa/run-2.json': { run: 2, startedAt: new Date().toISOString(), cases: [{ status: 'pass' }, { status: 'fail' }] },
+		}),
+		'APP-41': worktreeWith({ '.dev-factory/run.json': '{ not json' }),
+	};
+	const rep = await statusReport({
+		config: compose,
+		run: stubRun,
+		worktreeFor: (key) => wts[key] ?? path.join(os.tmpdir(), 'df-tldr-none', key),
+		source: source(
+			{ inProgress: ['APP-40', 'APP-41', 'APP-42'].map((k) => task(k, { state: 'inProgress' })) },
+			{
+				comments: async (key) => {
+					if (key === 'APP-41') throw new Error('tracker down');
+					return [{ body: '[dev-factory] phase: fix started reason=conflict run=9' }];
+				},
+			},
+		),
+	});
+	const by = Object.fromEntries(rep.inFlight.map((t) => [t.key, t.tldr]));
+	assert.equal(by['APP-40'], 'QA · run 2, 1 of 2 cases passed · 0 min');
+	assert.equal(by['APP-41'], 'claimed, no phase recorded yet', 'a broken run.json and an unreadable tracker fall back');
+	assert.equal(by['APP-42'], 'fixing · conflict', 'no worktree on this machine: the newest phase comment');
+	const text = statusText(rep);
+	assert.match(text, /^APP-40 .*\n {4}QA · run 2, 1 of 2 cases passed · 0 min$/m, text);
+	for (const line of text.split('\n')) assert.ok(line.length <= 120, line);
 });

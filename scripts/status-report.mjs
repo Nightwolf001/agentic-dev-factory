@@ -17,6 +17,8 @@ import { PLUGIN_ROOT } from './plugin-root.mjs';
 import { machineDir } from './state-env.mjs';
 import { loadTrackerEnv } from './state-env.mjs';
 import { makeSource, missingCredentials } from './sources/index.mjs';
+import { phaseHistory } from './status-lib.mjs';
+import { worktreePath } from './worktree.mjs';
 import { report, unknownReason } from './usage.mjs';
 import { effectivePct } from './usage-lib.mjs';
 import { minutesSince } from './sources/common.mjs';
@@ -62,7 +64,7 @@ export function fastModeOn(env = process.env) {
 
 // The whole report. `source` and `run` are injected by the tests; by default the report reads the configured task source and
 // this machine.
-export async function statusReport({ now = new Date(), env = process.env, config, run = runCommand, source } = {}) {
+export async function statusReport({ now = new Date(), env = process.env, config, run = runCommand, source, worktreeFor } = {}) {
 	const cfg = config ?? load();
 	const g = (key) => get(key, { config: cfg, env });
 	const type = g('environment.type');
@@ -70,6 +72,8 @@ export async function statusReport({ now = new Date(), env = process.env, config
 	const stallMinutes = g('caps.stallMinutes');
 	const missing = missingCredentials(cfg, env);
 	const src = source ?? (missing ? null : makeSource(cfg, { env }));
+	// where a task's worktree is on this machine; `worktreeFor` is injected by the tests
+	const wtOf = worktreeFor ?? ((key) => worktreePath(env.CLAUDE_PROJECT_DIR || process.cwd(), key, g('git.worktreeRoot')));
 	const list = async (states, extra = {}) => {
 		if (missing) throw new Error(missing);
 		return src.list({ states, ...extra });
@@ -96,8 +100,8 @@ export async function statusReport({ now = new Date(), env = process.env, config
 						stalledMinutes: stray ? Math.round(idle) : null,
 						blocked,
 						lastComment: blocked ? await lastComment(src, t.key) : null,
-						// one line on what the task is doing now; filled in by a later change, printed under its row when present
-						tldr: null,
+						// one line on what the task is doing now, printed under its row
+						tldr: state === 'inProgress' ? await taskTldr(src, t.key, wtOf, now) : null,
 					});
 				}
 			return rows;
@@ -134,6 +138,131 @@ async function lastComment(src, key) {
 	} catch {
 		return null;
 	}
+}
+
+// The TL;DR of one task in progress, from what the factory already records: its worktree's run.json, QA manifests and review records
+// when the worktree is on this machine, else the newest phase comment on the task. Never throws; what cannot be read falls back.
+export async function taskTldr(src, key, wtOf, now = new Date()) {
+	let state = null;
+	try {
+		state = readWorktreeState(wtOf(key));
+	} catch {
+		// no worktree here, or a broken file in it: the task's comments say what they can
+	}
+	let history = null;
+	if (!state?.run) {
+		try {
+			history = phaseHistory((await src.comments(key)) ?? []);
+		} catch {
+			history = null;
+		}
+	}
+	try {
+		return tldrFor({ ...state, history, now });
+	} catch {
+		return NO_PHASE;
+	}
+}
+
+const NO_PHASE = 'claimed, no phase recorded yet';
+export const TLDR_MAX = 120;
+const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+const time = (v) => (typeof v === 'string' ? Date.parse(v) : Number.isFinite(v) ? v : NaN);
+
+// What a worktree records about its run: { run, runMtime, qa, review, hil } (each null when absent). Throws on a broken run.json.
+export function readWorktreeState(wt) {
+	const dir = path.join(wt, '.dev-factory');
+	const runFile = path.join(dir, 'run.json');
+	if (!fs.existsSync(runFile)) return { run: null };
+	const run = readJson(runFile);
+	const runMtime = fs.statSync(runFile).mtimeMs;
+	const newest = (sub, pick) => {
+		let best = null;
+		for (const name of dirEntries(path.join(dir, sub))) {
+			try {
+				const rec = pick(name, path.join(dir, sub, name));
+				if (rec && (!best || rec.order > best.order)) best = rec;
+			} catch {
+				// one broken record is skipped
+			}
+		}
+		return best?.value ?? null;
+	};
+	const qa = newest('qa', (name, f) => {
+		const n = /^run-(\d+)\.json$/.exec(name);
+		return n ? { order: Number(n[1]), value: readJson(f) } : null;
+	});
+	let maxRound = 0;
+	const review = newest('review', (name, f) => {
+		if (!name.endsWith('.json')) return null;
+		const r = readJson(f);
+		if (Number.isInteger(r.round)) maxRound = Math.max(maxRound, r.round);
+		const at = time(r.at);
+		return Number.isFinite(at) ? { order: at, value: r } : null;
+	});
+	return { run, runMtime, qa, review, maxRound, hil: fs.existsSync(path.join(dir, 'hil', 'cases.json')) };
+}
+
+// One line, at most TLDR_MAX characters, of where a task is: the phase in plain words, what is known about it, and for how long.
+// Pure: `run` is run.json, `qa` the newest QA manifest, `review` the newest review record, `history` phaseHistory()'s output for a
+// task with no worktree on this machine.
+export function tldrFor({ run = null, runMtime = null, qa = null, review = null, maxRound = 0, hil = false, history = null, now = new Date() } = {}) {
+	const nowMs = now instanceof Date ? now.getTime() : Number(now);
+	if (!run || typeof run !== 'object') {
+		const last = history?.length ? history[history.length - 1].text : null;
+		return clip(last ? fromPhaseComment(last) : NO_PHASE, TLDR_MAX - 1);
+	}
+	const parts = [];
+	const since = [time(run.passStartedAt), Number(runMtime)];
+	const role = run.role;
+	const qaOpen = qa && typeof qa === 'object' && !qa.verdict && Array.isArray(qa.cases);
+	if (role === 'researcher') parts.push('research');
+	else if (role === 'debugger') parts.push('triage');
+	else if (role === 'flasher' || (run.hilMode && role !== 'reviewer') || (hil && role !== 'builder' && role !== 'reviewer'))
+		parts.push('board test', 'walk on the bench');
+	else if (role === 'reviewer') {
+		const axis = run.axis ? `${run.axis}${run.axis === 'peer' && run.stage ? `/${run.stage}` : ''} axis` : null;
+		const round = Number.isInteger(review?.round) ? review.round : maxRound || null;
+		parts.push('review', [axis, round ? `round ${round}` : null].filter(Boolean).join(', '));
+		since.push(time(review?.at));
+	} else if (run.until === 'ship') parts.push('shipping');
+	else if (qaOpen) {
+		const passed = qa.cases.filter((c) => c?.status === 'pass').length;
+		parts.push('QA', `${Number.isInteger(qa.run) ? `run ${qa.run}, ` : ''}${passed} of ${qa.cases.length} cases passed`);
+		since.push(time(qa.startedAt));
+	} else if (run.dispatch === 'fix') parts.push('fixing', maxRound ? `fix round ${maxRound} after review` : 'fix after review');
+	else parts.push('building');
+	const start = Math.max(...since.filter(Number.isFinite));
+	// a file time a moment past `now` (sub-millisecond mtimes, a clock a little ahead) is 0 min, not unknown
+	if (Number.isFinite(start) && nowMs >= start - 60000) parts.push(`${Math.max(0, Math.round((nowMs - start) / 60000))} min`);
+	return clip(parts.filter(Boolean).join(' · '), TLDR_MAX - 1);
+}
+
+const PHASE_WORDS = {
+	claim: 'claimed',
+	resume: 'resumed',
+	build: 'building',
+	qa: 'QA',
+	hil: 'board test',
+	walk: 'board test',
+	flash: 'board test',
+	review: 'review',
+	fix: 'fixing',
+	ci: 'fixing',
+	bugbot: 'fixing',
+	ship: 'shipping',
+	research: 'research',
+	triage: 'triage',
+};
+
+// A phase comment's text (`fix started reason=conflict run=17`) as the TL;DR's words (`fixing · conflict`).
+function fromPhaseComment(text) {
+	const words = String(text).trim().split(/\s+/);
+	const name = words[0] ?? '';
+	const reason = words.find((w) => w.startsWith('reason='))?.slice('reason='.length);
+	const rest = words.slice(1).filter((w) => !w.includes('='));
+	const detail = reason || rest.join(' ');
+	return [PHASE_WORDS[name.toLowerCase()] ?? name, detail].filter(Boolean).join(' · ') || NO_PHASE;
 }
 
 function environments(type, run, env) {
@@ -292,7 +421,7 @@ export function statusText(rep) {
 			const reason = t.lastComment ? `: ${clip(t.lastComment, Math.max(50, LINE_MAX - head.length - 11))}` : '';
 			const note = t.blocked ? `  blocked${reason}` : t.stray ? `  looks stalled for ${t.stalledMinutes ?? '?'} min` : '';
 			lines.push(`${head}${note}`);
-			if (t.tldr) lines.push(`    ${clip(t.tldr, LINE_MAX - 4)}`);
+			if (t.tldr) lines.push(`    ${clip(t.tldr, TLDR_MAX)}`);
 		}
 	}
 

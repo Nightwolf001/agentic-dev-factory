@@ -30,6 +30,8 @@ Part of the [dev-factory reference](../reference.md).
 | Keep a task out of the queue               | Remove `tasks.label` or add `factory-blocked`                                                                 |
 | Let the scheduler merge PRs                | `dev-factory settings set autoMerge.enabled true --project`, see [Auto-merge](stacking.md#auto-merge)         |
 
+In `/dev-factory:status`, each task in progress gets one line under its row on where it is, built from what the factory already records (its worktree's run state, QA runs and review records, or the task's newest phase comment when the worktree is not on this machine), with no model call: for example `QA · run 2, 3 of 4 cases passed · 12 min`, `review · security axis, round 2 · 4 min` or `claimed, no phase recorded yet`.
+
 ### Tick or inline?
 
 |             | Tick (unattended)                                                                                            | Inline (your session)                                 |
