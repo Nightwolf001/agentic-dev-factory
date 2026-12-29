@@ -302,6 +302,14 @@ test('priceFor matches by prefix, longest first', () => {
 	assert.equal(priceFor('gpt-4'), null);
 });
 
+// Without a row of its own a new version takes an older one's price through the prefix match (claude-opus-5-6 -> claude-opus-5).
+test('the current models are priced by their own row, not by an older version', () => {
+	const table = JSON.parse(fs.readFileSync(new URL('../scripts/model-prices.json', import.meta.url), 'utf8'));
+	for (const [alias, id] of Object.entries(table.aliases)) assert.ok(Object.hasOwn(table.prices, id), `${alias} -> ${id} has no row`);
+	assert.deepEqual(priceFor('claude-opus-5-6'), { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+	assert.deepEqual(priceFor('claude-sonnet-5-6'), { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 });
+});
+
 test('buildRecords is pure: same lines, same records', () => {
 	const ctx = setup();
 	const a = buildRecords(fixtureLines(), { stateDir: ctx.stateDir, passId: 'p', at: '2026-12-02T10:00:00Z' });
